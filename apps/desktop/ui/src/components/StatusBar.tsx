@@ -56,11 +56,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <span className="truncate">
           ViceVI v0.1{activeProfile ? ` · ${activeProfile.name}` : " · Profile Manager"}
         </span>
-        {isPreviewMode && (
+        {isPreviewMode ? (
           <span className="pill pill-neutral pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-            Preview Data
+            Skip / UI Preview
           </span>
-        )}
+        ) : activeProfile?.platform === "synthetic_demo" ? (
+          <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
+            Dev Sandbox
+          </span>
+        ) : null}
       </div>
 
       <div className="status-center">

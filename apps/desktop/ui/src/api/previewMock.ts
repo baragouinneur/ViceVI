@@ -975,6 +975,19 @@ export const previewMock = {
     return structuredClone(prof);
   },
 
+  launchDevSandbox: async (targetDir?: string, _reset?: boolean): Promise<GameProfile> => {
+    const existing = state.profiles.profiles.find((x) => x.platform === "synthetic_demo");
+    if (existing) {
+      existing.last_opened_at = new Date().toISOString();
+      state.profiles.last_active_profile_id = existing.id;
+      return structuredClone(existing);
+    }
+    return previewMock.createDemoProfile(
+      "Dev Sandbox (RPF9)",
+      targetDir?.trim() || "AppData/ViceVI/dev-sandbox"
+    );
+  },
+
   setActiveProfile: async (idOrName: string): Promise<GameProfile> => {
     const p = state.profiles.profiles.find((x) => x.id === idOrName || x.name === idOrName);
     if (!p) throw new Error(`Profile '${idOrName}' not found`);

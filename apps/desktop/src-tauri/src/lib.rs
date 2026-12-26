@@ -15,6 +15,7 @@ pub fn run() {
             commands::detect_installations,
             commands::get_profiles,
             commands::create_demo_profile,
+            commands::launch_dev_sandbox,
             commands::add_profile,
             commands::set_active_profile,
             commands::validate_profile,

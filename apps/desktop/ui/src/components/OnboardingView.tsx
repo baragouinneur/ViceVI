@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
+  FastForward,
   FlaskConical,
   FolderOpen,
   Gamepad2,
@@ -26,7 +27,9 @@ interface OnboardingViewProps {
   onRescan: () => void;
   onOpenProfile: (profileId: string) => void;
   onAddProfile: (name: string, gameDir: string, platform: PlatformKind) => Promise<void>;
-  onCreateDemo: (name: string, targetDir: string) => Promise<void>;
+  onCreateDemo?: (name: string, targetDir: string) => Promise<void>;
+  onLaunchDevSandbox: (targetDir?: string, reset?: boolean) => Promise<void>;
+  onSkip: () => Promise<void>;
   onRelinkProfile: (profileId: string, newDir: string) => Promise<void>;
   onOpenExplorerDirect?: () => void;
 }
@@ -45,7 +48,8 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   onRescan,
   onOpenProfile,
   onAddProfile,
-  onCreateDemo,
+  onLaunchDevSandbox,
+  onSkip,
   onRelinkProfile,
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -54,7 +58,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   const [platform, setPlatform] = useState<PlatformKind>("xbox_series");
   const [profileName, setProfileName] = useState("My GTA VI Profile");
   const [gameDir, setGameDir] = useState("D:\\Games\\Grand Theft Auto VI");
-  const [demoDir, setDemoDir] = useState("/tmp/vicevi-demo");
+  const [demoDir, setDemoDir] = useState("");
   const [relinkTarget, setRelinkTarget] = useState<GameProfile | null>(null);
   const [relinkPath, setRelinkPath] = useState("");
   const [busy, setBusy] = useState(false);
@@ -82,10 +86,19 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
     }
   };
 
-  const handleCreateDemo = async () => {
+  const handleLaunchDevSandbox = async () => {
     setBusy(true);
     try {
-      await onCreateDemo("Synthetic Demo", demoDir.trim() || "/tmp/vicevi-demo");
+      await onLaunchDevSandbox(demoDir.trim() || undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSkip = async () => {
+    setBusy(true);
+    try {
+      await onSkip();
     } finally {
       setBusy(false);
     }
@@ -115,9 +128,17 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           </div>
         </div>
         <div className="toolbar-right">
-          <button type="button" className="btn btn-secondary" onClick={onRescan}>
+          <button type="button" className="btn btn-secondary" onClick={onRescan} disabled={busy}>
             <RefreshCw size={13} color="var(--accent)" />
             <span>Rescan Drives</span>
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={handleLaunchDevSandbox} disabled={busy}>
+            <FlaskConical size={13} color="var(--accent)" />
+            <span>Dev Sandbox</span>
+          </button>
+          <button type="button" className="btn btn-secondary" onClick={handleSkip} disabled={busy}>
+            <FastForward size={13} />
+            <span>Skip</span>
           </button>
         </div>
       </header>
@@ -129,7 +150,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               Select a Game Profile
             </h1>
             <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)" }}>
-              Choose a saved or auto-detected Grand Theft Auto VI installation, link a local folder, or launch a synthetic RPF9 demo workspace.
+              Choose a saved or auto-detected Grand Theft Auto VI installation, skip directly into UI Preview, or launch the pre-seeded Dev Sandbox (RPF9).
             </p>
           </div>
 
@@ -355,34 +376,58 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                   </span>
                   <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                     <h2 id="demo-heading" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                      No Local Files Yet?
+                      Dev Sandbox &amp; Quick Start
                     </h2>
                     <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
-                      Create a clean-room synthetic workspace with signed RPF9 archives, .ztd textures, .zdr models, PSIN, GXT, and AWC audio.
+                      Launch a pre-indexed clean-room RPF9 environment or skip straight into the in-memory UI preview with zero disk files.
                     </p>
                   </div>
                 </div>
 
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
+                    5 signed RPF9 + nested RPF
+                  </span>
+                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
+                    Textures (.ztd/.ttpf) · 3D (.zdr) · Audio (.awc)
+                  </span>
+                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
+                    PSIN / RBF0 / GXT / Hex + 2 auto-merge mods
+                  </span>
+                </div>
+
                 <div className="form-field">
-                  <label className="form-label" htmlFor="demo-dir-input">Workspace Path</label>
+                  <label className="form-label" htmlFor="demo-dir-input">Workspace Path (optional)</label>
                   <input
                     id="demo-dir-input"
                     className="text-input mono"
                     style={{ fontSize: 12 }}
                     value={demoDir}
                     onChange={(e) => setDemoDir(e.target.value)}
+                    placeholder="Auto (AppData/dev-sandbox)"
                   />
                 </div>
 
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-full"
-                  disabled={busy}
-                  onClick={handleCreateDemo}
-                >
-                  <Box size={14} color="var(--accent)" />
-                  <span>Create Demo Workspace</span>
-                </button>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-full"
+                    disabled={busy}
+                    onClick={handleLaunchDevSandbox}
+                  >
+                    <Box size={14} />
+                    <span>Launch Dev Sandbox</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-full"
+                    disabled={busy}
+                    onClick={handleSkip}
+                  >
+                    <FastForward size={14} />
+                    <span>Skip — Explore UI Preview</span>
+                  </button>
+                </div>
               </section>
             </div>
           </div>

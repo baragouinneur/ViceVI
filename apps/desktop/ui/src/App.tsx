@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
-import { isTauriRuntime, viceviApi } from "./api/vicevi";
+import { isTauriRuntime, setPreviewSandboxMode, viceviApi } from "./api/vicevi";
 import { ExplorerView } from "./components/ExplorerView";
 import { ModelInspector } from "./components/inspector/ModelInspector";
 import { ModManagerView } from "./components/ModManagerView";
@@ -32,7 +32,8 @@ interface ToastMessage {
 }
 
 export function App() {
-  const previewMode = !isTauriRuntime();
+  const [skipMode, setSkipMode] = useState(false);
+  const previewMode = !isTauriRuntime() || skipMode;
 
   const [view, setView] = useState<AppView>("onboarding");
   const [profiles, setProfiles] = useState<GameProfile[]>([]);
@@ -224,6 +225,8 @@ export function App() {
 
   const handleOpenProfile = async (profileId: string) => {
     try {
+      setPreviewSandboxMode(false);
+      setSkipMode(false);
       const prof = await viceviApi.setActiveProfile(profileId);
       setActiveProfile(prof);
       await refreshProfileData(prof);
@@ -235,6 +238,8 @@ export function App() {
   };
 
   const handleAddProfile = async (name: string, gameDir: string, platform: PlatformKind) => {
+    setPreviewSandboxMode(false);
+    setSkipMode(false);
     const prof = await viceviApi.addProfile(name, gameDir, platform);
     await loadProfilesAndDetect();
     setActiveProfile(prof);
@@ -244,12 +249,47 @@ export function App() {
   };
 
   const handleCreateDemo = async (name: string, targetDir: string) => {
+    setPreviewSandboxMode(false);
+    setSkipMode(false);
     const prof = await viceviApi.createDemoProfile(name, targetDir);
+    await viceviApi.startIndex(prof.id, true, maxNestedDepth);
     await loadProfilesAndDetect();
     setActiveProfile(prof);
     await refreshProfileData(prof);
     setView("explorer");
     pushToast("success", `Synthetic RPF9 workspace ready: ${prof.name}`);
+  };
+
+  const handleSkipOnboarding = async () => {
+    setPreviewSandboxMode(true);
+    setSkipMode(true);
+    const store = await viceviApi.getProfiles();
+    setProfiles(store.profiles);
+    const prof =
+      store.profiles.find((p) => p.id === store.last_active_profile_id) ??
+      store.profiles[0] ??
+      null;
+    if (prof) {
+      setActiveProfile(prof);
+      await refreshProfileData(prof);
+    }
+    setView("explorer");
+    pushToast("warn", "Skipped game folder selection — exploring built-in UI Preview");
+  };
+
+  const handleLaunchDevSandbox = async (customDir?: string, reset = false) => {
+    setPreviewSandboxMode(false);
+    setSkipMode(false);
+    try {
+      const prof = await viceviApi.launchDevSandbox(customDir, reset);
+      await loadProfilesAndDetect();
+      setActiveProfile(prof);
+      await refreshProfileData(prof);
+      setView("explorer");
+      pushToast("success", "Dev Sandbox ready: 5 RPF9 archives + 2 auto-merge test mods indexed");
+    } catch (err) {
+      pushToast("error", `Dev Sandbox failed: ${String(err)}`);
+    }
   };
 
   const handleRelinkProfile = async (profileId: string, newDir: string) => {
@@ -427,13 +467,22 @@ export function App() {
           onOpenProfile={handleOpenProfile}
           onAddProfile={handleAddProfile}
           onCreateDemo={handleCreateDemo}
+          onLaunchDevSandbox={handleLaunchDevSandbox}
+          onSkip={handleSkipOnboarding}
           onRelinkProfile={handleRelinkProfile}
         />
       ) : (
         <>
           <TopToolbar
             view={view}
-            onChangeView={setView}
+            onChangeView={(nextView) => {
+              if (nextView === "onboarding" && skipMode) {
+                setPreviewSandboxMode(false);
+                setSkipMode(false);
+                void loadProfilesAndDetect();
+              }
+              setView(nextView);
+            }}
             profiles={profiles}
             activeProfile={activeProfile}
             onSelectProfile={handleOpenProfile}

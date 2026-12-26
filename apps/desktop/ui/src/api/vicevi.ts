@@ -23,73 +23,96 @@ import type {
 } from "../types/vicevi";
 import { previewMock } from "./previewMock";
 
+let forcePreviewSandbox = false;
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function isUsingPreviewSandbox(): boolean {
+  return forcePreviewSandbox || !isTauriRuntime();
+}
+
+export function setPreviewSandboxMode(enabled: boolean): void {
+  forcePreviewSandbox = enabled;
 }
 
 export const viceviApi = {
   // Discovery & Profiles
   detectInstallations: () =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<DetectedInstallation[]>("detect_installations")
       : previewMock.detectInstallations(),
 
   getProfiles: () =>
-    isTauriRuntime() ? invoke<ProfileStoreData>("get_profiles") : previewMock.getProfiles(),
+    !isUsingPreviewSandbox()
+      ? invoke<ProfileStoreData>("get_profiles")
+      : previewMock.getProfiles(),
 
   createDemoProfile: (name: string, targetDir: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<GameProfile>("create_demo_profile", { name, targetDir })
       : previewMock.createDemoProfile(name, targetDir),
 
+  launchDevSandbox: (targetDir?: string, reset = false) =>
+    !isUsingPreviewSandbox()
+      ? invoke<GameProfile>("launch_dev_sandbox", { targetDir: targetDir ?? null, reset })
+      : previewMock.launchDevSandbox(targetDir, reset),
+
   addProfile: (name: string, gameDir: string, platform?: PlatformKind) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<GameProfile>("add_profile", { name, gameDir, platform: platform ?? null })
       : previewMock.addProfile(name, gameDir, platform),
 
   setActiveProfile: (idOrName: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<GameProfile>("set_active_profile", { idOrName })
       : previewMock.setActiveProfile(idOrName),
 
   validateProfile: (idOrName: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ProfileValidation>("validate_profile", { idOrName })
       : previewMock.validateProfile(idOrName),
 
   relinkProfile: (idOrName: string, newDir: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<GameProfile>("relink_profile", { idOrName, newDir })
       : previewMock.relinkProfile(idOrName, newDir),
 
   // Indexing
   startIndex: (profileId: string, fullReindex = false, maxNestedDepth = 8) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<IndexProgress>("start_index", { profileId, fullReindex, maxNestedDepth })
       : previewMock.startIndex(profileId, fullReindex),
 
   pauseIndex: (profileId: string) =>
-    isTauriRuntime() ? invoke<void>("pause_index", { profileId }) : previewMock.pauseIndex(),
+    !isUsingPreviewSandbox()
+      ? invoke<void>("pause_index", { profileId })
+      : previewMock.pauseIndex(),
 
   resumeIndex: (profileId: string) =>
-    isTauriRuntime() ? invoke<void>("resume_index", { profileId }) : previewMock.resumeIndex(),
+    !isUsingPreviewSandbox()
+      ? invoke<void>("resume_index", { profileId })
+      : previewMock.resumeIndex(),
 
   cancelIndex: (profileId: string) =>
-    isTauriRuntime() ? invoke<void>("cancel_index", { profileId }) : previewMock.cancelIndex(),
+    !isUsingPreviewSandbox()
+      ? invoke<void>("cancel_index", { profileId })
+      : previewMock.cancelIndex(),
 
   getIndexStatus: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<IndexProgress>("get_index_status", { profileId })
       : previewMock.getIndexStatus(),
 
   onIndexProgress: (handler: (progress: IndexProgress) => void): Promise<UnlistenFn> =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? listen<IndexProgress>("vicevi://index-progress", (e) => handler(e.payload))
       : previewMock.onIndexProgress(handler),
 
   // Browsing, Search, Names & Previews
   listArchives: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ArchiveRow[]>("list_archives", { profileId })
       : previewMock.listArchives(),
 
@@ -99,7 +122,7 @@ export const viceviApi = {
     limit = 200,
     offset = 0
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<EntryRow[]>("list_archive_entries", {
           profileId,
           archiveVirtualPath,
@@ -109,7 +132,7 @@ export const viceviApi = {
       : previewMock.listArchiveEntries(profileId, archiveVirtualPath),
 
   searchEntries: (profileId: string, query: SearchQuery) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<SearchResultPage>("search_entries", { profileId, query })
       : previewMock.searchEntries(profileId, query),
 
@@ -120,7 +143,7 @@ export const viceviApi = {
     typeId: number,
     hexOffset = 0
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<AssetPreview>("preview_entry", {
           profileId,
           archiveVirtualPath,
@@ -137,7 +160,7 @@ export const viceviApi = {
     typeId: number,
     destPath: string
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ExtractResult>("extract_entry_to_file", {
           profileId,
           archiveVirtualPath,
@@ -154,7 +177,7 @@ export const viceviApi = {
     typeId: number,
     streamIndex: number
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ExportedAudioStream>("export_audio_stream", {
           profileId,
           archiveVirtualPath,
@@ -165,23 +188,23 @@ export const viceviApi = {
       : previewMock.exportAudioStream(),
 
   setCustomLabel: (profileId: string, hash64Hex: string, joaatHex: string | null, label: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<void>("set_custom_label", { profileId, hash64Hex, joaatHex, label })
       : previewMock.setCustomLabel(profileId, hash64Hex, joaatHex, label),
 
   importNameDictionary: (profileId: string, dictionaryPath: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ImportNameDictionaryStats>("import_name_dictionary", { profileId, dictionaryPath })
       : previewMock.importNameDictionary(),
 
   // Edit Mode & ChangeSet
   getEditWorkspace: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ChangeSetState>("get_edit_workspace", { profileId })
       : previewMock.getEditWorkspace(),
 
   setEditMode: (profileId: string, enabled: boolean) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ChangeSetState>("set_edit_mode", { profileId, enabled })
       : previewMock.setEditMode(profileId, enabled),
 
@@ -193,7 +216,7 @@ export const viceviApi = {
     typeId: number,
     newText: string
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<StagedChange>("stage_text_edit", {
           profileId,
           archiveRelPath,
@@ -205,12 +228,12 @@ export const viceviApi = {
       : previewMock.stageTextEdit(profileId, archiveRelPath, entryPath, entryName64Hex, typeId, newText),
 
   revertStagedChange: (profileId: string, archiveRelPath: string, changeId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<boolean>("revert_staged_change", { profileId, archiveRelPath, changeId })
       : previewMock.revertStagedChange(profileId, archiveRelPath, changeId),
 
   revertAllStagedChanges: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<ChangeSetState>("revert_all_staged_changes", { profileId })
       : previewMock.revertAllStagedChanges(),
 
@@ -222,7 +245,7 @@ export const viceviApi = {
     outDir: string,
     installIntoManager: boolean
   ) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<string>("export_staged_as_mod", {
           profileId,
           modName,
@@ -235,45 +258,47 @@ export const viceviApi = {
 
   // Mod Manager
   listMods: (profileId: string) =>
-    isTauriRuntime() ? invoke<InstalledMod[]>("list_mods", { profileId }) : previewMock.listMods(),
+    !isUsingPreviewSandbox()
+      ? invoke<InstalledMod[]>("list_mods", { profileId })
+      : previewMock.listMods(),
 
   installModFolder: (profileId: string, folderPath: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<InstalledMod>("install_mod_folder", { profileId, folderPath })
       : previewMock.installModFolder(profileId, folderPath),
 
   installModPackage: (profileId: string, packagePath: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<InstalledMod>("install_mod_package", { profileId, packagePath })
       : previewMock.installModPackage(profileId, packagePath),
 
   setModEnabled: (profileId: string, modId: string, enabled: boolean) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<boolean>("set_mod_enabled", { profileId, modId, enabled })
       : previewMock.setModEnabled(profileId, modId, enabled),
 
   reorderMods: (profileId: string, orderedIds: string[]) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<InstalledMod[]>("reorder_mods", { profileId, orderedIds })
       : previewMock.reorderMods(profileId, orderedIds),
 
   checkDeploy: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<DeployPreflight>("check_deploy", { profileId })
       : previewMock.checkDeploy(),
 
   deployMods: (profileId: string, targetDir: string, confirmOriginalMutation = false) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<DeployReceipt>("deploy_mods", { profileId, targetDir, confirmOriginalMutation })
       : previewMock.deployMods(profileId, targetDir),
 
   listDeployReceipts: (profileId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<DeployReceipt[]>("list_deploy_receipts", { profileId })
       : previewMock.listDeployReceipts(),
 
   rollbackDeploy: (profileId: string, receiptId: string) =>
-    isTauriRuntime()
+    !isUsingPreviewSandbox()
       ? invoke<boolean>("rollback_deploy", { profileId, receiptId })
       : previewMock.rollbackDeploy(profileId, receiptId),
 };

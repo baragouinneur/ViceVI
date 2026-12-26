@@ -24,10 +24,12 @@ use vicevi_index::{
 };
 use vicevi_mods::{
     ChangeSetState, DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager,
-    StagedChange,
+    ModManifest, ModMeta, ModPatch, PatchOp, StagedChange,
 };
 use vicevi_names::ImportStats;
 use vicevi_rpf9::Archive;
+
+const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
 
 struct TauriProgressSink {
     app: AppHandle,
@@ -37,6 +39,88 @@ impl ProgressSink for TauriProgressSink {
     fn on_progress(&self, progress: &IndexProgress) {
         let _ = self.app.emit("vicevi://index-progress", progress);
     }
+}
+
+fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
+    let mut mgr = ModManager::open(profile_dir).map_err(|e| e.to_string())?;
+    if !mgr.list_mods().is_empty() {
+        return Ok(());
+    }
+    let seed_root = profile_dir.join("mods").join("_seed");
+    let _ = std::fs::remove_dir_all(&seed_root);
+
+    let mod1_dir = seed_root.join("mass_tune");
+    ModManifest {
+        meta: ModMeta {
+            name: "Dev Handling Mass Tune".into(),
+            version: "1.0.0".into(),
+            description: "Reduces synthetic demo vehicle mass (1450 -> 1180) via structural XML patch".into(),
+            author: "ViceVI Dev Sandbox".into(),
+            target_archive: "common.rpf".into(),
+        },
+        patch: vec![ModPatch {
+            path: "data/handling.meta".into(),
+            archive: None,
+            type_id: None,
+            base_sha256: None,
+            file: None,
+            op: vec![PatchOp::Xml {
+                path: "CHandlingDataMgr/HandlingData/Item/fMass".into(),
+                attr: Some("value".into()),
+                value: "1180.000000".into(),
+                expect: Some("1450.000000".into()),
+            }],
+        }],
+    }
+    .save(&mod1_dir.join("mod.toml"))
+    .map_err(|e| e.to_string())?;
+
+    let mod2_dir = seed_root.join("speed_and_text");
+    ModManifest {
+        meta: ModMeta {
+            name: "Dev Speed & Text Pack".into(),
+            version: "1.0.0".into(),
+            description: "Boosts top speed (auto-merges with Mass Tune on handling.meta) and updates GXT welcome text".into(),
+            author: "ViceVI Dev Sandbox".into(),
+            target_archive: "common.rpf".into(),
+        },
+        patch: vec![
+            ModPatch {
+                path: "data/handling.meta".into(),
+                archive: Some("common.rpf".into()),
+                type_id: None,
+                base_sha256: None,
+                file: None,
+                op: vec![PatchOp::Xml {
+                    path: "CHandlingDataMgr/HandlingData/Item/fInitialDriveMaxFlatVel".into(),
+                    attr: Some("value".into()),
+                    value: "225.000000".into(),
+                    expect: Some("155.000000".into()),
+                }],
+            },
+            ModPatch {
+                path: "lang/american_demo".into(),
+                archive: Some("data.rpf".into()),
+                type_id: Some(111),
+                base_sha256: None,
+                file: None,
+                op: vec![PatchOp::Gxt {
+                    key: "HELLO_MSG".into(),
+                    value: "Welcome to ViceVI Dev Sandbox!".into(),
+                    expect: Some("Welcome to ViceVI!".into()),
+                }],
+            },
+        ],
+    }
+    .save(&mod2_dir.join("mod.toml"))
+    .map_err(|e| e.to_string())?;
+
+    let install_res = mgr
+        .install_folder(&mod1_dir)
+        .and_then(|_| mgr.install_folder(&mod2_dir));
+    let _ = std::fs::remove_dir_all(&seed_root);
+    install_res.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -56,13 +140,133 @@ pub fn create_demo_profile(
     name: String,
     target_dir: String,
 ) -> Result<vicevi_index::GameProfile, String> {
-    let dir = PathBuf::from(target_dir);
+    let dir = if target_dir.trim().is_empty() {
+        let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        store.root_dir().join("dev-sandbox")
+    } else {
+        PathBuf::from(target_dir.trim())
+    };
     generate_synthetic_game_dir(&dir).map_err(|e| e.to_string())?;
     let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
     let prof = store
         .add_profile(name, dir, Some(PlatformKind::SyntheticDemo))
         .map_err(|e| e.to_string())?;
     Ok(prof)
+}
+
+#[tauri::command]
+pub async fn launch_dev_sandbox(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_dir: Option<String>,
+    reset: Option<bool>,
+) -> Result<vicevi_index::GameProfile, String> {
+    let do_reset = reset.unwrap_or(false);
+    let (dir, existing_id) = {
+        let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        let resolved_dir = match target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => PathBuf::from(s),
+            None => store.root_dir().join("dev-sandbox"),
+        };
+        let existing = store
+            .data
+            .profiles
+            .iter()
+            .find(|p| {
+                p.name == DEV_SANDBOX_PROFILE_NAME
+                    || (p.platform == PlatformKind::SyntheticDemo && p.game_dir == resolved_dir)
+            })
+            .map(|p| p.id.clone());
+        (resolved_dir, existing)
+    };
+
+    let needs_gen = do_reset
+        || !dir.join("common.rpf").exists()
+        || !dir.join("game_scarlett_master.exe").exists();
+
+    if needs_gen {
+        if do_reset && dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        generate_synthetic_game_dir(&dir).map_err(|e| e.to_string())?;
+    }
+
+    let (prof, pdir, db_path) = {
+        let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        let p = if let Some(ref id) = existing_id {
+            if let Some(p_mut) = store.find_mut(id) {
+                p_mut.game_dir = dir.clone();
+                p_mut.platform = PlatformKind::SyntheticDemo;
+                p_mut.exe_path = Some(dir.join("game_scarlett_master.exe"));
+                p_mut.last_opened_at = jiff::Timestamp::now();
+            }
+            store.set_active(id).map_err(|e| e.to_string())?
+        } else {
+            store
+                .add_profile(
+                    DEV_SANDBOX_PROFILE_NAME.into(),
+                    dir.clone(),
+                    Some(PlatformKind::SyntheticDemo),
+                )
+                .map_err(|e| e.to_string())?
+        };
+        let pdir = store.profile_dir(&p.id);
+        let db_path = store.profile_db_path(&p.id);
+        (p, pdir, db_path)
+    };
+
+    if needs_gen {
+        if let Ok(mut kc) = state.key_cache.lock() {
+            kc.remove(&prof.id);
+        }
+        if let Ok(mut nc) = state.names_cache.lock() {
+            nc.remove(&prof.id);
+        }
+    }
+
+    if do_reset {
+        let _ = std::fs::remove_dir_all(pdir.join("mods"));
+    }
+    seed_dev_sandbox_mods(&pdir)?;
+
+    let keys = state.keys_for(&prof);
+    let names = state.names_for(&prof, &pdir.join("names.json"));
+    let handle = IndexHandle::new(prof.id.clone());
+    if let Ok(mut map) = state.index_handles.lock() {
+        map.insert(prof.id.clone(), handle.clone());
+    }
+    let sink = Arc::new(TauriProgressSink { app });
+    run_index(
+        prof.game_dir.clone(),
+        db_path,
+        PlatformProfile::for_kind(prof.platform),
+        keys,
+        names,
+        IndexConfig {
+            full_reindex: true,
+            max_nested_depth: 8,
+            ..Default::default()
+        },
+        handle,
+        sink,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let updated = {
+        let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        if let Some(p_mut) = store.find_mut(&prof.id) {
+            p_mut.last_indexed_at = Some(jiff::Timestamp::now());
+        }
+        let cloned = store
+            .find(&prof.id)
+            .cloned()
+            .ok_or_else(|| "dev sandbox profile vanished".to_string())?;
+        store.save().map_err(|e| e.to_string())?;
+        cloned
+    };
+
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -888,4 +1092,36 @@ pub fn export_audio_stream(
         mime: mime.to_string(),
         data_base64: base64_encode(&bytes),
     })
+}
+
+#[cfg(test)]
+mod dev_sandbox_tests {
+    use super::*;
+    use vicevi_crypto::{scan_pe64_key_material, MemoryKeyProvider};
+
+    #[test]
+    fn seeded_dev_mods_pass_preflight_and_auto_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        let profile_dir = tmp.path().join("profile");
+
+        let fx = generate_synthetic_game_dir(&game_dir).unwrap();
+        seed_dev_sandbox_mods(&profile_dir).unwrap();
+
+        let mgr = ModManager::open(&profile_dir).unwrap();
+        assert_eq!(mgr.list_mods().len(), 2);
+
+        let keymat = scan_pe64_key_material(&fx.exe_path).unwrap();
+        let keys = MemoryKeyProvider::from_discovered("dev-test", keymat).into_arc();
+
+        let pf = mgr.check_deploy(&game_dir, keys.as_ref()).unwrap();
+        assert!(pf.ok, "preflight failed: {:?}", pf.errors);
+        assert!(
+            pf.conflicts
+                .iter()
+                .any(|c| c.entry_path == "data/handling.meta" && c.resolution == "auto_merge_structural"),
+            "expected auto_merge_structural on data/handling.meta, got {:?}",
+            pf.conflicts
+        );
+    }
 }
