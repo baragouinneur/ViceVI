@@ -149,7 +149,7 @@ pub async fn start_index(
     .map_err(|e| e.to_string())?;
     if let Ok(mut store) = state.profiles.lock() {
         if let Some(p) = store.find_mut(&prof.id) {
-            p.last_indexed_at = Some(chrono::Utc::now());
+            p.last_indexed_at = Some(jiff::Timestamp::now());
         }
         let _ = store.save();
     }
@@ -250,7 +250,12 @@ pub fn preview_entry(
 
     // Handle loose `.ttpf` stores directly.
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
-        let store = TtpfStore::open(&prof.game_dir.join(&archive_virtual_path))
+        let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+        let mut ttpf_path = prof.game_dir.clone();
+        for seg in segs {
+            ttpf_path.push(seg);
+        }
+        let store = TtpfStore::open(&ttpf_path)
             .map_err(|e| e.to_string())?;
         let texs = store.textures().map_err(|e| e.to_string())?;
         let items: Vec<TexturePreviewItem> = texs
@@ -491,12 +496,31 @@ fn raw_fallback(data: &[u8], total_size: u64, hex_offset: u64, reason: String) -
     }
 }
 
+fn safe_virtual_rel_path(rel: &str) -> Result<Vec<&str>, String> {
+    if rel.is_empty() {
+        return Err("empty archive path".into());
+    }
+    if rel.contains('\\') || rel.contains('\0') || rel.contains(':') {
+        return Err(format!("invalid archive path '{rel}'"));
+    }
+    if rel.starts_with('/') {
+        return Err(format!("absolute archive path not allowed: '{rel}'"));
+    }
+    let segs: Vec<&str> = rel.split('/').collect();
+    for seg in &segs {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(format!("path traversal or empty segment not allowed in '{rel}'"));
+        }
+    }
+    Ok(segs)
+}
+
 fn open_nested_chain(
     game_dir: &std::path::Path,
     virtual_path: &str,
     keys: &dyn vicevi_crypto::KeyProvider,
 ) -> Result<Archive, String> {
-    let parts: Vec<&str> = virtual_path.split('/').collect();
+    let parts = safe_virtual_rel_path(virtual_path)?;
     let mut disk_idx = 0usize;
     let mut candidate = game_dir.to_path_buf();
     for (i, part) in parts.iter().enumerate() {

@@ -1,7 +1,7 @@
 //! Multi-profile game installation discovery, persistence, validation, and relinking.
 
 use crate::{IndexError, IndexResult};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -36,9 +36,9 @@ pub struct GameProfile {
     pub exe_path: Option<PathBuf>,
     pub external_tables_path: Option<PathBuf>,
     pub external_keys_path: Option<PathBuf>,
-    pub created_at: DateTime<Utc>,
-    pub last_opened_at: DateTime<Utc>,
-    pub last_indexed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_opened_at: Timestamp,
+    pub last_indexed_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +123,7 @@ impl ProfileStore {
         let prof_spec = PlatformProfile::for_kind(detected_platform);
         let exe_candidate = game_dir.join(&prof_spec.executable_name);
         let exe_path = exe_candidate.exists().then_some(exe_candidate);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let id = Uuid::new_v4().to_string();
         let profile = GameProfile {
@@ -168,7 +168,7 @@ impl ProfileStore {
     }
 
     pub fn set_active(&mut self, id_or_name: &str) -> IndexResult<GameProfile> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let p = self
             .find_mut(id_or_name)
             .ok_or_else(|| IndexError::Profile(format!("profile '{id_or_name}' not found")))?;
@@ -189,7 +189,7 @@ impl ProfileStore {
         p.game_dir = new_dir;
         p.platform = platform;
         p.exe_path = exe_candidate.exists().then_some(exe_candidate);
-        p.last_opened_at = Utc::now();
+        p.last_opened_at = Timestamp::now();
         let cloned = p.clone();
         self.save()?;
         Ok(cloned)

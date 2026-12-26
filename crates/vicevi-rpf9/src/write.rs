@@ -16,7 +16,7 @@ use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{SignatureEncoding, Signer};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -68,7 +68,7 @@ pub struct RebuildCryptoOptions<'a> {
     pub outer_iv: [u8; 16],
     pub chunk1_key_id: u32,
     pub chunk1_iv: [u8; 16],
-    pub rsa_private_key: Option<&'a RsaPrivateKey>,
+    pub rsa_private_key: Option<&'a PrivateKey>,
 }
 
 /// Encode raw payload into chunked bytes + chunk descriptors using the specified format (2, 3, or 4).

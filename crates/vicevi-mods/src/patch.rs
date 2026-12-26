@@ -3,8 +3,47 @@
 use crate::manifest::{ModPatch, PatchOp};
 use crate::{ModError, ModResult};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use vicevi_assets::metadata::gxt::TextTable;
+
+/// Validate that a manifest/archive path is a strictly relative path with no traversal,
+/// backslashes, drive prefixes, or absolute components.
+pub(crate) fn safe_relative_path(rel: &str) -> ModResult<PathBuf> {
+    if rel.is_empty() {
+        return Err(ModError::SafetyRefusal("empty relative path is not allowed".into()));
+    }
+    if rel.contains('\\') || rel.contains('\0') {
+        return Err(ModError::SafetyRefusal(format!(
+            "invalid path separator or NUL in relative path '{rel}'"
+        )));
+    }
+    // Reject Windows drive prefixes (e.g. `C:foo`) on every platform.
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ModError::SafetyRefusal(format!(
+            "drive prefix not allowed in relative path '{rel}'"
+        )));
+    }
+    let path = Path::new(rel);
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ModError::SafetyRefusal(format!(
+                    "path traversal or absolute path is not allowed: '{rel}'"
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(ModError::SafetyRefusal(format!(
+            "relative path resolves to empty: '{rel}'"
+        )));
+    }
+    Ok(normalized)
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -32,7 +71,8 @@ pub fn apply_patch(
         let root = package_root.ok_or_else(|| {
             ModError::Patch("patch specifies file replacement without package directory".into())
         })?;
-        std::fs::read(root.join(rel_file))?
+        let safe_rel = safe_relative_path(rel_file)?;
+        std::fs::read(root.join(safe_rel))?
     } else {
         original_bytes.to_vec()
     };

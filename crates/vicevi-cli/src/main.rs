@@ -299,7 +299,7 @@ async fn main() -> Result<()> {
             )
             .await?;
             if let Some(p_mut) = store.find_mut(&prof.id) {
-                p_mut.last_indexed_at = Some(chrono::Utc::now());
+                p_mut.last_indexed_at = Some(jiff::Timestamp::now());
             }
             store.save()?;
             println!("{}", serde_json::to_string_pretty(&prog)?);

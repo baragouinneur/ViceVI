@@ -211,7 +211,7 @@ impl IndexDb {
             "DELETE FROM archives WHERE virtual_path = ?1",
             params![virtual_path],
         )?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         tx.execute(
             "INSERT INTO archives(
                 virtual_path, disk_path, parent_archive_id, file_size, mtime_ns,

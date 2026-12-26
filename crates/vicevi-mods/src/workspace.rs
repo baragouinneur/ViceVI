@@ -4,7 +4,7 @@
 use crate::manifest::{ModManifest, ModMeta, ModPatch};
 use crate::patch::sha256_hex;
 use crate::ModResult;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub struct StagedChange {
     pub base_sha256: String,
     pub staged_file: PathBuf,
     pub new_size: u64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,7 +88,7 @@ impl EditWorkspace {
             base_sha256: sha256_hex(original_payload),
             staged_file,
             new_size: new_payload.len() as u64,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
         };
         self.state
             .changes

@@ -2,19 +2,22 @@
 //! verification, verified SHA-256 backups, atomic deployment, and 1-click rollback.
 
 use crate::manifest::{ModManifest, ModPatch};
-use crate::patch::{apply_op, apply_patch, sha256_hex};
+use crate::patch::{apply_op, apply_patch, safe_relative_path, sha256_hex};
 use crate::{ModError, ModResult};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use vicevi_crypto::KeyProvider;
 use vicevi_rpf9::{
     check_edits, name64, patch_in_place, rebuild_archive, verify_archive, Archive, ArchiveEdit,
 };
+
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledMod {
@@ -25,7 +28,7 @@ pub struct InstalledMod {
     pub package_dir: PathBuf,
     pub enabled: bool,
     pub load_order: usize,
-    pub installed_at: DateTime<Utc>,
+    pub installed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +58,7 @@ pub struct DeployPreflight {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployReceipt {
     pub id: String,
-    pub deployed_at: DateTime<Utc>,
+    pub deployed_at: Timestamp,
     pub target_dir: PathBuf,
     pub written_files: Vec<PathBuf>,
     pub backups: Vec<(PathBuf, PathBuf, String)>, // (original_or_target, backup_file, sha256)
@@ -109,7 +112,10 @@ impl ModManager {
         let manifest = ModManifest::load(&src_dir.join("mod.toml"))?;
         let id = Uuid::new_v4().to_string();
         let dst = self.root_dir.join("packages").join(&id);
-        copy_dir_recursive(src_dir, &dst)?;
+        if let Err(e) = copy_dir_recursive(src_dir, &dst) {
+            let _ = fs::remove_dir_all(&dst);
+            return Err(e);
+        }
         let load_order = self.data.mods.len();
         let record = InstalledMod {
             id,
@@ -119,7 +125,7 @@ impl ModManager {
             package_dir: dst,
             enabled: true,
             load_order,
-            installed_at: Utc::now(),
+            installed_at: Timestamp::now(),
         };
         self.data.mods.push(record.clone());
         self.save()?;
@@ -131,28 +137,61 @@ impl ModManager {
         let id = Uuid::new_v4().to_string();
         let dst = self.root_dir.join("packages").join(&id);
         fs::create_dir_all(&dst)?;
-        let file = File::open(zip_path)?;
-        let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| ModError::Manifest(format!("invalid mod zip: {e}")))?;
-        for i in 0..archive.len() {
-            let mut f = archive
-                .by_index(i)
-                .map_err(|e| ModError::Manifest(format!("zip entry error: {e}")))?;
-            let Some(out_rel) = f.enclosed_name() else {
-                continue;
-            };
-            let out_path = dst.join(out_rel);
-            if f.is_dir() {
-                fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(p) = out_path.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                let mut out_file = File::create(&out_path)?;
-                std::io::copy(&mut f, &mut out_file)?;
+
+        let result: ModResult<ModManifest> = (|| {
+            let file = File::open(zip_path)?;
+            let mut archive = zip::ZipArchive::new(file)
+                .map_err(|e| ModError::Manifest(format!("invalid mod zip: {e}")))?;
+            if archive.len() > MAX_ZIP_ENTRIES {
+                return Err(ModError::SafetyRefusal(format!(
+                    "mod zip has {} entries, exceeding limit of {MAX_ZIP_ENTRIES}",
+                    archive.len()
+                )));
             }
-        }
-        let manifest = ModManifest::load(&dst.join("mod.toml"))?;
+            let mut total_written: u64 = 0;
+            for i in 0..archive.len() {
+                let f = archive
+                    .by_index(i)
+                    .map_err(|e| ModError::Manifest(format!("zip entry error: {e}")))?;
+                if f.is_symlink() {
+                    return Err(ModError::SafetyRefusal(
+                        "refusing symlink entry in mod zip".into(),
+                    ));
+                }
+                let Some(out_rel) = f.enclosed_name() else {
+                    return Err(ModError::SafetyRefusal(format!(
+                        "refusing unsafe path entry in mod zip: '{}'",
+                        f.name().map(|s| s.into_owned()).unwrap_or_else(|_| "<invalid>".into())
+                    )));
+                };
+                let out_path = dst.join(out_rel);
+                if f.is_dir() {
+                    fs::create_dir_all(&out_path)?;
+                } else {
+                    if let Some(p) = out_path.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_written);
+                    let mut out_file = File::create(&out_path)?;
+                    let copied = std::io::copy(&mut f.take(remaining.saturating_add(1)), &mut out_file)?;
+                    total_written = total_written.saturating_add(copied);
+                    if total_written > MAX_ZIP_TOTAL_BYTES {
+                        return Err(ModError::SafetyRefusal(
+                            "mod zip exceeds maximum extracted size".into(),
+                        ));
+                    }
+                }
+            }
+            ModManifest::load(&dst.join("mod.toml"))
+        })();
+
+        let manifest = match result {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dst);
+                return Err(e);
+            }
+        };
         let record = InstalledMod {
             id,
             name: manifest.meta.name,
@@ -161,7 +200,7 @@ impl ModManager {
             package_dir: dst,
             enabled: true,
             load_order: self.data.mods.len(),
-            installed_at: Utc::now(),
+            installed_at: Timestamp::now(),
         };
         self.data.mods.push(record.clone());
         self.save()?;
@@ -209,6 +248,7 @@ impl ModManager {
                         m.name, patch.path
                     )));
                 }
+                safe_relative_path(&archive)?;
                 let is_whole = patch.file.is_some();
                 touched_by
                     .entry((archive.clone(), patch.path.clone()))
@@ -248,7 +288,8 @@ impl ModManager {
         let mut errors = Vec::new();
 
         for (archive_rel, patches) in grouped {
-            let src_path = game_dir.join(&archive_rel);
+            let safe_rel = safe_relative_path(&archive_rel)?;
+            let src_path = game_dir.join(&safe_rel);
             if !src_path.exists() {
                 let msg = format!("target archive not found: {}", src_path.display());
                 errors.push(msg.clone());
@@ -339,8 +380,9 @@ impl ModManager {
         let mut backups = Vec::new();
 
         for (archive_rel, patches) in grouped {
-            let src_path = game_dir.join(&archive_rel);
-            let dst_path = target_dir.join(&archive_rel);
+            let safe_rel = safe_relative_path(&archive_rel)?;
+            let src_path = game_dir.join(&safe_rel);
+            let dst_path = target_dir.join(&safe_rel);
             if same_dir {
                 fs::create_dir_all(&backup_root)?;
                 let bkp_file = backup_root.join(archive_rel.replace(['/', '\\'], "_"));
@@ -399,7 +441,7 @@ impl ModManager {
 
         let receipt = DeployReceipt {
             id: receipt_id,
-            deployed_at: Utc::now(),
+            deployed_at: Timestamp::now(),
             target_dir: target_dir.to_path_buf(),
             written_files,
             backups,
@@ -515,6 +557,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> ModResult<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            return Err(ModError::SafetyRefusal(format!(
+                "refusing symlink in mod folder: '{}'",
+                entry.path().display()
+            )));
+        }
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &to)?;
@@ -523,4 +571,78 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> ModResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn safe_relative_path_rejects_traversal_and_absolute() {
+        assert!(safe_relative_path("update/common.rpf").is_ok());
+        assert!(safe_relative_path("nested/dir/mod.toml").is_ok());
+        assert!(safe_relative_path("").is_err());
+        assert!(safe_relative_path(".").is_err());
+        assert!(safe_relative_path("../escape.txt").is_err());
+        assert!(safe_relative_path("a/../../escape.txt").is_err());
+        assert!(safe_relative_path("/etc/passwd").is_err());
+        assert!(safe_relative_path("C:\\Windows\\win.ini").is_err());
+        assert!(safe_relative_path("C:relative").is_err());
+        assert!(safe_relative_path("foo\\bar").is_err());
+        assert!(safe_relative_path("foo\0bar").is_err());
+    }
+
+    #[test]
+    fn apply_patch_rejects_traversal_and_absolute_file() {
+        let dir = tempdir().unwrap();
+        let patch_trav = ModPatch {
+            archive: None,
+            path: "data/version.txt".into(),
+            type_id: None,
+            base_sha256: None,
+            file: Some("../secret.txt".into()),
+            op: vec![],
+        };
+        assert!(matches!(
+            apply_patch(b"orig", &patch_trav, Some(dir.path())),
+            Err(ModError::SafetyRefusal(_))
+        ));
+
+        let patch_abs = ModPatch {
+            archive: None,
+            path: "data/version.txt".into(),
+            type_id: None,
+            base_sha256: None,
+            file: Some("/etc/hosts".into()),
+            op: vec![],
+        };
+        assert!(matches!(
+            apply_patch(b"orig", &patch_abs, Some(dir.path())),
+            Err(ModError::SafetyRefusal(_))
+        ));
+    }
+
+    #[test]
+    fn install_zip_rejects_zip_slip_and_cleans_up() {
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("evil.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut mgr = ModManager::open(dir.path()).unwrap();
+        let err = mgr.install_zip(&zip_path).unwrap_err();
+        assert!(matches!(err, ModError::SafetyRefusal(_)), "unexpected error: {err:?}");
+        assert!(!dir.path().join("mods/packages/escape.txt").exists());
+        let pkgs: Vec<_> = fs::read_dir(dir.path().join("mods/packages"))
+            .unwrap()
+            .collect();
+        assert!(pkgs.is_empty(), "temp package dir should have been cleaned up");
+    }
 }

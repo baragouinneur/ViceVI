@@ -22,7 +22,7 @@ pub fn rbf0_to_xml(data: &[u8]) -> AssetResult<String> {
     }
     let wide = version == Some(1);
     let mut names: Vec<String> = Vec::new();
-    let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2);
+    let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), ' ', 2);
 
     let mut root_open = BytesStart::new("rbf");
     if let Some(v) = version {
@@ -57,13 +57,13 @@ pub fn xml_to_rbf0(xml: &str) -> AssetResult<Vec<u8>> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 if !in_rbf && name == "rbf" {
                     in_rbf = true;
                     let mut has_version = false;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"version" {
-                            let val = String::from_utf8_lossy(&a.value);
+                        if a.key.as_ref() == "version" {
+                            let val = a.value.as_ref();
                             let v: u16 = val
                                 .parse()
                                 .map_err(|_| AssetError::InvalidFormat("invalid RBF0 version".into()))?;
@@ -90,12 +90,12 @@ pub fn xml_to_rbf0(xml: &str) -> AssetResult<Vec<u8>> {
                 elem_stack.push(name);
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 write_elem_open(&mut out, &name, &e, wide, &mut names)?;
                 out.extend_from_slice(&0xFFFFu16.to_le_bytes());
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 if in_rbf && elem_stack.is_empty() && name == "rbf" {
                     break;
                 }
@@ -103,8 +103,7 @@ pub fn xml_to_rbf0(xml: &str) -> AssetResult<Vec<u8>> {
                 out.extend_from_slice(&0xFFFFu16.to_le_bytes());
             }
             Ok(Event::Text(t)) => {
-                let s = t
-                    .unescape()
+                let s = quick_xml::escape::unescape(t.as_ref())
                     .map_err(|e| AssetError::Xml(e.to_string()))?
                     .to_string();
                 if !s.is_empty() {
@@ -137,12 +136,7 @@ fn write_elem_open(
     let attrs: Vec<(String, String)> = ev
         .attributes()
         .filter_map(Result::ok)
-        .map(|a| {
-            (
-                String::from_utf8_lossy(a.key.as_ref()).to_string(),
-                String::from_utf8_lossy(&a.value).to_string(),
-            )
-        })
+        .map(|a| (a.key.as_ref().to_string(), a.value.into_owned()))
         .collect();
     out.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
     for (k, v) in attrs {

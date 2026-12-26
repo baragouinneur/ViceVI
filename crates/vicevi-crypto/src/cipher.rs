@@ -3,7 +3,7 @@ use crate::{CryptoError, CryptoResult};
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -163,7 +163,7 @@ pub fn verify_rsa2048_double_sha256(
     signature_bytes: &[u8],
     regions: &[&[u8]],
 ) -> CryptoResult<bool> {
-    let pub_key = RsaPublicKey::from_public_key_der(spki_der)
+    let pub_key = PublicKey::from_public_key_der(spki_der)
         .map_err(|e| CryptoError::InvalidRsaKey(e.to_string()))?;
     let sig = Signature::try_from(signature_bytes)
         .map_err(|e| CryptoError::InvalidRsaKey(format!("invalid signature length: {e}")))?;
@@ -184,7 +184,7 @@ mod tests {
     use rsa::pkcs1v15::SigningKey;
     use rsa::pkcs8::EncodePublicKey;
     use rsa::signature::{SignatureEncoding, Signer};
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
 
     #[test]
     fn cbc_round_trip() {
@@ -233,8 +233,8 @@ mod tests {
 
     #[test]
     fn rsa_double_sha256_verification() {
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let mut rng = rand::rng();
+        let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
         let pub_der = priv_key
             .to_public_key()
             .to_public_key_der()

@@ -7,7 +7,7 @@
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use rsa::pkcs8::EncodePublicKey;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -108,8 +108,8 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     let inner_iv = [0x44u8; 16];
     const INNER_KEY_ID: u32 = 0x1000_0002;
 
-    let mut rng = rand::thread_rng();
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048)
+    let mut rng = rand::rng();
+    let priv_key = PrivateKey::new(&mut rng, 2048)
         .map_err(|e| vicevi_crypto::CryptoError::InvalidRsaKey(e.to_string()))?;
     let pub_der = priv_key
         .to_public_key()
