@@ -534,9 +534,15 @@ fn collect_archive_tree(
         } else {
             None
         };
+        let effective_ext = resolved.extension.clone().or_else(|| {
+            std::path::Path::new(&resolved.display_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        });
         let (kind, cov) = classify_asset(
             entry.location.type_id,
-            resolved.extension.as_deref(),
+            effective_ext.as_deref(),
             head.as_deref(),
         );
         let entry_vpath = format!("{virtual_path}/{}", resolved.display_name);
@@ -557,7 +563,7 @@ fn collect_archive_tree(
             entry_index: entry.index as i64,
             virtual_path: entry_vpath.clone(),
             display_name: resolved.display_name.clone(),
-            extension: resolved.extension,
+            extension: effective_ext,
             name64_hex: format!("0x{:016x}", entry.name64),
             joaat_hex: entry.joaat.map(|j| format!("0x{j:08x}")),
             type_id: entry.location.type_id as i64,

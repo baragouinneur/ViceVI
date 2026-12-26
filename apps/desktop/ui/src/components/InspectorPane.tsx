@@ -1,0 +1,247 @@
+import React, { useEffect, useState } from "react";
+import { Download, Edit2, Check, X, Layers, Box } from "lucide-react";
+import type { AssetPreview, EntryRow, ExportedAudioStream } from "../types/vicevi";
+import {
+  assetKindLabel,
+  assetKindShort,
+  coverageLabel,
+  formatBytes,
+  storageFormLabel,
+} from "../utils/format";
+import { AudioInspector } from "./inspector/AudioInspector";
+import { ModelInspector } from "./inspector/ModelInspector";
+import { RawHexInspector } from "./inspector/RawHexInspector";
+import { TextureInspector } from "./inspector/TextureInspector";
+import { TextMetadataInspector } from "./inspector/TextMetadataInspector";
+import { TextTableInspector } from "./inspector/TextTableInspector";
+
+interface InspectorPaneProps {
+  entry: EntryRow | null;
+  preview: AssetPreview | null;
+  loading: boolean;
+  editMode: boolean;
+  onExtract: () => void;
+  onRenameLabel: (newLabel: string) => Promise<void>;
+  onStageTextEdit: (newText: string) => Promise<void>;
+  onPageHex: (newOffset: number) => void;
+  onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+  onOpenExpandedModel: () => void;
+  onOpenModManager: () => void;
+}
+
+export const InspectorPane: React.FC<InspectorPaneProps> = ({
+  entry,
+  preview,
+  loading,
+  editMode,
+  onExtract,
+  onRenameLabel,
+  onStageTextEdit,
+  onPageHex,
+  onExportAudioStream,
+  onOpenExpandedModel,
+  onOpenModManager,
+}) => {
+  const [renaming, setRenaming] = useState(false);
+  const [labelDraft, setLabelDraft] = useState("");
+
+  useEffect(() => {
+    setRenaming(false);
+    setLabelDraft(entry?.display_name ?? "");
+  }, [entry?.name64_hex, entry?.display_name]);
+
+  if (!entry) {
+    return (
+      <aside className="pane-right" aria-label="Asset Inspector">
+        <div className="pane-right-scroll">
+          <div className="empty-state" style={{ marginTop: 40 }}>
+            <Box size={28} color="var(--subtle)" />
+            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>No Entry Selected</span>
+            <span style={{ fontSize: 12 }}>Select a file from the archive table to inspect its contents, hashes, or 3D/texture preview.</span>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  const badge = assetKindShort(entry.asset_kind, entry.extension);
+  const coveragePill =
+    entry.spec_coverage === "verified"
+      ? "pill-green"
+      : entry.spec_coverage === "partial"
+        ? "pill-amber"
+        : "pill-amber";
+
+  const handleSaveLabel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!labelDraft.trim()) return;
+    await onRenameLabel(labelDraft.trim());
+    setRenaming(false);
+  };
+
+  return (
+    <aside className="pane-right" id="inspector-pane" aria-label="Asset Inspector">
+      <div className="pane-right-scroll">
+        {/* Entry Header */}
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--muted)" }}>Inspector</span>
+            {renaming ? (
+              <form onSubmit={handleSaveLabel} style={{ display: "flex", gap: 4 }}>
+                <input
+                  className="text-input mono"
+                  style={{ flex: 1, padding: "3px 6px", fontSize: 12 }}
+                  value={labelDraft}
+                  onChange={(e) => setLabelDraft(e.target.value)}
+                  autoFocus
+                />
+                <button type="submit" className="btn-icon" title="Save custom label">
+                  <Check size={14} color="var(--green)" />
+                </button>
+                <button type="button" className="btn-icon" onClick={() => setRenaming(false)} title="Cancel">
+                  <X size={14} />
+                </button>
+              </form>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                <h2
+                  id="inspector-name"
+                  style={{ margin: 0, fontSize: 14.5, fontWeight: 600, letterSpacing: "-0.01em", wordBreak: "break-all" }}
+                >
+                  {entry.display_name}
+                </h2>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  style={{ width: 22, height: 22 }}
+                  title="Assign custom label"
+                  onClick={() => {
+                    setLabelDraft(entry.display_name);
+                    setRenaming(true);
+                  }}
+                >
+                  <Edit2 size={12} />
+                </button>
+              </div>
+            )}
+          </div>
+          <span className="pill pill-neutral pill-mono" id="inspector-ext">
+            {badge}
+          </span>
+        </div>
+
+        {/* Dynamic Preview Payload */}
+        {loading && (
+          <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
+            Decoding asset payload…
+          </div>
+        )}
+
+        {!loading && preview?.payload.type === "textures" && (
+          <TextureInspector textures={preview.payload.textures} />
+        )}
+
+        {!loading && preview?.payload.type === "model" && (
+          <ModelInspector
+            filename={entry.display_name}
+            summary={preview.payload.summary}
+            glbBase64={preview.payload.glb_base64}
+            onRequestExpand={onOpenExpandedModel}
+          />
+        )}
+
+        {!loading && preview?.payload.type === "text" && (
+          <TextMetadataInspector
+            language={preview.payload.language}
+            content={preview.payload.content}
+            editable={preview.editable}
+            editMode={editMode}
+            warnings={preview.warnings}
+            onStageEdit={onStageTextEdit}
+          />
+        )}
+
+        {!loading && preview?.payload.type === "text_table" && (
+          <TextTableInspector
+            entries={preview.payload.entries}
+            groups={preview.payload.groups}
+            stringPages={preview.payload.string_pages}
+            editMode={editMode}
+            onStageJson={onStageTextEdit}
+          />
+        )}
+
+        {!loading && preview?.payload.type === "audio" && (
+          <AudioInspector streams={preview.payload.streams} onExportStream={onExportAudioStream} />
+        )}
+
+        {!loading && preview?.payload.type === "raw" && (
+          <RawHexInspector info={preview.payload.info} onPageHex={onPageHex} />
+        )}
+
+        {/* Shared Information Card */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>Information</span>
+          <div className="kv-card">
+            <div className="kv-row">
+              <span className="kv-key">Category</span>
+              <span className="kv-val">{assetKindLabel(entry.asset_kind)}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Schema</span>
+              <span className={`pill ${coveragePill}`} style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                {coverageLabel(entry.spec_coverage)}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Storage</span>
+              <span className="kv-val">{storageFormLabel(entry.storage_form)}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Decoded Size</span>
+              <span className="kv-val mono tabular">{formatBytes(entry.decoded_size)}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Stored Size</span>
+              <span className="kv-val mono tabular">{formatBytes(entry.stored_size)}</span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">Murmur3-64</span>
+              <span className="kv-val mono tabular" style={{ fontSize: 10.5 }}>{entry.name64_hex}</span>
+            </div>
+            {entry.joaat_hex && (
+              <div className="kv-row">
+                <span className="kv-key">JOAAT-32</span>
+                <span className="kv-val mono tabular" style={{ fontSize: 10.5 }}>{entry.joaat_hex}</span>
+              </div>
+            )}
+            <div className="kv-row">
+              <span className="kv-key">Name Source</span>
+              <span className="kv-val mono" style={{ fontSize: 11 }}>{entry.name_source}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Primary & Contextual Actions */}
+      <div className="pane-right-footer">
+        <button type="button" className="btn btn-primary btn-full" onClick={onExtract}>
+          <Download size={14} />
+          <span>Extract File</span>
+        </button>
+
+        {preview?.payload.type === "model" ? (
+          <button type="button" className="btn btn-secondary btn-full" onClick={onOpenExpandedModel}>
+            <Box size={14} />
+            <span>Open in 3D Viewer</span>
+          </button>
+        ) : (
+          <button type="button" className="btn btn-secondary btn-full" onClick={onOpenModManager}>
+            <Layers size={14} />
+            <span>Open Mod Manager</span>
+          </button>
+        )}
+      </div>
+    </aside>
+  );
+};

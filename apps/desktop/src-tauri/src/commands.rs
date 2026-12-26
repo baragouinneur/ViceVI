@@ -708,3 +708,160 @@ pub fn rollback_deploy(
     let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
     mgr.rollback(&receipt_id).map_err(|e| e.to_string())
 }
+
+#[derive(serde::Serialize)]
+pub struct ExtractResult {
+    pub path: String,
+    pub bytes_written: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct ExportedAudioStream {
+    pub ext: String,
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[tauri::command]
+pub fn install_mod_package(
+    state: State<'_, AppState>,
+    profile_id: String,
+    package_path: String,
+) -> Result<InstalledMod, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(&package_path);
+    if package_path.to_ascii_lowercase().ends_with(".zip") {
+        mgr.install_zip(&path).map_err(|e| e.to_string())
+    } else {
+        mgr.install_folder(&path).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn reorder_mods(
+    state: State<'_, AppState>,
+    profile_id: String,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<InstalledMod>, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.reorder(&ordered_ids).map_err(|e| e.to_string())?;
+    Ok(mgr.list_mods().to_vec())
+}
+
+#[tauri::command]
+pub fn list_deploy_receipts(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<DeployReceipt>, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    Ok(mgr.receipts().to_vec())
+}
+
+#[tauri::command]
+pub fn revert_all_staged_changes(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<ChangeSetState, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    ws.clear_all().map_err(|e| e.to_string())?;
+    Ok(ws.state)
+}
+
+#[tauri::command]
+pub fn export_staged_as_mod(
+    state: State<'_, AppState>,
+    profile_id: String,
+    mod_name: String,
+    version: String,
+    description: String,
+    out_dir: String,
+    install_into_manager: bool,
+) -> Result<String, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let exported = ws
+        .export_as_mod_package(&mod_name, &version, &description, &PathBuf::from(&out_dir))
+        .map_err(|e| e.to_string())?;
+    if install_into_manager {
+        let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+        mgr.install_folder(&exported).map_err(|e| e.to_string())?;
+    }
+    Ok(exported.display().to_string())
+}
+
+#[tauri::command]
+pub fn extract_entry_to_file(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    dest_path: String,
+) -> Result<ExtractResult, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let out = PathBuf::from(&dest_path);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&out, &data).map_err(|e| e.to_string())?;
+    Ok(ExtractResult {
+        path: out.display().to_string(),
+        bytes_written: data.len() as u64,
+    })
+}
+
+#[tauri::command]
+pub fn export_audio_stream(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    stream_index: usize,
+) -> Result<ExportedAudioStream, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let awc = AwcContainer::parse(data).map_err(|e| e.to_string())?;
+    let (bytes, ext) = awc.export_stream(stream_index).map_err(|e| e.to_string())?;
+    let mime = match ext {
+        "wav" => "audio/wav",
+        "opus" => "audio/ogg; codecs=opus",
+        _ => "application/octet-stream",
+    };
+    Ok(ExportedAudioStream {
+        ext: ext.to_string(),
+        mime: mime.to_string(),
+        data_base64: base64_encode(&bytes),
+    })
+}

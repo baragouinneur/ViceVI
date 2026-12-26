@@ -1,0 +1,1578 @@
+import type {
+  ArchiveRow,
+  AssetPreview,
+  ChangeSetState,
+  DeployPreflight,
+  DeployReceipt,
+  DetectedInstallation,
+  EntryRow,
+  ExportedAudioStream,
+  ExtractResult,
+  GameProfile,
+  ImportNameDictionaryStats,
+  IndexProgress,
+  InstalledMod,
+  PlatformKind,
+  ProfileStoreData,
+  ProfileValidation,
+  SearchQuery,
+  SearchResultPage,
+  StagedChange,
+} from "../types/vicevi";
+import { bytesToBase64 } from "../utils/format";
+
+/**
+ * Clean-room in-memory simulator used ONLY when running the React UI in a standalone browser
+ * (outside the Tauri 2 desktop shell). Zero copyrighted game assets or keys exist here.
+ */
+
+function makeProceduralTexturePng(
+  width: number,
+  height: number,
+  accentHex: string,
+  secondaryHex: string,
+  stripeLabel: string
+): string | null {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+
+    const grad = ctx.createLinearGradient(0, 0, width, height);
+    grad.addColorStop(0, "#18181b");
+    grad.addColorStop(0.5, accentHex);
+    grad.addColorStop(1, secondaryHex);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.lineWidth = 2;
+    for (let x = 0; x <= width; x += width / 8) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= height; y += height / 8) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+      ctx.stroke();
+    }
+
+    // Add varying alpha corner so channel "A" preview is visually distinct.
+    ctx.clearRect(width - 42, 0, 42, 42);
+    ctx.fillStyle = "rgba(216,227,47,0.45)";
+    ctx.fillRect(width - 42, 0, 42, 42);
+
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(0, height - 34, width, 34);
+    ctx.fillStyle = "#F5F5F7";
+    ctx.font = "600 13px monospace";
+    ctx.fillText(stripeLabel, 10, height - 12);
+
+    return canvas.toDataURL("image/png").split(",")[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Generate a minimal valid binary glTF 2.0 (.glb) low-poly coupe chassis mesh in memory. */
+function makeSyntheticCarGlbBase64(): string {
+  // Build a stylized low-poly prism/wedge car body + cabin (symmetric triangles).
+  const verts: number[] = [];
+  const norms: number[] = [];
+  const indices: number[] = [];
+
+  function pushBox(cx: number, cy: number, cz: number, sx: number, sy: number, sz: number) {
+    const x0 = cx - sx / 2, x1 = cx + sx / 2;
+    const y0 = cy - sy / 2, y1 = cy + sy / 2;
+    const z0 = cz - sz / 2, z1 = cz + sz / 2;
+    const faces: Array<{ p: [number, number, number][]; n: [number, number, number] }> = [
+      { p: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], n: [0, 0, 1] },
+      { p: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], n: [0, 0, -1] },
+      { p: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], n: [0, 1, 0] },
+      { p: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], n: [0, -1, 0] },
+      { p: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], n: [1, 0, 0] },
+      { p: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], n: [-1, 0, 0] },
+    ];
+    for (const f of faces) {
+      const base = verts.length / 3;
+      for (const pt of f.p) {
+        verts.push(pt[0], pt[1], pt[2]);
+        norms.push(f.n[0], f.n[1], f.n[2]);
+      }
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+  }
+
+  // Lower chassis
+  pushBox(0, 0.36, 0, 1.88, 0.44, 4.25);
+  // Front splitter / hood bevel
+  pushBox(0, 0.56, 1.15, 1.78, 0.16, 1.65);
+  // Cabin greenhouse
+  pushBox(0, 0.82, -0.18, 1.44, 0.48, 1.78);
+  // Rear spoiler
+  pushBox(0, 0.86, -1.95, 1.72, 0.08, 0.28);
+  // Wheels
+  pushBox(-0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
+  pushBox(0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
+  pushBox(-0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
+  pushBox(0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
+
+  const pos = new Float32Array(verts);
+  const nrm = new Float32Array(norms);
+  const idx = new Uint16Array(indices);
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < pos.length; i += 3) {
+    minX = Math.min(minX, pos[i]); maxX = Math.max(maxX, pos[i]);
+    minY = Math.min(minY, pos[i + 1]); maxY = Math.max(maxY, pos[i + 1]);
+    minZ = Math.min(minZ, pos[i + 2]); maxZ = Math.max(maxZ, pos[i + 2]);
+  }
+
+  const posLen = pos.byteLength;
+  const nrmLen = nrm.byteLength;
+  const idxLen = idx.byteLength;
+  const rawBinLen = posLen + nrmLen + idxLen;
+  const binLen = (rawBinLen + 3) & ~3;
+  const bin = new Uint8Array(binLen);
+  bin.set(new Uint8Array(pos.buffer), 0);
+  bin.set(new Uint8Array(nrm.buffer), posLen);
+  bin.set(new Uint8Array(idx.buffer), posLen + nrmLen);
+
+  const jsonObj = {
+    asset: { version: "2.0", generator: "ViceVI Synthetic Preview" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0, name: "synthetic_coupe_zdr" }],
+    materials: [
+      {
+        name: "chassis_accent",
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.84, 0.28, 0.34, 1.0],
+          metallicFactor: 0.45,
+          roughnessFactor: 0.32,
+        },
+      },
+    ],
+    meshes: [
+      {
+        name: "synthetic_coupe_lod0",
+        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
+      },
+    ],
+    buffers: [{ byteLength: binLen }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posLen, target: 34962 },
+      { buffer: 0, byteOffset: posLen, byteLength: nrmLen, target: 34962 },
+      { buffer: 0, byteOffset: posLen + nrmLen, byteLength: idxLen, target: 34963 },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: pos.length / 3,
+        type: "VEC3",
+        min: [minX, minY, minZ],
+        max: [maxX, maxY, maxZ],
+      },
+      { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: "VEC3" },
+      { bufferView: 2, componentType: 5123, count: idx.length, type: "SCALAR" },
+    ],
+  };
+
+  const jsonStr = JSON.stringify(jsonObj);
+  const enc = new TextEncoder().encode(jsonStr);
+  const jsonPad = (enc.length + 3) & ~3;
+  const jsonChunk = new Uint8Array(jsonPad);
+  jsonChunk.fill(0x20);
+  jsonChunk.set(enc, 0);
+
+  const totalLen = 12 + 8 + jsonPad + 8 + binLen;
+  const glb = new Uint8Array(totalLen);
+  const dv = new DataView(glb.buffer);
+  dv.setUint32(0, 0x46546c67, true); // glTF
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, totalLen, true);
+  dv.setUint32(12, jsonPad, true);
+  dv.setUint32(16, 0x4e4f534a, true); // JSON
+  glb.set(jsonChunk, 20);
+  dv.setUint32(20 + jsonPad, binLen, true);
+  dv.setUint32(24 + jsonPad, 0x004e4942, true); // BIN
+  glb.set(bin, 28 + jsonPad);
+
+  return bytesToBase64(glb);
+}
+
+/** Generate a tiny playable PCM16 mono WAV clip (synthetic warm engine purr). */
+function makeSyntheticWavBase64(freqHz: number, durationSecs: number): string {
+  const rate = 22050;
+  const samples = Math.floor(rate * durationSecs);
+  const buf = new ArrayBuffer(44 + samples * 2);
+  const dv = new DataView(buf);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) dv.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  dv.setUint32(4, 36 + samples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  writeStr(36, "data");
+  dv.setUint32(40, samples * 2, true);
+  for (let i = 0; i < samples; i += 1) {
+    const t = i / rate;
+    const env = Math.sin(Math.PI * Math.min(1, t / durationSecs));
+    const wave =
+      Math.sin(2 * Math.PI * freqHz * t) * 0.45 +
+      Math.sin(2 * Math.PI * freqHz * 2 * t) * 0.25 +
+      Math.sin(2 * Math.PI * freqHz * 0.5 * t) * 0.2;
+    const s = Math.max(-1, Math.min(1, wave * env * 0.35));
+    dv.setInt16(44 + i * 2, Math.floor(s * 32767), true);
+  }
+  return bytesToBase64(new Uint8Array(buf));
+}
+
+function makeHexLines(offset: number, length: number, seed: number): string[] {
+  const lines: string[] = [];
+  for (let row = 0; row < length; row += 16) {
+    const addr = (offset + row).toString(16).padStart(8, "0");
+    const hexParts: string[] = [];
+    let ascii = "";
+    for (let col = 0; col < 16; col += 1) {
+      const i = offset + row + col;
+      const b =
+        i === 0 ? 0x39 : i === 1 ? 0x46 : i === 2 ? 0x50 : i === 3 ? 0x52 :
+        (Math.imul(i + seed, 1103515245) + 12345) >>> 24 & 0xff;
+      hexParts.push(b.toString(16).padStart(2, "0"));
+      ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : ".";
+    }
+    lines.push(`${addr}  ${hexParts.slice(0, 8).join(" ")}  ${hexParts.slice(8).join(" ")}  |${ascii}|`);
+  }
+  return lines;
+}
+
+const initialProfiles: GameProfile[] = [
+  {
+    id: "prof-xsx",
+    name: "Grand Theft Auto VI (XSX)",
+    game_dir: "D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo",
+    platform: "xbox_series",
+    exe_path: "D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo\\game_scarlett_master.exe",
+    external_tables_path: null,
+    external_keys_path: null,
+    created_at: "2026-12-20T10:00:00Z",
+    last_opened_at: "2026-12-26T18:00:00Z",
+    last_indexed_at: "2026-12-26T18:01:12Z",
+  },
+  {
+    id: "prof-ps5",
+    name: "Grand Theft Auto VI (PS5)",
+    game_dir: "/Volumes/LeonidaNVMe/GTAVI_PS5",
+    platform: "ps5",
+    exe_path: "/Volumes/LeonidaNVMe/GTAVI_PS5/eboot.bin",
+    external_tables_path: "/Volumes/Keys/tables.bin",
+    external_keys_path: "/Volumes/Keys/keys.bin",
+    created_at: "2026-12-22T14:20:00Z",
+    last_opened_at: "2026-12-25T20:10:00Z",
+    last_indexed_at: "2026-12-25T20:14:05Z",
+  },
+  {
+    id: "prof-moved",
+    name: "Grand Theft Auto VI (Backup Drive)",
+    game_dir: "E:\\Consoles\\XSX\\GTAVI_Retail",
+    platform: "xbox_series",
+    exe_path: null,
+    external_tables_path: null,
+    external_keys_path: null,
+    created_at: "2026-12-18T09:15:00Z",
+    last_opened_at: "2026-12-18T09:15:00Z",
+    last_indexed_at: null,
+  },
+];
+
+const mockArchives: ArchiveRow[] = [
+  {
+    id: 1,
+    virtual_path: "common.rpf",
+    disk_path: "common.rpf",
+    parent_archive_id: null,
+    file_size: 84_932_608,
+    mtime_ns: 1,
+    header_fingerprint: "a1b2c3d4",
+    toc_encrypted: true,
+    entry_count: 4,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 2,
+    virtual_path: "common.rpf/nested_patch.rpf",
+    disk_path: "common.rpf",
+    parent_archive_id: 1,
+    file_size: 1_240_064,
+    mtime_ns: 1,
+    header_fingerprint: "nested01",
+    toc_encrypted: true,
+    entry_count: 1,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 3,
+    virtual_path: "x64/levels/leonida/vehicles.rpf",
+    disk_path: "x64/levels/leonida/vehicles.rpf",
+    parent_archive_id: null,
+    file_size: 428_341_248,
+    mtime_ns: 1,
+    header_fingerprint: "veh00099",
+    toc_encrypted: true,
+    entry_count: 7,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 4,
+    virtual_path: "x64/textures.rpf",
+    disk_path: "x64/textures.rpf",
+    parent_archive_id: null,
+    file_size: 216_006_656,
+    mtime_ns: 1,
+    header_fingerprint: "tex00042",
+    toc_encrypted: true,
+    entry_count: 2,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 5,
+    virtual_path: "x64/audio/sfx.rpf",
+    disk_path: "x64/audio/sfx.rpf",
+    parent_archive_id: null,
+    file_size: 94_128_128,
+    mtime_ns: 1,
+    header_fingerprint: "aud00077",
+    toc_encrypted: false,
+    entry_count: 1,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 6,
+    virtual_path: "update/update.rpf",
+    disk_path: "update/update.rpf",
+    parent_archive_id: null,
+    file_size: 62_914_560,
+    mtime_ns: 1,
+    header_fingerprint: "upd00012",
+    toc_encrypted: true,
+    entry_count: 0,
+    status: "corrupt",
+    error_message: "Truncated TOC chunk directory (isolated safely)",
+  },
+  {
+    id: 7,
+    virtual_path: "streaming/loose_textures.ttpf",
+    disk_path: "streaming/loose_textures.ttpf",
+    parent_archive_id: null,
+    file_size: 16_777_216,
+    mtime_ns: 1,
+    header_fingerprint: "ttpf0001",
+    toc_encrypted: false,
+    entry_count: 1,
+    status: "ok",
+    error_message: null,
+  },
+];
+
+const mockEntries: EntryRow[] = [
+  {
+    id: 101,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 0,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/coupe_classic_95.zdr",
+    display_name: "coupe_classic_95.zdr",
+    extension: "zdr",
+    name64_hex: "0x9f4a2c108e441102",
+    joaat_hex: "0x9f4a2c10",
+    type_id: 112,
+    asset_kind: "drawable",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 8_304_720,
+    decoded_size: 13_086_228,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 102,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 1,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/coupe_classic_95.ztd",
+    display_name: "coupe_classic_95.ztd",
+    extension: "ztd",
+    name64_hex: "0x4b18e7d211ac00f1",
+    joaat_hex: "0x4b18e7d2",
+    type_id: 5,
+    asset_kind: "texture_dict",
+    spec_coverage: "verified",
+    storage_form: "resource",
+    stored_size: 14_260_633,
+    decoded_size: 25_333_596,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 103,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 2,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/handling.meta",
+    display_name: "handling.meta",
+    extension: "meta",
+    name64_hex: "0x8b12e901f0e3a211",
+    joaat_hex: "0x8b12e901",
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "chunked_file",
+    stored_size: 14_320,
+    decoded_size: 49_356,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 104,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 3,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/leonida_strings.gxt",
+    display_name: "leonida_strings.gxt",
+    extension: "gxt",
+    name64_hex: "0x3e74a109c72219e8",
+    joaat_hex: "0x3e74a109",
+    type_id: 18,
+    asset_kind: "text_table",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 13_107,
+    decoded_size: 13_107,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "harvested",
+  },
+  {
+    id: 105,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 4,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicle_tunables.json",
+    display_name: "vehicle_tunables.json",
+    extension: "json",
+    name64_hex: "0x1c90d4429a8102ff",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 18_841,
+    decoded_size: 18_841,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "custom_label",
+  },
+  {
+    id: 106,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 5,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/carcols.zmt",
+    display_name: "carcols.zmt",
+    extension: "zmt",
+    name64_hex: "0x7109c2b1001e4a52",
+    joaat_hex: "0x7109c2b1",
+    type_id: 11,
+    asset_kind: "metadata_psin",
+    spec_coverage: "partial",
+    storage_form: "chunked_file",
+    stored_size: 28_672,
+    decoded_size: 64_120,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 107,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 6,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/unknown_0x7a4f91c2.bin",
+    display_name: "unknown_0x7a4f91c2.bin",
+    extension: null,
+    name64_hex: "0x7a4f91c2e0218b99",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "unknown",
+    spec_coverage: "unverified_raw",
+    storage_form: "raw_file",
+    stored_size: 262_144,
+    decoded_size: 262_144,
+    is_encrypted: true,
+    is_nested_rpf: false,
+    name_source: "unresolved",
+  },
+  {
+    id: 201,
+    archive_id: 1,
+    archive_path: "common.rpf",
+    entry_index: 0,
+    virtual_path: "common.rpf/data/version.txt",
+    display_name: "data/version.txt",
+    extension: "txt",
+    name64_hex: "0xb25191f9e85dfda4",
+    joaat_hex: "0x8bfe3c0d",
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "chunked_file",
+    stored_size: 32,
+    decoded_size: 18,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 202,
+    archive_id: 1,
+    archive_path: "common.rpf",
+    entry_index: 1,
+    virtual_path: "common.rpf/data/gameconfig.rbf",
+    display_name: "data/gameconfig.rbf",
+    extension: "rbf",
+    name64_hex: "0xd44019a210f4c011",
+    joaat_hex: null,
+    type_id: 12,
+    asset_kind: "metadata_rbf0",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 4_096,
+    decoded_size: 4_096,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 203,
+    archive_id: 1,
+    archive_path: "common.rpf",
+    entry_index: 2,
+    virtual_path: "common.rpf/nested_patch.rpf",
+    display_name: "nested_patch.rpf",
+    extension: "rpf",
+    name64_hex: "0x1122334455667788",
+    joaat_hex: null,
+    type_id: 0,
+    asset_kind: "archive",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 1_240_064,
+    decoded_size: 1_240_064,
+    is_encrypted: true,
+    is_nested_rpf: true,
+    name_source: "dictionary",
+  },
+  {
+    id: 204,
+    archive_id: 2,
+    archive_path: "common.rpf/nested_patch.rpf",
+    entry_index: 0,
+    virtual_path: "common.rpf/nested_patch.rpf/patch_notes.xml",
+    display_name: "patch_notes.xml",
+    extension: "xml",
+    name64_hex: "0x55aa100199ef0234",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "chunked_file",
+    stored_size: 512,
+    decoded_size: 1_024,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 301,
+    archive_id: 4,
+    archive_path: "x64/textures.rpf",
+    entry_index: 0,
+    virtual_path: "x64/textures.rpf/vice_beach_neon.ztd",
+    display_name: "vice_beach_neon.ztd",
+    extension: "ztd",
+    name64_hex: "0x5a07d4c3aa921088",
+    joaat_hex: "0x5a07d4c3",
+    type_id: 5,
+    asset_kind: "texture_dict",
+    spec_coverage: "verified",
+    storage_form: "resource",
+    stored_size: 9_804_224,
+    decoded_size: 14_889_779,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 302,
+    archive_id: 4,
+    archive_path: "x64/textures.rpf",
+    entry_index: 1,
+    virtual_path: "x64/textures.rpf/ocean_palms_lod.zdd",
+    display_name: "ocean_palms_lod.zdd",
+    extension: "zdd",
+    name64_hex: "0xc3129e0832fa1120",
+    joaat_hex: "0xc3129e08",
+    type_id: 113,
+    asset_kind: "drawable_dict",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 2_110_400,
+    decoded_size: 3_575_644,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "harvested",
+  },
+  {
+    id: 401,
+    archive_id: 5,
+    archive_path: "x64/audio/sfx.rpf",
+    entry_index: 0,
+    virtual_path: "x64/audio/sfx.rpf/coupe_v12_engine.awc",
+    display_name: "coupe_v12_engine.awc",
+    extension: "awc",
+    name64_hex: "0xf0441b7718d30029",
+    joaat_hex: "0xf0441b77",
+    type_id: 15,
+    asset_kind: "audio_awc",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 7_235_174,
+    decoded_size: 7_235_174,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 501,
+    archive_id: 7,
+    archive_path: "streaming/loose_textures.ttpf",
+    entry_index: 0,
+    virtual_path: "streaming/loose_textures.ttpf/rds5_stream_00.ttpf",
+    display_name: "rds5_stream_00.ttpf",
+    extension: "ttpf",
+    name64_hex: "0x6601aa22bc33dd44",
+    joaat_hex: null,
+    type_id: 5,
+    asset_kind: "texture_store",
+    spec_coverage: "verified",
+    storage_form: "raw_file",
+    stored_size: 16_777_216,
+    decoded_size: 16_777_216,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+];
+
+const sampleHandlingXml = `<?xml version="1.0" encoding="UTF-8"?>
+<CHandlingDataMgr>
+  <HandlingData>
+    <Item type="CHandlingData">
+      <handlingName>COUPE95</handlingName>
+      <fMass value="1420.000000" />
+      <fInitialDragCoeff value="8.250000" />
+      <fDriveBiasFront value="0.150000" />
+      <nInitialDriveGears value="6" />
+      <fInitialDriveForce value="0.340000" />
+      <fBrakeForce value="1.150000" />
+      <fTractionCurveMax value="2.520000" />
+      <fSuspensionRaise value="-0.025000" />
+    </Item>
+  </HandlingData>
+</CHandlingDataMgr>`;
+
+const sampleTunablesJson = `{
+  "schema": "vicevi.demo.tunables/v1",
+  "vehicle": "coupe_classic_95",
+  "top_speed_kmh": 312,
+  "aero_downforce": 1.42,
+  "paint_slots": ["vice_red", "sunlit_lime", "carbon_slate"],
+  "verified": true
+}`;
+
+const samplePsinXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- Read-Only PSIN PSO v122 DOM (unverified sections preserved untouched) -->
+<CVehicleModelInfoVarGlobal>
+  <Colours>
+    <Item>
+      <metallicID value="3" />
+      <specColourIndex value="112" />
+      <colorName>Coral Sunset</colorName>
+    </Item>
+  </Colours>
+</CVehicleModelInfoVarGlobal>`;
+
+const samplePeaks = Array.from({ length: 200 }, (_, i) => {
+  const x = i / 200;
+  return Math.min(1, Math.max(0.08, Math.abs(Math.sin(x * 26) * 0.65 + Math.cos(x * 7) * 0.35) * (0.4 + 0.6 * Math.sin(x * Math.PI))));
+});
+
+class BrowserPreviewState {
+  profiles: ProfileStoreData = {
+    last_active_profile_id: "prof-xsx",
+    profiles: structuredClone(initialProfiles),
+  };
+
+  textContents = new Map<string, string>([
+    ["0x8b12e901f0e3a211", sampleHandlingXml],
+    ["0x1c90d4429a8102ff", sampleTunablesJson],
+    ["0xb25191f9e85dfda4", "vicevi-demo-1.0.0\n"],
+    ["0xd44019a210f4c011", "<GameConfig><MaxVehicles value=\"128\" /></GameConfig>"],
+    ["0x55aa100199ef0234", "<PatchNotes><Build>synthetic-rpf9</Build></PatchNotes>"],
+  ]);
+
+  editState: ChangeSetState = {
+    edit_mode_enabled: false,
+    changes: [
+      {
+        id: "0x8b12e901f0e3a211_t255",
+        archive_rel_path: "x64/levels/leonida/vehicles.rpf",
+        entry_path: "handling.meta",
+        entry_name64_hex: "0x8b12e901f0e3a211",
+        type_id: 255,
+        kind: "text",
+        base_sha256: "e3b0c44298fc1c149afbf4c8996fb924",
+        staged_file: "mods/workspace/x64_levels_leonida_vehicles.rpf/handling.meta",
+        new_size: 49356,
+        updated_at: "2026-12-26T18:10:00Z",
+      },
+      {
+        id: "0x3e74a109c72219e8_t18",
+        archive_rel_path: "x64/levels/leonida/vehicles.rpf",
+        entry_path: "leonida_strings.gxt",
+        entry_name64_hex: "0x3e74a109c72219e8",
+        type_id: 18,
+        kind: "gxt",
+        base_sha256: "9b1e2349ac80f12b78a4a2d155ef0911",
+        staged_file: "mods/workspace/x64_levels_leonida_vehicles.rpf/leonida_strings.gxt",
+        new_size: 13107,
+        updated_at: "2026-12-26T18:12:00Z",
+      },
+    ],
+  };
+
+  mods: InstalledMod[] = [
+    {
+      id: "mod-1",
+      name: "Coupe Classic '95 Handling & Tunables",
+      version: "1.4.2",
+      description: "by LeonidaWorks · handling.meta, coupe_classic_95.zdr",
+      package_dir: "mods/packages/coupe_handling",
+      enabled: true,
+      load_order: 0,
+      installed_at: "2026-12-24T12:00:00Z",
+    },
+    {
+      id: "mod-2",
+      name: "Ocean Beach Neon & Palms 4K",
+      version: "2.1.0",
+      description: "by CoastalDev · 14 .ztd texture dictionaries",
+      package_dir: "mods/packages/ocean_beach_4k",
+      enabled: true,
+      load_order: 1,
+      installed_at: "2026-12-24T15:00:00Z",
+    },
+    {
+      id: "mod-3",
+      name: "Realistic Police Dispatch & Sirens",
+      version: "1.0.8",
+      description: "by RAGEAudio · police_sirens.awc, dispatch.rel",
+      package_dir: "mods/packages/police_audio",
+      enabled: true,
+      load_order: 2,
+      installed_at: "2026-12-25T09:00:00Z",
+    },
+    {
+      id: "mod-4",
+      name: "Keys Traffic Density Overhaul",
+      version: "0.9.4",
+      description: "by TrafficLab · popcycle.dat, popgroups.zmt",
+      package_dir: "mods/packages/traffic_overhaul",
+      enabled: true,
+      load_order: 3,
+      installed_at: "2026-12-25T16:30:00Z",
+    },
+    {
+      id: "mod-5",
+      name: "Sport Boat Physics & Wake",
+      version: "1.2.0",
+      description: "by MarineMod · handling.meta, vehicle_tunables.json",
+      package_dir: "mods/packages/sport_boat_wake",
+      enabled: true,
+      load_order: 4,
+      installed_at: "2026-12-26T08:00:00Z",
+    },
+    {
+      id: "mod-6",
+      name: "Legacy Keytable Patch (Unverified)",
+      version: "0.3.1",
+      description: "by Unknown · Blocked by RPF9 RSA signature guard",
+      package_dir: "mods/packages/legacy_blocked",
+      enabled: false,
+      load_order: 5,
+      installed_at: "2026-12-26T11:20:00Z",
+    },
+  ];
+
+  receipts: DeployReceipt[] = [
+    {
+      id: "pre_deploy_20261226",
+      deployed_at: "2026-12-26T17:40:00Z",
+      target_dir: "D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo\\mods",
+      written_files: [
+        "x64/levels/leonida/vehicles.rpf",
+        "x64/textures.rpf",
+        "common.rpf",
+      ],
+      backups: [
+        ["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"],
+      ],
+      mods_included: [
+        "Coupe Classic '95 Handling & Tunables",
+        "Ocean Beach Neon & Palms 4K",
+      ],
+    },
+  ];
+
+  indexListeners = new Set<(p: IndexProgress) => void>();
+  indexTimer: number | null = null;
+  indexStatus: IndexProgress = {
+    profile_id: "prof-xsx",
+    state: "completed",
+    phase: "done",
+    current_archive: null,
+    archives_done: mockArchives.length,
+    archives_total: mockArchives.length,
+    archives_skipped_unchanged: 0,
+    archives_failed: 1,
+    entries_indexed: mockEntries.length,
+    bytes_scanned: 804_290_388,
+    bytes_total: 804_290_388,
+    eta_seconds: 0,
+    warnings: ["update/update.rpf: Truncated TOC chunk directory (isolated safely)"],
+  };
+
+  cachedGlb: string | null = null;
+  cachedWav: string | null = null;
+  cachedTextures: Record<string, string | null> | null = null;
+
+  getGlb(): string {
+    if (!this.cachedGlb) this.cachedGlb = makeSyntheticCarGlbBase64();
+    return this.cachedGlb;
+  }
+
+  getWav(): string {
+    if (!this.cachedWav) this.cachedWav = makeSyntheticWavBase64(130, 1.4);
+    return this.cachedWav;
+  }
+
+  getTextures(): Record<string, string | null> {
+    if (!this.cachedTextures) {
+      this.cachedTextures = {
+        albedo: makeProceduralTexturePng(256, 160, "#c8324a", "#1f2937", "ALBEDO · BC7"),
+        normal: makeProceduralTexturePng(256, 160, "#7f7fff", "#50b4ff", "NORMAL · BC5"),
+        orm: makeProceduralTexturePng(256, 160, "#d8e32f", "#276749", "ORM · BC7"),
+      };
+    }
+    return this.cachedTextures;
+  }
+
+  emitIndex(next: IndexProgress) {
+    this.indexStatus = next;
+    this.indexListeners.forEach((fn) => fn(next));
+  }
+}
+
+const state = new BrowserPreviewState();
+
+export const previewMock = {
+  detectInstallations: async (): Promise<DetectedInstallation[]> => [
+    {
+      path: "D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo",
+      platform: "xbox_series",
+      executable: "game_scarlett_master.exe",
+      rpf_count: 6,
+      source: "auto-scan",
+    },
+    {
+      path: "/Volumes/LeonidaNVMe/GTAVI_PS5",
+      platform: "ps5",
+      executable: "eboot.bin",
+      rpf_count: 6,
+      source: "auto-scan",
+    },
+  ],
+
+  getProfiles: async (): Promise<ProfileStoreData> => structuredClone(state.profiles),
+
+  createDemoProfile: async (name: string, targetDir: string): Promise<GameProfile> => {
+    const prof: GameProfile = {
+      id: `prof-demo-${Date.now()}`,
+      name,
+      game_dir: targetDir || "/tmp/vicevi-demo",
+      platform: "synthetic_demo",
+      exe_path: `${targetDir || "/tmp/vicevi-demo"}/game_scarlett_master.exe`,
+      external_tables_path: null,
+      external_keys_path: null,
+      created_at: new Date().toISOString(),
+      last_opened_at: new Date().toISOString(),
+      last_indexed_at: new Date().toISOString(),
+    };
+    state.profiles.profiles.push(prof);
+    state.profiles.last_active_profile_id = prof.id;
+    return structuredClone(prof);
+  },
+
+  addProfile: async (name: string, gameDir: string, platform?: PlatformKind): Promise<GameProfile> => {
+    const prof: GameProfile = {
+      id: `prof-${Date.now()}`,
+      name,
+      game_dir: gameDir,
+      platform: platform ?? "xbox_series",
+      exe_path: `${gameDir}/game_scarlett_master.exe`,
+      external_tables_path: null,
+      external_keys_path: null,
+      created_at: new Date().toISOString(),
+      last_opened_at: new Date().toISOString(),
+      last_indexed_at: null,
+    };
+    state.profiles.profiles.push(prof);
+    state.profiles.last_active_profile_id = prof.id;
+    return structuredClone(prof);
+  },
+
+  setActiveProfile: async (idOrName: string): Promise<GameProfile> => {
+    const p = state.profiles.profiles.find((x) => x.id === idOrName || x.name === idOrName);
+    if (!p) throw new Error(`Profile '${idOrName}' not found`);
+    p.last_opened_at = new Date().toISOString();
+    state.profiles.last_active_profile_id = p.id;
+    return structuredClone(p);
+  },
+
+  validateProfile: async (idOrName: string): Promise<ProfileValidation> => {
+    const p = state.profiles.profiles.find((x) => x.id === idOrName || x.name === idOrName);
+    if (!p) {
+      return {
+        profile_id: idOrName,
+        status: "moved_or_missing",
+        message: "Profile not found.",
+        rpf_count: 0,
+        exe_found: false,
+      };
+    }
+    if (p.id === "prof-moved" && p.game_dir.startsWith("E:\\")) {
+      return {
+        profile_id: p.id,
+        status: "moved_or_missing",
+        message: `Missing game folder: ${p.game_dir}`,
+        rpf_count: 0,
+        exe_found: false,
+      };
+    }
+    return {
+      profile_id: p.id,
+      status: "valid",
+      message: "RPF9 archive layout and executable validated.",
+      rpf_count: mockArchives.filter((a) => !a.parent_archive_id).length,
+      exe_found: true,
+    };
+  },
+
+  relinkProfile: async (idOrName: string, newDir: string): Promise<GameProfile> => {
+    const p = state.profiles.profiles.find((x) => x.id === idOrName || x.name === idOrName);
+    if (!p) throw new Error("Profile not found");
+    p.game_dir = newDir;
+    p.exe_path = `${newDir}/game_scarlett_master.exe`;
+    return structuredClone(p);
+  },
+
+  startIndex: async (profileId: string, fullReindex = false): Promise<IndexProgress> => {
+    if (state.indexTimer !== null) window.clearInterval(state.indexTimer);
+    let step = 0;
+    const total = mockArchives.length;
+    state.emitIndex({
+      profile_id: profileId,
+      state: "running",
+      phase: fullReindex ? "full-reindex" : "scanning",
+      current_archive: mockArchives[0].virtual_path,
+      archives_done: 0,
+      archives_total: total,
+      archives_skipped_unchanged: 0,
+      archives_failed: 0,
+      entries_indexed: 0,
+      bytes_scanned: 0,
+      bytes_total: 804_290_388,
+      eta_seconds: 2.1,
+      warnings: [],
+    });
+
+    return await new Promise<IndexProgress>((resolve) => {
+      state.indexTimer = window.setInterval(() => {
+        if (state.indexStatus.state === "paused") return;
+        if (state.indexStatus.state === "cancelled") {
+          if (state.indexTimer !== null) window.clearInterval(state.indexTimer);
+          state.indexTimer = null;
+          resolve(state.indexStatus);
+          return;
+        }
+        step += 1;
+        const done = Math.min(step, total);
+        const cur = mockArchives[Math.min(done - 1, total - 1)];
+        const isLast = done >= total;
+        const next: IndexProgress = {
+          profile_id: profileId,
+          state: isLast ? "completed" : "running",
+          phase: isLast ? "done" : "parsing-toc",
+          current_archive: isLast ? null : cur.virtual_path,
+          archives_done: done,
+          archives_total: total,
+          archives_skipped_unchanged: fullReindex ? 0 : Math.min(2, done),
+          archives_failed: done >= 6 ? 1 : 0,
+          entries_indexed: Math.round((done / total) * mockEntries.length),
+          bytes_scanned: Math.round((done / total) * 804_290_388),
+          bytes_total: 804_290_388,
+          eta_seconds: isLast ? 0 : Math.max(0.2, (total - done) * 0.35),
+          warnings: done >= 6 ? ["update/update.rpf: Truncated TOC chunk directory (isolated safely)"] : [],
+        };
+        state.emitIndex(next);
+        if (isLast) {
+          if (state.indexTimer !== null) window.clearInterval(state.indexTimer);
+          state.indexTimer = null;
+          resolve(next);
+        }
+      }, 320);
+    });
+  },
+
+  pauseIndex: async () => {
+    if (state.indexStatus.state === "running") {
+      state.emitIndex({ ...state.indexStatus, state: "paused", phase: "paused" });
+    }
+  },
+
+  resumeIndex: async () => {
+    if (state.indexStatus.state === "paused") {
+      state.emitIndex({ ...state.indexStatus, state: "running", phase: "parsing-toc" });
+    }
+  },
+
+  cancelIndex: async () => {
+    state.emitIndex({ ...state.indexStatus, state: "cancelled", phase: "cancelled", current_archive: null });
+  },
+
+  getIndexStatus: async (): Promise<IndexProgress> => ({ ...state.indexStatus }),
+
+  onIndexProgress: async (handler: (p: IndexProgress) => void) => {
+    state.indexListeners.add(handler);
+    return () => {
+      state.indexListeners.delete(handler);
+    };
+  },
+
+  listArchives: async (): Promise<ArchiveRow[]> => structuredClone(mockArchives),
+
+  listArchiveEntries: async (_profileId: string, archivePath: string): Promise<EntryRow[]> =>
+    structuredClone(mockEntries.filter((e) => e.archive_path === archivePath)),
+
+  searchEntries: async (_profileId: string, query: SearchQuery): Promise<SearchResultPage> => {
+    const q = query.text.trim().toLowerCase();
+    const filterMatch = (e: EntryRow) => {
+      if (query.asset_kind && e.asset_kind !== query.asset_kind) return false;
+      if (query.spec_coverage && e.spec_coverage !== query.spec_coverage) return false;
+      if (query.extension && e.extension !== query.extension) return false;
+      return true;
+    };
+    const exact = mockEntries.filter((e) => {
+      if (!filterMatch(e)) return false;
+      if (!q) return true;
+      return (
+        e.display_name.toLowerCase().includes(q) ||
+        e.virtual_path.toLowerCase().includes(q) ||
+        e.name64_hex.toLowerCase().includes(q) ||
+        (e.joaat_hex?.toLowerCase().includes(q) ?? false) ||
+        (e.extension?.toLowerCase().includes(q) ?? false)
+      );
+    });
+    let usedFuzzy = false;
+    let items = exact;
+    if (exact.length === 0 && q.length >= 3) {
+      items = mockEntries.filter(
+        (e) =>
+          filterMatch(e) &&
+          [...q].every((ch) => e.display_name.toLowerCase().includes(ch))
+      );
+      usedFuzzy = items.length > 0;
+    }
+    return {
+      items: structuredClone(items),
+      total_returned: items.length,
+      used_fuzzy_fallback: usedFuzzy,
+    };
+  },
+
+  previewEntry: async (
+    _profileId: string,
+    _archivePath: string,
+    entryName64Hex: string,
+    _typeId: number,
+    hexOffset = 0
+  ): Promise<AssetPreview> => {
+    const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
+    if (!entry) {
+      return {
+        kind: "unknown",
+        coverage: "unverified_raw",
+        editable: false,
+        summary: "Unverified binary preview",
+        warnings: ["Entry not found in preview fixture."],
+        payload: {
+          type: "raw",
+          info: {
+            total_size: 4096,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            magic_ascii: "9FPR",
+            magic_hex: "39 46 50 52",
+            entropy_bits_per_byte: 4.1,
+            page_offset: hexOffset,
+            page_len: 512,
+            hex_lines: makeHexLines(hexOffset, 512, 7),
+            reason: "Unverified format — safe read-only hex inspector.",
+          },
+        },
+      };
+    }
+
+    if (entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store") {
+      const tex = state.getTextures();
+      return {
+        kind: entry.asset_kind,
+        coverage: "verified",
+        editable: true,
+        summary: `${entry.asset_kind === "texture_store" ? "RDS5/ETPF store" : ".ztd dictionary"} (3 textures)`,
+        payload: {
+          type: "textures",
+          textures: [
+            {
+              name: "coupe_body_albedo",
+              hash_hex: "0x4b18e7d200000001",
+              width: 1024,
+              height: 640,
+              mips: 10,
+              dxgi: 98,
+              format_name: "BC7_UNORM",
+              tile_mode: 2,
+              png_base64: tex.albedo,
+              note: null,
+            },
+            {
+              name: "coupe_body_normal",
+              hash_hex: "0x4b18e7d200000002",
+              width: 1024,
+              height: 640,
+              mips: 10,
+              dxgi: 83,
+              format_name: "BC5_UNORM",
+              tile_mode: 2,
+              png_base64: tex.normal,
+              note: null,
+            },
+            {
+              name: "coupe_body_orm",
+              hash_hex: "0x4b18e7d200000003",
+              width: 512,
+              height: 320,
+              mips: 9,
+              dxgi: 98,
+              format_name: "BC7_UNORM",
+              tile_mode: 1,
+              png_base64: tex.orm,
+              note: null,
+            },
+          ],
+        },
+      };
+    }
+
+    if (entry.asset_kind === "drawable" || entry.asset_kind === "drawable_dict") {
+      return {
+        kind: entry.asset_kind,
+        coverage: "partial",
+        editable: false,
+        summary: "1 drawable, 192 verts, 96 tris",
+        warnings: ["3D drawables are read-only (preview + glTF export) in v1."],
+        payload: {
+          type: "model",
+          summary: {
+            drawable_count: 1,
+            primitive_count: 8,
+            vertex_count: 192,
+            triangle_count: 96,
+            aabb_min: [-1.08, -0.01, -2.12],
+            aabb_max: [1.08, 1.06, 2.12],
+            names: ["synthetic_coupe_lod0"],
+          },
+          glb_base64: state.getGlb(),
+        },
+      };
+    }
+
+    if (entry.asset_kind === "metadata_psin") {
+      return {
+        kind: "metadata_psin",
+        coverage: "partial",
+        editable: false,
+        summary: "PSIN PSO v122 (14 nodes, 3 structs)",
+        warnings: ["PSIN contains unverified sections (LSNS/LGID/LRSC/CHKS); read-only view."],
+        payload: {
+          type: "text",
+          language: "xml",
+          content: samplePsinXml,
+          line_count: samplePsinXml.split("\n").length,
+        },
+      };
+    }
+
+    if (entry.asset_kind === "xml_text" || entry.asset_kind === "metadata_rbf0") {
+      const content = state.textContents.get(entry.name64_hex) ?? "<Empty />";
+      const language = content.trimStart().startsWith("{")
+        ? "json"
+        : content.trimStart().startsWith("<")
+          ? "xml"
+          : "text";
+      return {
+        kind: entry.asset_kind,
+        coverage: "verified",
+        editable: true,
+        summary: `UTF-8 ${language.toUpperCase()} (${content.split("\n").length} lines)`,
+        payload: {
+          type: "text",
+          language,
+          content,
+          line_count: content.split("\n").length,
+        },
+      };
+    }
+
+    if (entry.asset_kind === "text_table") {
+      return {
+        kind: "text_table",
+        coverage: "verified",
+        editable: true,
+        summary: "0DRP text table (8 entries)",
+        payload: {
+          type: "text_table",
+          groups: 2,
+          string_pages: 1,
+          entries: [
+            { hash: 0x11aa22bb, hash_hex: "0x11aa22bb", text: "Coupe Classic '95" },
+            { hash: 0x22bb33cc, hash_hex: "0x22bb33cc", text: "Leonida Keys" },
+            { hash: 0x33cc44dd, hash_hex: "0x33cc44dd", text: "Ocean Beach Strip" },
+            { hash: 0x44dd55ee, hash_hex: "0x44dd55ee", text: "Grassrivers Wetlands" },
+            { hash: 0x55ee66ff, hash_hex: "0x55ee66ff", text: "Garage Ready" },
+            { hash: 0x66ff7700, hash_hex: "0x66ff7700", text: "Sport Exhaust" },
+            { hash: 0x77008811, hash_hex: "0x77008811", text: "Night Cruiser" },
+            { hash: 0x88119922, hash_hex: "0x88119922", text: "Synthetic Demo Label" },
+          ],
+        },
+      };
+    }
+
+    if (entry.asset_kind === "audio_awc") {
+      return {
+        kind: "audio_awc",
+        coverage: "verified",
+        editable: true,
+        summary: "ADAT AWC bank (2 streams)",
+        payload: {
+          type: "audio",
+          streams: [
+            {
+              index: 0,
+              id: 0x1044001,
+              codec_name: "PCM16",
+              codec_id: 0,
+              sample_rate: 22050,
+              samples: 30870,
+              duration_secs: 1.4,
+              export_ext: "wav",
+              waveform_peaks: samplePeaks,
+            },
+            {
+              index: 1,
+              id: 0x1044002,
+              codec_name: "Opus",
+              codec_id: 1,
+              sample_rate: 48000,
+              samples: 67200,
+              duration_secs: 1.4,
+              export_ext: "opus",
+              waveform_peaks: samplePeaks.map((v, i) => Math.min(1, v * (0.7 + (i % 5) * 0.08))),
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      kind: "unknown",
+      coverage: "unverified_raw",
+      editable: false,
+      summary: `Raw binary (${entry.decoded_size} bytes, entropy 7.82 bits/B)`,
+      warnings: ["Unverified encrypted or undocumented binary — safe read-only hex inspector."],
+      payload: {
+        type: "raw",
+        info: {
+          total_size: entry.decoded_size,
+          sha256: "7a4f91c2e0218b99d4310c4a2e8b0019f73c2a1e91d483ab02fc981e473c22a1",
+          magic_ascii: "9FPR",
+          magic_hex: "39 46 50 52 09 00 00 00",
+          entropy_bits_per_byte: 7.82,
+          page_offset: hexOffset,
+          page_len: 512,
+          hex_lines: makeHexLines(hexOffset, 512, 42),
+          reason: "Unverified encrypted payload — structured repacking blocked.",
+        },
+      },
+    };
+  },
+
+  setCustomLabel: async (_profileId: string, hash64Hex: string, _joaatHex: string | null, label: string) => {
+    const entry = mockEntries.find((e) => e.name64_hex === hash64Hex);
+    if (entry) {
+      entry.display_name = label;
+      entry.name_source = "custom_label";
+    }
+  },
+
+  importNameDictionary: async (): Promise<ImportNameDictionaryStats> => ({
+    lines_read: 1240,
+    entries_added: 38,
+    mismatched_hashes: 0,
+  }),
+
+  getEditWorkspace: async (): Promise<ChangeSetState> => structuredClone(state.editState),
+
+  setEditMode: async (_profileId: string, enabled: boolean): Promise<ChangeSetState> => {
+    state.editState.edit_mode_enabled = enabled;
+    return structuredClone(state.editState);
+  },
+
+  stageTextEdit: async (
+    _profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    newText: string
+  ): Promise<StagedChange> => {
+    state.textContents.set(entryName64Hex, newText);
+    const id = `${entryName64Hex}_t${typeId}`;
+    const change: StagedChange = {
+      id,
+      archive_rel_path: archiveRelPath,
+      entry_path: entryPath,
+      entry_name64_hex: entryName64Hex,
+      type_id: typeId,
+      kind: "text",
+      base_sha256: "e3b0c44298fc1c149afbf4c8996fb924",
+      staged_file: `mods/workspace/${archiveRelPath.replace(/[\\/]/g, "_")}/${entryPath}`,
+      new_size: new TextEncoder().encode(newText).length,
+      updated_at: new Date().toISOString(),
+    };
+    state.editState.changes = state.editState.changes.filter(
+      (c) => !(c.archive_rel_path === archiveRelPath && c.id === id)
+    );
+    state.editState.changes.push(change);
+    return structuredClone(change);
+  },
+
+  revertStagedChange: async (_profileId: string, archiveRelPath: string, changeId: string): Promise<boolean> => {
+    const before = state.editState.changes.length;
+    state.editState.changes = state.editState.changes.filter(
+      (c) => !(c.archive_rel_path === archiveRelPath && c.id === changeId)
+    );
+    return state.editState.changes.length !== before;
+  },
+
+  revertAllStagedChanges: async (): Promise<ChangeSetState> => {
+    state.editState.changes = [];
+    return structuredClone(state.editState);
+  },
+
+  exportStagedAsMod: async (
+    _profileId: string,
+    modName: string,
+    version: string,
+    description: string,
+    outDir: string,
+    installIntoManager: boolean
+  ): Promise<string> => {
+    if (installIntoManager) {
+      state.mods.push({
+        id: `mod-${Date.now()}`,
+        name: modName,
+        version,
+        description: description || `Exported from ${state.editState.changes.length} staged change(s)`,
+        package_dir: outDir,
+        enabled: true,
+        load_order: state.mods.length,
+        installed_at: new Date().toISOString(),
+      });
+    }
+    return outDir;
+  },
+
+  listMods: async (): Promise<InstalledMod[]> => structuredClone(state.mods),
+
+  installModFolder: async (_profileId: string, folderPath: string): Promise<InstalledMod> => {
+    const mod: InstalledMod = {
+      id: `mod-${Date.now()}`,
+      name: folderPath.split(/[\\/]/).pop() || "Custom Mod Package",
+      version: "1.0.0",
+      description: `Installed from ${folderPath}`,
+      package_dir: folderPath,
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+    };
+    state.mods.push(mod);
+    return structuredClone(mod);
+  },
+
+  installModPackage: async (profileId: string, packagePath: string): Promise<InstalledMod> =>
+    previewMock.installModFolder(profileId, packagePath),
+
+  setModEnabled: async (_profileId: string, modId: string, enabled: boolean): Promise<boolean> => {
+    const m = state.mods.find((x) => x.id === modId);
+    if (!m) return false;
+    m.enabled = enabled;
+    return true;
+  },
+
+  reorderMods: async (_profileId: string, orderedIds: string[]): Promise<InstalledMod[]> => {
+    const byId = new Map(state.mods.map((m) => [m.id, m]));
+    const next: InstalledMod[] = [];
+    orderedIds.forEach((id, idx) => {
+      const m = byId.get(id);
+      if (m) {
+        next.push({ ...m, load_order: idx });
+        byId.delete(id);
+      }
+    });
+    for (const rem of byId.values()) next.push({ ...rem, load_order: next.length });
+    state.mods = next;
+    return structuredClone(state.mods);
+  },
+
+  checkDeploy: async (): Promise<DeployPreflight> => {
+    const legacyEnabled = state.mods.some((m) => m.id === "mod-6" && m.enabled);
+    return {
+      ok: !legacyEnabled,
+      archives: [
+        { archive: "x64/levels/leonida/vehicles.rpf", mode: "in_place_signed", patch_count: 2, refusals: [] },
+        { archive: "x64/textures.rpf", mode: "in_place_signed", patch_count: 1, refusals: [] },
+        { archive: "common.rpf", mode: "full_rebuild", patch_count: 2, refusals: [] },
+        { archive: "x64/audio/sfx.rpf", mode: "full_rebuild", patch_count: 1, refusals: [] },
+        {
+          archive: "update/update.rpf",
+          mode: "refused",
+          patch_count: 0,
+          refusals: ["Truncated TOC chunk directory — unsafe to rebuild"],
+        },
+      ],
+      conflicts: [
+        {
+          archive: "x64/levels/leonida/vehicles.rpf",
+          entry_path: "handling.meta",
+          mods: ["Coupe Classic '95 Handling & Tunables", "Sport Boat Physics & Wake"],
+          resolution: "auto_merge_structural",
+        },
+        {
+          archive: "common.rpf",
+          entry_path: "popcycle.dat",
+          mods: ["Keys Traffic Density Overhaul", "Realistic Police Dispatch & Sirens"],
+          resolution: "last_mod_wins",
+        },
+        {
+          archive: "x64/levels/leonida/vehicles.rpf",
+          entry_path: "vehicle_tunables.json",
+          mods: ["Coupe Classic '95 Handling & Tunables", "Sport Boat Physics & Wake"],
+          resolution: "last_mod_wins",
+        },
+      ],
+      errors: legacyEnabled ? ["Legacy Keytable Patch (Unverified) blocked by RPF9 signature guard."] : [],
+    };
+  },
+
+  deployMods: async (_profileId: string, targetDir: string): Promise<DeployReceipt> => {
+    const receipt: DeployReceipt = {
+      id: `deploy_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}_${state.receipts.length + 1}`,
+      deployed_at: new Date().toISOString(),
+      target_dir: targetDir,
+      written_files: ["x64/levels/leonida/vehicles.rpf", "x64/textures.rpf", "common.rpf"],
+      backups: [["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"]],
+      mods_included: state.mods.filter((m) => m.enabled).map((m) => m.name),
+    };
+    state.receipts.unshift(receipt);
+    return structuredClone(receipt);
+  },
+
+  listDeployReceipts: async (): Promise<DeployReceipt[]> => structuredClone(state.receipts),
+
+  rollbackDeploy: async (_profileId: string, receiptId: string): Promise<boolean> => {
+    const before = state.receipts.length;
+    state.receipts = state.receipts.filter((r) => r.id !== receiptId);
+    return state.receipts.length !== before;
+  },
+
+  extractEntryToFile: async (
+    _profileId: string,
+    _archivePath: string,
+    _entryName64Hex: string,
+    _typeId: number,
+    destPath: string
+  ): Promise<ExtractResult> => ({
+    path: destPath,
+    bytes_written: 49356,
+  }),
+
+  exportAudioStream: async (): Promise<ExportedAudioStream> => ({
+    ext: "wav",
+    mime: "audio/wav",
+    data_base64: state.getWav(),
+  }),
+};

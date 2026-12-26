@@ -253,3 +253,23 @@ export interface DeployReceipt {
   backups: [string, string, string][];
   mods_included: string[];
 }
+
+export interface ExtractResult {
+  path: string;
+  bytes_written: number;
+}
+
+export interface ExportedAudioStream {
+  ext: string;
+  mime: string;
+  data_base64: string;
+}
+
+export interface ImportNameDictionaryStats {
+  lines_read: number;
+  entries_added: number;
+  mismatched_hashes: number;
+}
+
+export type AppView = "onboarding" | "explorer" | "mods";
+

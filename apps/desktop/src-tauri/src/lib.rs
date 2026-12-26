@@ -40,6 +40,13 @@ pub fn run() {
             commands::check_deploy,
             commands::deploy_mods,
             commands::rollback_deploy,
+            commands::install_mod_package,
+            commands::reorder_mods,
+            commands::list_deploy_receipts,
+            commands::revert_all_staged_changes,
+            commands::export_staged_as_mod,
+            commands::extract_entry_to_file,
+            commands::export_audio_stream,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ViceVI");

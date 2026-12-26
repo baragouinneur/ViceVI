@@ -1,0 +1,216 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Download, Pause, Play, Repeat } from "lucide-react";
+import type { AwcStreamSummary, ExportedAudioStream } from "../../types/vicevi";
+import { base64ToBytes, formatDuration, triggerDownloadBytes } from "../../utils/format";
+
+interface AudioInspectorProps {
+  streams: AwcStreamSummary[];
+  onExportStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+}
+
+export const AudioInspector: React.FC<AudioInspectorProps> = ({ streams, onExportStream }) => {
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [loop, setLoop] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const urlRef = useRef<string | null>(null);
+
+  const stream = streams[activeIdx] ?? streams[0];
+
+  const stopAndCleanup = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (urlRef.current) {
+      URL.revokeObjectURL(urlRef.current);
+      urlRef.current = null;
+    }
+    setPlaying(false);
+    setProgress(0);
+  };
+
+  useEffect(() => {
+    stopAndCleanup();
+    return stopAndCleanup;
+  }, [streams, activeIdx]);
+
+  const handleTogglePlay = async () => {
+    if (!stream) return;
+    if (playing && audioRef.current) {
+      audioRef.current.pause();
+      setPlaying(false);
+      return;
+    }
+    if (audioRef.current) {
+      await audioRef.current.play().catch(() => {});
+      setPlaying(true);
+      return;
+    }
+    setLoading(true);
+    try {
+      const exported = await onExportStream(stream.index);
+      const bytes = base64ToBytes(exported.data_base64);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy], { type: exported.mime });
+      const url = URL.createObjectURL(blob);
+      urlRef.current = url;
+      const el = new Audio(url);
+      el.loop = loop;
+      el.ontimeupdate = () => {
+        if (el.duration > 0) setProgress(el.currentTime / el.duration);
+      };
+      el.onended = () => {
+        setPlaying(false);
+        setProgress(0);
+      };
+      audioRef.current = el;
+      await el.play().catch(() => {});
+      setPlaying(true);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!stream) return;
+    const exported = await onExportStream(stream.index);
+    triggerDownloadBytes(
+      base64ToBytes(exported.data_base64),
+      `stream_${stream.id.toString(16)}.${exported.ext}`,
+      exported.mime
+    );
+  };
+
+  const waveCanvasRef = useRef<HTMLCanvasElement>(null);
+  const peaks = stream?.waveform_peaks.length ? stream.waveform_peaks : [0.2];
+
+  useEffect(() => {
+    const canvas = waveCanvasRef.current;
+    if (!canvas) return;
+    const draw = () => {
+      const parentW = canvas.parentElement?.clientWidth || 300;
+      const w = Math.max(120, parentW - 16);
+      const h = 52;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const barCount = Math.min(peaks.length, Math.max(40, Math.floor(w / 4)));
+      const step = w / barCount;
+      const barW = Math.max(1.5, step - 1.5);
+      const playedX = progress * w;
+
+      for (let i = 0; i < barCount; i += 1) {
+        const srcIdx = Math.floor((i / barCount) * peaks.length);
+        const amp = Math.max(0.08, Math.min(1, peaks[srcIdx] ?? 0.1));
+        const bh = Math.round(amp * (h - 4));
+        const x = i * step;
+        const y = (h - bh) / 2;
+        ctx.fillStyle = progress > 0 && x <= playedX ? "#d8e32f" : "rgba(161, 161, 166, 0.42)";
+        ctx.fillRect(x, y, barW, bh);
+      }
+    };
+    draw();
+    const ro = new ResizeObserver(draw);
+    if (canvas.parentElement) ro.observe(canvas.parentElement);
+    return () => ro.disconnect();
+  }, [peaks, progress]);
+
+  if (!stream) return <div className="empty-state">No audio streams in bank.</div>;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="kv-card">
+        {streams.map((s, idx) => (
+          <button
+            key={s.id}
+            type="button"
+            className="kv-row"
+            style={{
+              width: "100%",
+              background: idx === activeIdx ? "var(--elevated)" : "transparent",
+              textAlign: "left",
+            }}
+            onClick={() => setActiveIdx(idx)}
+          >
+            <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
+              <span className={`status-dot ${idx === activeIdx ? "dot-accent" : "dot-muted"}`} />
+              <span className="mono" style={{ fontSize: 11.5 }}>
+                0x{s.id.toString(16)}
+              </span>
+            </span>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span className="pill pill-green" style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                {s.codec_name}
+              </span>
+              <span className="mono tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
+                {formatDuration(s.duration_secs)}
+              </span>
+            </span>
+          </button>
+        ))}
+      </div>
+
+      <div
+        className="waveform-bars"
+        role="slider"
+        aria-label="Waveform scrubber"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progress * 100)}
+        tabIndex={0}
+        onClick={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          setProgress(ratio);
+          if (audioRef.current && audioRef.current.duration > 0) {
+            audioRef.current.currentTime = ratio * audioRef.current.duration;
+          }
+        }}
+      >
+        <canvas ref={waveCanvasRef} style={{ display: "block", width: "100%", height: 52 }} />
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "inline-flex", gap: 6 }}>
+          <button type="button" className="btn btn-primary btn-sm" disabled={loading} onClick={handleTogglePlay}>
+            {playing ? <Pause size={12} /> : <Play size={12} />}
+            <span>{loading ? "Loading" : playing ? "Pause" : "Play"}</span>
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${loop ? "btn-outline-accent" : "btn-secondary"}`}
+            onClick={() => {
+              const next = !loop;
+              setLoop(next);
+              if (audioRef.current) audioRef.current.loop = next;
+            }}
+            title="Toggle loop"
+          >
+            <Repeat size={12} />
+          </button>
+        </div>
+
+        <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload}>
+          <Download size={12} /> .{stream.export_ext}
+        </button>
+      </div>
+
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <span className="pill pill-neutral pill-mono">{stream.sample_rate.toLocaleString()} Hz</span>
+        <span className="pill pill-neutral pill-mono">{stream.samples.toLocaleString()} samples</span>
+        <span className="pill pill-neutral pill-mono">{formatDuration(stream.duration_secs)}</span>
+      </div>
+    </div>
+  );
+};
