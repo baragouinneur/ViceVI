@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -20,16 +24,10 @@ jobs:
         include:
           - platform: windows-x86_64
             os: windows-latest
-            cli_bin: target/release/vicevi.exe
-            desktop_bin: target/release/ViceVI.exe
           - platform: macos
             os: macos-latest
-            cli_bin: target/release/vicevi
-            desktop_bin: target/release/vicevi-desktop
           - platform: linux-x86_64
             os: ubuntu-24.04
-            cli_bin: target/release/vicevi
-            desktop_bin: target/release/vicevi-desktop
 
     steps:
       - name: Checkout repository
@@ -62,6 +60,9 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
       - name: Build React UI
         run: |
           pnpm --dir apps/desktop/ui install --no-frozen-lockfile
@@ -74,20 +75,71 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: cargo build --release -p vicevi-desktop
 
-      - name: Prepare portable Windows ViceVI.exe
-        if: runner.os == 'Windows'
-        run: cp target/release/vicevi-desktop.exe target/release/ViceVI.exe
-
       - name: Build Tauri 2 installers (best-effort)
         working-directory: apps/desktop/src-tauri
-        run: npx --yes @tauri-apps/cli@^2 build || echo "Bundle step skipped; standalone executable built."
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx --yes @tauri-apps/cli@^2 build || echo "Bundle step partial/skipped"
 
-      - name: Upload portable executables
+      - name: Stage release assets
+        run: |
+          rm -rf release-assets
+          mkdir -p release-assets
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/release/vicevi-desktop.exe release-assets/ViceVI-windows-x86_64.exe
+            cp target/release/vicevi.exe release-assets/vicevi-cli-windows-x86_64.exe
+            if [ -d target/release/bundle ]; then
+              find target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' -exec cp {} release-assets/ \; 2>/dev/null || true
+              find target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' -exec cp {} release-assets/ \; 2>/dev/null || true
+            fi
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            cp target/release/vicevi-desktop release-assets/ViceVI-macos
+            cp target/release/vicevi release-assets/vicevi-cli-macos
+            if [ -d target/release/bundle ]; then
+              find target/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' -exec cp {} release-assets/ \; 2>/dev/null || true
+            fi
+          else
+            cp target/release/vicevi-desktop release-assets/ViceVI-linux-x86_64
+            cp target/release/vicevi release-assets/vicevi-cli-linux-x86_64
+            if [ -d target/release/bundle ]; then
+              find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -exec cp {} release-assets/ \; 2>/dev/null || true
+              find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -exec cp {} release-assets/ \; 2>/dev/null || true
+            fi
+          fi
+          ls -lh release-assets/
+
+      - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ViceVI-${{ matrix.platform }}
-          path: |
-            ${{ matrix.desktop_bin }}
-            ${{ matrix.cli_bin }}
-            target/release/bundle/**/*
+          path: release-assets/*
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: List downloaded assets
+        run: ls -lh all-assets/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" all-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ViceVI $TAG" \
+              --notes "Cross-platform release build of ViceVI (Windows x86_64, macOS, Linux x86_64). Includes portable desktop executables, standalone CLI binaries, and platform installers when produced."
+          fi
