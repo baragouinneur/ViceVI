@@ -1,0 +1,46 @@
+mod commands;
+mod state;
+
+use state::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    tauri::Builder::default()
+        .manage(AppState::initialize())
+        .invoke_handler(tauri::generate_handler![
+            commands::detect_installations,
+            commands::get_profiles,
+            commands::create_demo_profile,
+            commands::add_profile,
+            commands::set_active_profile,
+            commands::validate_profile,
+            commands::relink_profile,
+            commands::start_index,
+            commands::pause_index,
+            commands::resume_index,
+            commands::cancel_index,
+            commands::get_index_status,
+            commands::list_archives,
+            commands::list_archive_entries,
+            commands::search_entries,
+            commands::preview_entry,
+            commands::set_custom_label,
+            commands::import_name_dictionary,
+            commands::get_edit_workspace,
+            commands::set_edit_mode,
+            commands::stage_text_edit,
+            commands::revert_staged_change,
+            commands::list_mods,
+            commands::install_mod_folder,
+            commands::set_mod_enabled,
+            commands::check_deploy,
+            commands::deploy_mods,
+            commands::rollback_deploy,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running ViceVI");
+}

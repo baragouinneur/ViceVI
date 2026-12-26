@@ -1,0 +1,403 @@
+//! Zero-copyright synthetic GTA VI game directory generator.
+//!
+//! Generates freshly synthesized keys, a minimal PE64 executable carrying `VICEVI_KEYMAT_V1`,
+//! encrypted + RSA-2048-signed RPF9 archives (including nested `.rpf`, resources with 16 zero lead
+//! bytes, chunked files, raw deflate, textures, PSIN, RBF0, 0DRP text table, drawable, and AWC).
+
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use rsa::pkcs8::EncodePublicKey;
+use rsa::RsaPrivateKey;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use vicevi_assets::audio::AwcContainer;
+use vicevi_assets::metadata::gxt::TextTable;
+use vicevi_assets::metadata::psin::PsinContainer;
+use vicevi_assets::metadata::rbf0::xml_to_rbf0;
+use vicevi_assets::model::drawable::build_synthetic_zdr;
+use vicevi_assets::texture::codec::{gfx10_mip_chain, retile_level};
+use vicevi_assets::texture::ttpf::TtpfStore;
+use vicevi_assets::texture::ztd::ZtdDictionary;
+use vicevi_crypto::exe_scanner::{encode_synthetic_manifest, DiscoveredKeyMaterial};
+use vicevi_crypto::{KeyBlob, MemoryKeyProvider, TableSet, TOC_KEY_ALT, TOC_KEY_DEFAULT};
+use vicevi_rpf9::{
+    build_rpf9_bytes, encode_chunks, encode_resource_payload, joaat, name64,
+    RebuildCryptoOptions, WriteItem,
+};
+
+#[derive(Debug, Error)]
+pub enum FixtureError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("RPF9 error: {0}")]
+    Rpf(#[from] vicevi_rpf9::RpfError),
+    #[error("asset error: {0}")]
+    Asset(#[from] vicevi_assets::AssetError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] vicevi_crypto::CryptoError),
+}
+
+pub type FixtureResult<T> = Result<T, FixtureError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedFixtures {
+    pub root_dir: PathBuf,
+    pub exe_path: PathBuf,
+    pub dictionary_path: PathBuf,
+    pub archives: Vec<String>,
+}
+
+/// Synthetic entry names written into `vicevi_demo_names.txt`.
+pub const SYNTHETIC_NAMES: &[&str] = &[
+    "data/version.txt",
+    "data/handling.meta",
+    "data/readme_deflated.txt",
+    "nested/sub_archive",
+    "sub/greeting.txt",
+    "meta/demo_config",
+    "meta/ui_config",
+    "lang/american_demo",
+    "raw/unknown_blob.bin",
+    "textures/demo_checker",
+    "models/demo_pyramid",
+    "audio/demo_tone.awc",
+    "audio/demo_opus.awc",
+];
+
+/// Generate a complete minimal PE64 binary carrying the synthetic key manifest.
+fn build_synthetic_pe64(manifest: &[u8]) -> Vec<u8> {
+    let hdr_size = 0x200usize;
+    let sec_len = manifest.len().next_multiple_of(0x200);
+    let mut out = vec![0u8; hdr_size + sec_len];
+    out[0..2].copy_from_slice(b"MZ");
+    let pe_off = 0x80usize;
+    out[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    out[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    out[pe_off + 4..pe_off + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // x64
+    out[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+    let opt_size = 0xF0u16;
+    out[pe_off + 20..pe_off + 22].copy_from_slice(&opt_size.to_le_bytes());
+    let opt_off = pe_off + 24;
+    out[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+    out[opt_off + 24..opt_off + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+
+    // 1 section header (.vkey)
+    let sec = opt_off + opt_size as usize;
+    out[sec..sec + 5].copy_from_slice(b".vkey");
+    out[sec + 8..sec + 12].copy_from_slice(&(manifest.len() as u32).to_le_bytes());
+    out[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    out[sec + 16..sec + 20].copy_from_slice(&(sec_len as u32).to_le_bytes()); // SizeOfRawData
+    out[sec + 20..sec + 24].copy_from_slice(&(hdr_size as u32).to_le_bytes()); // PointerToRawData
+
+    out[hdr_size..hdr_size + manifest.len()].copy_from_slice(manifest);
+    out
+}
+
+/// Generate a complete zero-copyright synthetic GTA VI directory at `out_dir`.
+pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFixtures> {
+    fs::create_dir_all(out_dir.join("data/ttdb"))?;
+
+    // Fresh ephemeral AES-256 test keys & RSA-2048 signing keypair (zero copyrighted constants).
+    let outer_key = [0x11u8; 32];
+    let inner_key = [0x22u8; 32];
+    let outer_iv = [0x33u8; 16];
+    let inner_iv = [0x44u8; 16];
+    const INNER_KEY_ID: u32 = 0x1000_0002;
+
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048)
+        .map_err(|e| vicevi_crypto::CryptoError::InvalidRsaKey(e.to_string()))?;
+    let pub_der = priv_key
+        .to_public_key()
+        .to_public_key_der()
+        .map_err(|e| vicevi_crypto::CryptoError::InvalidRsaKey(e.to_string()))?
+        .as_bytes()
+        .to_vec();
+
+    let mut decrypt_keys = HashMap::new();
+    let mut encrypt_keys = HashMap::new();
+    for (id, raw) in [
+        (TOC_KEY_DEFAULT, &outer_key),
+        (TOC_KEY_ALT, &outer_key),
+        (INNER_KEY_ID, &inner_key),
+    ] {
+        decrypt_keys.insert(id, KeyBlob::from_standard_aes256_decrypt(raw));
+        encrypt_keys.insert(id, KeyBlob::from_standard_aes256_encrypt(raw));
+    }
+    let mut toc_ivs = HashMap::new();
+    toc_ivs.insert(4u8, outer_iv);
+    toc_ivs.insert(1u8, outer_iv);
+    let mut rsa_public_keys_der = HashMap::new();
+    rsa_public_keys_der.insert(1u32, pub_der);
+
+    let keymat = DiscoveredKeyMaterial {
+        exe_sha256: String::new(),
+        image_base: 0x1_4000_0000,
+        decrypt_tables: Some(TableSet::standard_decrypt()),
+        encrypt_tables: Some(TableSet::standard_encrypt()),
+        decrypt_keys,
+        encrypt_keys,
+        toc_ivs,
+        rsa_public_keys_der,
+    };
+    let exe_bytes = build_synthetic_pe64(&encode_synthetic_manifest(&keymat));
+    let exe_path = out_dir.join("game_scarlett_master.exe");
+    fs::write(&exe_path, exe_bytes)?;
+
+    let keys = MemoryKeyProvider::from_discovered("synthetic", keymat);
+    let crypto_opts = RebuildCryptoOptions {
+        encrypt_toc: true,
+        outer_iv,
+        chunk1_key_id: INNER_KEY_ID,
+        chunk1_iv: inner_iv,
+        rsa_private_key: Some(&priv_key),
+    };
+
+    // --- 1. common.rpf (encrypted + signed, chunked files, raw deflate, nested RPF9) ---
+    let sub_item = raw_item("sub/greeting.txt", 0xFF, b"Hello from nested synthetic RPF9!\n", false);
+    let nested_bytes = build_rpf9_bytes(0x9001, 0x7A00, vec![sub_item], &keys, None)?;
+    let nested_item = WriteItem {
+        name64: name64("nested/sub_archive"),
+        joaat: None,
+        type_id: 0, // rpf
+        deflate_flag: 0,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: nested_bytes.len() as u64,
+        stored_bytes: pad16(nested_bytes),
+        chunk_format: None,
+        chunks: Vec::new(),
+    };
+
+    let version_payload = b"1.0.2.1-synthetic\n";
+    let (v_stored, v_chunks) = encode_chunks(version_payload, 3, 0x1_0000)?;
+    let version_item = WriteItem {
+        name64: name64("data/version.txt"),
+        joaat: Some(joaat(b"data/version.txt")),
+        type_id: 0xFF,
+        deflate_flag: 0,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: version_payload.len() as u64,
+        stored_bytes: v_stored,
+        chunk_format: Some(3),
+        chunks: v_chunks,
+    };
+
+    let handling_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<CHandlingDataMgr>
+  <HandlingData>
+    <Item>
+      <handlingName>VICE_DEMO</handlingName>
+      <fMass value="1450.000000" />
+      <fInitialDriveMaxFlatVel value="155.000000" />
+    </Item>
+  </HandlingData>
+</CHandlingDataMgr>
+"#;
+    let (h_stored, h_chunks) = encode_chunks(handling_xml, 3, 0x1_0000)?;
+    let handling_item = WriteItem {
+        name64: name64("data/handling.meta"),
+        joaat: Some(joaat(b"data/handling.meta")),
+        type_id: 0xFF,
+        deflate_flag: 0,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: handling_xml.len() as u64,
+        stored_bytes: h_stored,
+        chunk_format: Some(3),
+        chunks: h_chunks,
+    };
+
+    let readme_plain = b"ViceVI synthetic raw-deflate payload! ViceVI synthetic raw-deflate payload! ViceVI synthetic raw-deflate payload!\n";
+    let mut def_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    def_enc.write_all(readme_plain)?;
+    let deflated = def_enc.finish()?;
+    let readme_item = WriteItem {
+        name64: name64("data/readme_deflated.txt"),
+        joaat: Some(joaat(b"data/readme_deflated.txt")),
+        type_id: 0xFF,
+        deflate_flag: 1,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: readme_plain.len() as u64,
+        stored_bytes: pad16(deflated),
+        chunk_format: None,
+        chunks: Vec::new(),
+    };
+
+    let common_bytes = build_rpf9_bytes(
+        0x1001,
+        0x7A00,
+        vec![version_item, handling_item, readme_item, nested_item],
+        &keys,
+        Some(&crypto_opts),
+    )?;
+    fs::write(out_dir.join("common.rpf"), common_bytes)?;
+
+    // --- 2. data.rpf (PSIN DOM, RBF0, 0DRP text table, unknown binary) ---
+    let psin_bytes = PsinContainer::build_synthetic_dom(
+        joaat(b"DemoRoot"),
+        &[
+            (joaat(b"enabled"), 1, 4),
+            (joaat(b"speed"), 42.5f32.to_bits(), 2),
+            (joaat(b"count"), 7, 3),
+        ],
+        &[[1.0, 2.0, 3.0]],
+        &[0xDEAD_BEEF_CAFE_BABEu64],
+    );
+    let rbf0_bytes = xml_to_rbf0(
+        r#"<rbf version="1"><UiConfig active="bool:true" scale="float:1.25"><Label>ViceVI Demo</Label></UiConfig></rbf>"#,
+    )?;
+    let mut text_tbl = TextTable {
+        groups: 1,
+        string_pages: 1,
+        entries: Vec::new(),
+    };
+    text_tbl.set_label("HELLO_MSG", "Welcome to ViceVI!".into());
+    text_tbl.set_label("QUIT_BTN", "Exit".into());
+    let gxt_virt = text_tbl.to_bytes()?;
+    let gxt_item = resource_item("lang/american_demo", 111, &gxt_virt, &[], true)?;
+    let unknown_blob = vec![0xDEu8, 0xAD, 0x00, 0xFF, 0x77, 0x88, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22];
+
+    let data_bytes = build_rpf9_bytes(
+        0x1002,
+        0x7A00,
+        vec![
+            raw_item("meta/demo_config", 11, &psin_bytes, true),
+            raw_item("meta/ui_config", 11, &rbf0_bytes, true),
+            gxt_item,
+            raw_item("raw/unknown_blob.bin", 0xFF, &unknown_blob, true),
+        ],
+        &keys,
+        Some(&crypto_opts),
+    )?;
+    fs::write(out_dir.join("data.rpf"), data_bytes)?;
+
+    // --- 3. textures.rpf (.ztd texture dictionary) + loose data/ttdb/demo.ttpf ---
+    let (w, h) = (32u32, 32u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            let checker = ((x / 4) + (y / 4)) % 2 == 0;
+            if checker {
+                rgba[off..off + 4].copy_from_slice(&[255, 80, 180, 255]); // Vice neon pink
+            } else {
+                rgba[off..off + 4].copy_from_slice(&[30, 200, 220, 255]); // Vice cyan
+            }
+        }
+    }
+    let (ztd_virt, ztd_phys) = ZtdDictionary::build_synthetic("demo_checker", w as u16, h as u16, 28, &rgba)?;
+    let ztd_item = resource_item("textures/demo_checker", 5, &ztd_virt, &ztd_phys, false)?;
+    let textures_bytes = build_rpf9_bytes(0x1003, 0x7A00, vec![ztd_item], &keys, Some(&crypto_opts))?;
+    fs::write(out_dir.join("textures.rpf"), textures_bytes)?;
+
+    let (places, total_sz) = gfx10_mip_chain(28, w, h, 1, false, 0)?;
+    let mut tiled = vec![0u8; total_sz as usize];
+    retile_level(&rgba, &mut tiled, &places[0], 28, false)?;
+    let ttpf_bytes = TtpfStore::build_stored_store(&[(name64("demo_checker"), w, h, 1, 28, tiled)])?;
+    fs::write(out_dir.join("data/ttdb/demo.ttpf"), ttpf_bytes)?;
+
+    // --- 4. models.rpf (.zdr synthetic pyramid) ---
+    let (zdr_virt, zdr_phys) = build_synthetic_zdr("demo_pyramid");
+    let zdr_item = resource_item("models/demo_pyramid", 2, &zdr_virt, &zdr_phys, false)?;
+    let models_bytes = build_rpf9_bytes(0x1004, 0x7A00, vec![zdr_item], &keys, Some(&crypto_opts))?;
+    fs::write(out_dir.join("models.rpf"), models_bytes)?;
+
+    // --- 5. audio.rpf (AWC PCM16 + Opus streams) ---
+    let sample_rate = 48000u32;
+    let samples: Vec<i16> = (0..4800)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            ((t * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16
+        })
+        .collect();
+    let awc_pcm = AwcContainer::build_synthetic_pcm(101, 48000, &samples);
+    let awc_opus = AwcContainer::build_synthetic_opus(202, &samples)?;
+    let audio_bytes = build_rpf9_bytes(
+        0x1005,
+        0x7A00,
+        vec![
+            raw_item("audio/demo_tone.awc", 0xFF, &awc_pcm, true),
+            raw_item("audio/demo_opus.awc", 0xFF, &awc_opus, true),
+        ],
+        &keys,
+        Some(&crypto_opts),
+    )?;
+    fs::write(out_dir.join("audio.rpf"), audio_bytes)?;
+
+    // --- 6. Synthetic name dictionary ---
+    let dict_path = out_dir.join("vicevi_demo_names.txt");
+    fs::write(&dict_path, SYNTHETIC_NAMES.join("\n") + "\n")?;
+
+    Ok(GeneratedFixtures {
+        root_dir: out_dir.to_path_buf(),
+        exe_path,
+        dictionary_path: dict_path,
+        archives: vec![
+            "common.rpf".into(),
+            "data.rpf".into(),
+            "textures.rpf".into(),
+            "models.rpf".into(),
+            "audio.rpf".into(),
+        ],
+    })
+}
+
+fn pad16(mut b: Vec<u8>) -> Vec<u8> {
+    let rem = b.len() % 16;
+    if rem != 0 {
+        b.resize(b.len() + (16 - rem), 0);
+    }
+    b
+}
+
+fn raw_item(name: &str, type_id: u8, payload: &[u8], with_joaat: bool) -> WriteItem {
+    WriteItem {
+        name64: name64(name),
+        joaat: with_joaat.then(|| joaat(name.as_bytes())),
+        type_id,
+        deflate_flag: 0,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: payload.len() as u64,
+        stored_bytes: pad16(payload.to_vec()),
+        chunk_format: None,
+        chunks: Vec::new(),
+    }
+}
+
+fn resource_item(
+    name: &str,
+    type_id: u8,
+    virt: &[u8],
+    phys: &[u8],
+    with_joaat: bool,
+) -> FixtureResult<WriteItem> {
+    let (stored, chunks) = encode_resource_payload(virt, phys, 2)?;
+    let vw = (virt.len() as u32) | 1;
+    let pw = if phys.is_empty() { 0 } else { (phys.len() as u32) | 1 };
+    Ok(WriteItem {
+        name64: name64(name),
+        joaat: with_joaat.then(|| joaat(name.as_bytes())),
+        type_id,
+        deflate_flag: 0,
+        is_resource: true,
+        virtual_word: Some(vw),
+        physical_word: Some(pw),
+        decoded_size: (virt.len() + phys.len()) as u64,
+        stored_bytes: stored,
+        chunk_format: Some(2),
+        chunks,
+    })
+}

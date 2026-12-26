@@ -1,0 +1,255 @@
+export type PlatformKind = "xbox_series" | "ps5" | "pc_future" | "synthetic_demo";
+
+export type ProfileStatus = "valid" | "missing_executable" | "moved_or_missing" | "no_archives";
+
+export type IndexState = "idle" | "running" | "paused" | "cancelled" | "completed" | "failed";
+
+export type AssetKind =
+  | "archive"
+  | "texture_dict"
+  | "texture_store"
+  | "drawable"
+  | "drawable_dict"
+  | "fragment"
+  | "metadata_psin"
+  | "metadata_rbf0"
+  | "text_table"
+  | "xml_text"
+  | "audio_awc"
+  | "video_bk2"
+  | "script"
+  | "shader"
+  | "collision"
+  | "map_data"
+  | "unknown";
+
+export type SpecCoverage = "verified" | "partial" | "unverified_raw";
+
+export interface DetectedInstallation {
+  path: string;
+  platform: PlatformKind;
+  executable: string | null;
+  rpf_count: number;
+  source: string;
+}
+
+export interface GameProfile {
+  id: string;
+  name: string;
+  game_dir: string;
+  platform: PlatformKind;
+  exe_path: string | null;
+  external_tables_path: string | null;
+  external_keys_path: string | null;
+  created_at: string;
+  last_opened_at: string;
+  last_indexed_at: string | null;
+}
+
+export interface ProfileValidation {
+  profile_id: string;
+  status: ProfileStatus;
+  message: string;
+  rpf_count: number;
+  exe_found: boolean;
+}
+
+export interface ProfileStoreData {
+  last_active_profile_id: string | null;
+  profiles: GameProfile[];
+}
+
+export interface IndexProgress {
+  profile_id: string;
+  state: IndexState;
+  phase: string;
+  current_archive: string | null;
+  archives_done: number;
+  archives_total: number;
+  archives_skipped_unchanged: number;
+  archives_failed: number;
+  entries_indexed: number;
+  bytes_scanned: number;
+  bytes_total: number;
+  eta_seconds: number | null;
+  warnings: string[];
+}
+
+export interface ArchiveRow {
+  id: number;
+  virtual_path: string;
+  disk_path: string;
+  parent_archive_id: number | null;
+  file_size: number;
+  mtime_ns: number;
+  header_fingerprint: string;
+  toc_encrypted: boolean;
+  entry_count: number;
+  status: string;
+  error_message: string | null;
+}
+
+export interface EntryRow {
+  id: number;
+  archive_id: number;
+  archive_path: string;
+  entry_index: number;
+  virtual_path: string;
+  display_name: string;
+  extension: string | null;
+  name64_hex: string;
+  joaat_hex: string | null;
+  type_id: number;
+  asset_kind: AssetKind;
+  spec_coverage: SpecCoverage;
+  storage_form: string;
+  stored_size: number;
+  decoded_size: number;
+  is_encrypted: boolean;
+  is_nested_rpf: boolean;
+  name_source: string;
+}
+
+export interface SearchQuery {
+  text: string;
+  extension?: string | null;
+  asset_kind?: string | null;
+  spec_coverage?: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SearchResultPage {
+  items: EntryRow[];
+  total_returned: number;
+  used_fuzzy_fallback: boolean;
+}
+
+export interface TexturePreviewItem {
+  name: string;
+  hash_hex: string;
+  width: number;
+  height: number;
+  mips: number;
+  dxgi: number;
+  format_name: string;
+  tile_mode: number;
+  png_base64: string | null;
+  note: string | null;
+}
+
+export interface TextTableEntry {
+  hash: number;
+  hash_hex: string;
+  text: string;
+}
+
+export interface ModelSummary {
+  drawable_count: number;
+  primitive_count: number;
+  vertex_count: number;
+  triangle_count: number;
+  aabb_min: [number, number, number];
+  aabb_max: [number, number, number];
+  names: string[];
+}
+
+export interface AwcStreamSummary {
+  index: number;
+  id: number;
+  codec_name: string;
+  codec_id: number;
+  sample_rate: number;
+  samples: number;
+  duration_secs: number;
+  export_ext: string;
+  waveform_peaks: number[];
+}
+
+export interface RawInspection {
+  total_size: number;
+  sha256: string;
+  magic_ascii: string;
+  magic_hex: string;
+  entropy_bits_per_byte: number;
+  page_offset: number;
+  page_len: number;
+  hex_lines: string[];
+  reason: string;
+}
+
+export type PreviewPayload =
+  | { type: "text"; language: string; content: string; line_count: number }
+  | { type: "text_table"; entries: TextTableEntry[]; groups: number; string_pages: number }
+  | { type: "textures"; textures: TexturePreviewItem[] }
+  | { type: "model"; summary: ModelSummary; glb_base64: string }
+  | { type: "audio"; streams: AwcStreamSummary[] }
+  | { type: "raw"; info: RawInspection };
+
+export interface AssetPreview {
+  kind: AssetKind;
+  coverage: SpecCoverage;
+  editable: boolean;
+  summary: string;
+  warnings?: string[];
+  payload: PreviewPayload;
+}
+
+export interface StagedChange {
+  id: string;
+  archive_rel_path: string;
+  entry_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+  kind: string;
+  base_sha256: string;
+  staged_file: string;
+  new_size: number;
+  updated_at: string;
+}
+
+export interface ChangeSetState {
+  edit_mode_enabled: boolean;
+  changes: StagedChange[];
+}
+
+export interface InstalledMod {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  package_dir: string;
+  enabled: boolean;
+  load_order: number;
+  installed_at: string;
+}
+
+export interface ConflictReport {
+  archive: string;
+  entry_path: string;
+  mods: string[];
+  resolution: "auto_merge_structural" | "last_mod_wins";
+}
+
+export interface DeployArchivePlan {
+  archive: string;
+  mode: "in_place_signed" | "full_rebuild" | "refused";
+  patch_count: number;
+  refusals: string[];
+}
+
+export interface DeployPreflight {
+  ok: boolean;
+  archives: DeployArchivePlan[];
+  conflicts: ConflictReport[];
+  errors: string[];
+}
+
+export interface DeployReceipt {
+  id: string;
+  deployed_at: string;
+  target_dir: string;
+  written_files: string[];
+  backups: [string, string, string][];
+  mods_included: string[];
+}

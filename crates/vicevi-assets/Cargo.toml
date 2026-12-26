@@ -1,0 +1,26 @@
+[package]
+name = "vicevi-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Verified-only RAGE 9 asset decoders, previewers, exporters, and editors with strict UnverifiedRaw fallback"
+
+[dependencies]
+vicevi-crypto.workspace = true
+vicevi-rpf9.workspace = true
+vicevi-names.workspace = true
+fast-bcpack.workspace = true
+texture2ddecoder.workspace = true
+png.workspace = true
+flate2.workspace = true
+hound.workspace = true
+ogg.workspace = true
+crc32fast.workspace = true
+opus.workspace = true
+quick-xml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

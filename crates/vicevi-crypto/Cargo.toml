@@ -1,0 +1,20 @@
+[package]
+name = "vicevi-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clean-room RPF9 cryptographic primitives, table-form AES-256, PE64 shape scanner, and platform profiles"
+
+[dependencies]
+rsa.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+directories.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+aes.workspace = true

@@ -1,0 +1,44 @@
+# Build artifacts
+/target
+**/target
+node_modules/
+**/node_modules/
+apps/desktop/ui/dist/
+dist/
+
+# Proprietary / user-supplied game data & extracted crypto (NEVER COMMIT)
+*.rpf
+*.ttpf
+*.etpf
+*.exe
+eboot.bin
+tables.bin
+keys.bin
+*.awc
+*.bk2
+*.zdr
+*.zdd
+*.zft
+*.ztd
+*.zbn
+*.zmt
+*.zmap
+*.ztyp
+
+# Local databases, caches & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite*
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/

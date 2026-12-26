@@ -1,0 +1,28 @@
+[package]
+name = "vicevi-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Standalone ViceVI CLI for synthetic fixture generation, indexing, verification, conversion, and mod workflows"
+
+[[bin]]
+name = "vicevi"
+path = "src/main.rs"
+
+[dependencies]
+vicevi-crypto.workspace = true
+vicevi-rpf9.workspace = true
+vicevi-names.workspace = true
+vicevi-assets.workspace = true
+vicevi-index.workspace = true
+vicevi-mods.workspace = true
+vicevi-fixtures.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+chrono.workspace = true

@@ -1,0 +1,186 @@
+//! Loader for `forge9`-compatible external `tables.bin` / `keys.bin` files
+//! and local app-data caching keyed by executable SHA-256.
+
+use crate::exe_scanner::DiscoveredKeyMaterial;
+use crate::table_aes::{KeyBlob, TableSet, KEY_BLOB_SIZE, TABLE_SET_SIZE};
+use crate::{CryptoError, CryptoResult, MemoryKeyProvider, TOC_KEY_DEFAULT};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Expected size of `forge9`-compatible `tables.bin` (16x256 S-boxes + 16x1024 T-tables).
+pub const TABLES_BIN_SIZE: usize = TABLE_SET_SIZE; // 20,480 bytes
+/// Expected size of `forge9`-compatible `keys.bin` (22 expanded key schedules x 4,340 bytes).
+pub const KEYS_BIN_SIZE: usize = 22 * KEY_BLOB_SIZE; // 95,480 bytes
+
+/// OS user app-data cache directory for extracted key material (never stored in repo).
+pub fn default_cache_dir() -> Option<PathBuf> {
+    ProjectDirs::from("io", "vicevi", "ViceVI").map(|p| p.cache_dir().join("keys"))
+}
+
+/// Load external `tables.bin` (20,480 B) and `keys.bin` (95,480 B, or multiple of 4,340 B).
+/// Optional `key_ids` maps schedule index -> key_id; otherwise index 0 maps to `TOC_KEY_DEFAULT`
+/// and subsequent entries map to `index as u32`.
+pub fn load_external_tables_and_keys(
+    tables_path: &Path,
+    keys_path: &Path,
+    key_ids: Option<&[u32]>,
+) -> CryptoResult<MemoryKeyProvider> {
+    let tables_bytes = fs::read(tables_path)?;
+    if tables_bytes.len() != TABLES_BIN_SIZE {
+        return Err(CryptoError::ExternalFile(format!(
+            "tables.bin must be {TABLES_BIN_SIZE} bytes, got {}",
+            tables_bytes.len()
+        )));
+    }
+    let tables = TableSet::from_bytes(&tables_bytes)?;
+
+    let keys_bytes = fs::read(keys_path)?;
+    if keys_bytes.is_empty() || !keys_bytes.len().is_multiple_of(KEY_BLOB_SIZE) {
+        return Err(CryptoError::ExternalFile(format!(
+            "keys.bin size ({}) must be a non-zero multiple of {KEY_BLOB_SIZE} (expected {KEYS_BIN_SIZE} for 22 schedules)",
+            keys_bytes.len()
+        )));
+    }
+
+    let count = keys_bytes.len() / KEY_BLOB_SIZE;
+    let mut provider = MemoryKeyProvider::new("external-tables-keys").with_decrypt_tables(tables);
+    for i in 0..count {
+        let off = i * KEY_BLOB_SIZE;
+        let blob = KeyBlob::from_bytes(&keys_bytes[off..off + KEY_BLOB_SIZE])?;
+        let id = key_ids
+            .and_then(|ids| ids.get(i).copied())
+            .unwrap_or(if i == 0 { TOC_KEY_DEFAULT } else { i as u32 });
+        if blob.is_decrypt() {
+            provider.insert_decrypt_key(id, blob);
+        } else {
+            provider.insert_encrypt_key(id, blob);
+        }
+    }
+    Ok(provider)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedKeyManifest {
+    exe_sha256: String,
+    has_decrypt_tables: bool,
+    has_encrypt_tables: bool,
+    toc_ivs: HashMap<String, String>,
+    decrypt_key_ids: Vec<u32>,
+    encrypt_key_ids: Vec<u32>,
+    rsa_key_ids: Vec<u32>,
+}
+
+/// Save discovered key material to a local cache directory keyed by executable SHA-256.
+pub fn save_cached_key_material(cache_dir: &Path, mat: &DiscoveredKeyMaterial) -> CryptoResult<PathBuf> {
+    let dir = cache_dir.join(&mat.exe_sha256);
+    fs::create_dir_all(&dir)?;
+
+    if let Some(ref t) = mat.decrypt_tables {
+        fs::write(dir.join("dec_tables.bin"), t.to_bytes())?;
+    }
+    if let Some(ref t) = mat.encrypt_tables {
+        fs::write(dir.join("enc_tables.bin"), t.to_bytes())?;
+    }
+    let mut dec_ids: Vec<u32> = mat.decrypt_keys.keys().copied().collect();
+    dec_ids.sort();
+    for id in &dec_ids {
+        fs::write(
+            dir.join(format!("dec_{id:08x}.bin")),
+            mat.decrypt_keys[id].to_bytes(),
+        )?;
+    }
+    let mut enc_ids: Vec<u32> = mat.encrypt_keys.keys().copied().collect();
+    enc_ids.sort();
+    for id in &enc_ids {
+        fs::write(
+            dir.join(format!("enc_{id:08x}.bin")),
+            mat.encrypt_keys[id].to_bytes(),
+        )?;
+    }
+    let mut rsa_ids: Vec<u32> = mat.rsa_public_keys_der.keys().copied().collect();
+    rsa_ids.sort();
+    for id in &rsa_ids {
+        fs::write(dir.join(format!("rsa_{id:08x}.der")), &mat.rsa_public_keys_der[id])?;
+    }
+
+    let manifest = CachedKeyManifest {
+        exe_sha256: mat.exe_sha256.clone(),
+        has_decrypt_tables: mat.decrypt_tables.is_some(),
+        has_encrypt_tables: mat.encrypt_tables.is_some(),
+        toc_ivs: mat
+            .toc_ivs
+            .iter()
+            .map(|(k, v)| (k.to_string(), hex::encode(v)))
+            .collect(),
+        decrypt_key_ids: dec_ids,
+        encrypt_key_ids: enc_ids,
+        rsa_key_ids: rsa_ids,
+    };
+    let manifest_path = dir.join("manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    Ok(dir)
+}
+
+/// Load cached key material previously extracted for `exe_sha256`.
+pub fn load_cached_key_material(
+    cache_dir: &Path,
+    exe_sha256: &str,
+) -> CryptoResult<Option<DiscoveredKeyMaterial>> {
+    let dir = cache_dir.join(exe_sha256);
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    let manifest: CachedKeyManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    let decrypt_tables = if manifest.has_decrypt_tables {
+        Some(TableSet::from_bytes(&fs::read(dir.join("dec_tables.bin"))?)?)
+    } else {
+        None
+    };
+    let encrypt_tables = if manifest.has_encrypt_tables {
+        Some(TableSet::from_bytes(&fs::read(dir.join("enc_tables.bin"))?)?)
+    } else {
+        None
+    };
+    let mut decrypt_keys = HashMap::new();
+    for id in manifest.decrypt_key_ids {
+        decrypt_keys.insert(
+            id,
+            KeyBlob::from_bytes(&fs::read(dir.join(format!("dec_{id:08x}.bin")))?)?,
+        );
+    }
+    let mut encrypt_keys = HashMap::new();
+    for id in manifest.encrypt_key_ids {
+        encrypt_keys.insert(
+            id,
+            KeyBlob::from_bytes(&fs::read(dir.join(format!("enc_{id:08x}.bin")))?)?,
+        );
+    }
+    let mut rsa_public_keys_der = HashMap::new();
+    for id in manifest.rsa_key_ids {
+        rsa_public_keys_der.insert(id, fs::read(dir.join(format!("rsa_{id:08x}.der")))?);
+    }
+    let mut toc_ivs = HashMap::new();
+    for (k, v) in manifest.toc_ivs {
+        if let (Ok(desc), Ok(bytes)) = (k.parse::<u8>(), hex::decode(v)) {
+            if bytes.len() == 16 {
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&bytes);
+                toc_ivs.insert(desc, iv);
+            }
+        }
+    }
+    Ok(Some(DiscoveredKeyMaterial {
+        exe_sha256: manifest.exe_sha256,
+        image_base: 0,
+        decrypt_tables,
+        encrypt_tables,
+        decrypt_keys,
+        encrypt_keys,
+        toc_ivs,
+        rsa_public_keys_der,
+    }))
+}

@@ -1,0 +1,24 @@
+[package]
+name = "vicevi-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Frontend-independent GTA VI game discovery, profile manager, and incremental SQLite WAL + FTS5 archive indexer"
+
+[dependencies]
+vicevi-crypto.workspace = true
+vicevi-rpf9.workspace = true
+vicevi-names.workspace = true
+vicevi-assets.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true

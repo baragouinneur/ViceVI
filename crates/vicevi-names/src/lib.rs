@@ -1,0 +1,413 @@
+//! Dual-source MurmurHash3-64 / JOAAT-32 hash resolution registry.
+//!
+//! Ships zero copyrighted wordlists. Supports:
+//! 1. Importing user-supplied/community hash dictionaries (plain lines, `.tsv`, `.tsv.gz`, `hash=name`).
+//! 2. Local string harvesting from the user's own executables and archive entries.
+//! 3. Custom user labels (highest precedence), saved locally per profile.
+
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use thiserror::Error;
+use vicevi_crypto::PlatformProfile;
+use vicevi_rpf9::{joaat, name64};
+
+#[derive(Debug, Error)]
+pub enum NameError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid dictionary line {line}: {reason}")]
+    InvalidLine { line: usize, reason: String },
+}
+
+pub type NameResult<T> = Result<T, NameError>;
+
+/// Precedence order: CustomLabel > Harvested > Dictionary > Unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    CustomLabel,
+    Harvested,
+    Dictionary,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedName {
+    pub display_name: String,
+    pub stem: Option<String>,
+    pub extension: Option<String>,
+    pub source: NameSource,
+    pub is_resolved: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ImportStats {
+    pub lines_read: usize,
+    pub entries_added: usize,
+    pub mismatched_hashes: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct NameRegistry {
+    // Lowercase stem -> source tables.
+    dict_name64: HashMap<u64, String>,
+    dict_joaat: HashMap<u32, String>,
+    harvested_name64: HashMap<u64, String>,
+    harvested_joaat: HashMap<u32, String>,
+    custom_name64: HashMap<u64, String>,
+    custom_joaat: HashMap<u32, String>,
+}
+
+impl NameRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.dict_name64.len(),
+            self.harvested_name64.len(),
+            self.custom_name64.len(),
+        )
+    }
+
+    /// Insert a verified name into the dictionary layer.
+    pub fn insert_dictionary_name(&mut self, name: &str) {
+        let stem = normalize_stem(name);
+        if stem.is_empty() {
+            return;
+        }
+        let h64 = name64(&stem);
+        let j = joaat(stem.as_bytes());
+        self.dict_name64.entry(h64).or_insert_with(|| stem.clone());
+        self.dict_joaat.entry(j).or_insert(stem);
+    }
+
+    /// Insert a locally harvested name (derived strictly from user's own game files).
+    pub fn insert_harvested_name(&mut self, name: &str) {
+        let stem = normalize_stem(name);
+        if stem.is_empty() {
+            return;
+        }
+        let h64 = name64(&stem);
+        let j = joaat(stem.as_bytes());
+        self.harvested_name64
+            .entry(h64)
+            .or_insert_with(|| stem.clone());
+        self.harvested_joaat.entry(j).or_insert(stem);
+    }
+
+    /// Set or clear a custom user label (highest precedence).
+    pub fn set_custom_label(&mut self, hash64: u64, joaat_hash: Option<u32>, label: Option<String>) {
+        match label {
+            Some(l) if !l.trim().is_empty() => {
+                let trimmed = l.trim().to_string();
+                self.custom_name64.insert(hash64, trimmed.clone());
+                if let Some(j) = joaat_hash {
+                    self.custom_joaat.insert(j, trimmed);
+                }
+            }
+            _ => {
+                self.custom_name64.remove(&hash64);
+                if let Some(j) = joaat_hash {
+                    self.custom_joaat.remove(&j);
+                }
+            }
+        }
+    }
+
+    /// Import a dictionary file (supports plain lines, `.tsv`, `.tsv.gz`, or `0xhash=name`).
+    /// Validates explicit hash prefixes when provided; rejects mismatched claims cleanly.
+    pub fn import_dictionary_file(&mut self, path: &Path) -> NameResult<ImportStats> {
+        let file = File::open(path)?;
+        let is_gz = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+        if is_gz {
+            let dec = GzDecoder::new(file);
+            self.import_reader(BufReader::new(dec))
+        } else {
+            self.import_reader(BufReader::new(file))
+        }
+    }
+
+    pub fn import_reader<R: BufRead>(&mut self, reader: R) -> NameResult<ImportStats> {
+        let mut stats = ImportStats::default();
+        for line_res in reader.lines() {
+            let line = line_res?;
+            stats.lines_read += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+
+            let candidate = if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let name = rhs.trim();
+                let stem = normalize_stem(name);
+                if let Ok(expected) = parse_hex_u64(lhs.trim()) {
+                    if expected > u32::MAX as u64 {
+                        if name64(&stem) != expected {
+                            stats.mismatched_hashes += 1;
+                            continue;
+                        }
+                    } else if joaat(stem.as_bytes()) != expected as u32
+                        && name64(&stem) != expected
+                    {
+                        stats.mismatched_hashes += 1;
+                        continue;
+                    }
+                }
+                stem
+            } else if let Some((col1, col2)) = trimmed.split_once('\t') {
+                // Handle either `name\tsource` or `hash\tname`.
+                if parse_hex_u64(col1.trim()).is_ok() {
+                    normalize_stem(col2.trim())
+                } else {
+                    normalize_stem(col1.trim())
+                }
+            } else {
+                normalize_stem(trimmed)
+            };
+
+            if candidate.is_empty() {
+                continue;
+            }
+            let h64 = name64(&candidate);
+            if !self.dict_name64.contains_key(&h64) {
+                stats.entries_added += 1;
+            }
+            self.insert_dictionary_name(&candidate);
+        }
+        Ok(stats)
+    }
+
+    /// Scan arbitrary bytes (e.g. executable `.rdata` or decoded XML/text/PSIN files)
+    /// for printable identifier/path strings and add any that match `target_name64` or `target_joaat`.
+    pub fn harvest_from_bytes(
+        &mut self,
+        bytes: &[u8],
+        target_name64: &HashSet<u64>,
+        target_joaat: &HashSet<u32>,
+    ) -> usize {
+        let mut added = 0usize;
+        let mut run = Vec::with_capacity(128);
+
+        let mut flush = |run: &mut Vec<u8>| {
+            if run.len() >= 2 && run.len() <= 260 {
+                if let Ok(s) = std::str::from_utf8(run) {
+                    for candidate in expand_candidates(s) {
+                        let stem = normalize_stem(&candidate);
+                        if stem.is_empty() {
+                            continue;
+                        }
+                        let h64 = name64(&stem);
+                        let j = joaat(stem.as_bytes());
+                        if (target_name64.contains(&h64) || target_joaat.contains(&j))
+                            && !self.harvested_name64.contains_key(&h64)
+                        {
+                            self.harvested_name64.insert(h64, stem.clone());
+                            self.harvested_joaat.insert(j, stem);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            run.clear();
+        };
+
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'\\' | b'.' | b'-' | b'@') {
+                run.push(b);
+            } else {
+                flush(&mut run);
+            }
+        }
+        flush(&mut run);
+        added
+    }
+
+    /// Resolve an entry's hash pair + type id into a human-readable display name.
+    pub fn resolve(
+        &self,
+        hash64: u64,
+        joaat_hash: Option<u32>,
+        type_id: u8,
+        platform: &PlatformProfile,
+    ) -> ResolvedName {
+        let ext = platform.extension_for_type(type_id).map(|s| s.to_string());
+
+        let lookup = |m64: &HashMap<u64, String>, mj: &HashMap<u32, String>| -> Option<String> {
+            m64.get(&hash64)
+                .cloned()
+                .or_else(|| joaat_hash.and_then(|j| mj.get(&j).cloned()))
+        };
+
+        if let Some(label) = lookup(&self.custom_name64, &self.custom_joaat) {
+            let display_name = format_with_ext(&label, ext.as_deref());
+            return ResolvedName {
+                display_name,
+                stem: Some(label),
+                extension: ext,
+                source: NameSource::CustomLabel,
+                is_resolved: true,
+            };
+        }
+        if let Some(stem) = lookup(&self.harvested_name64, &self.harvested_joaat) {
+            let display_name = format_with_ext(&stem, ext.as_deref());
+            return ResolvedName {
+                display_name,
+                stem: Some(stem),
+                extension: ext,
+                source: NameSource::Harvested,
+                is_resolved: true,
+            };
+        }
+        if let Some(stem) = lookup(&self.dict_name64, &self.dict_joaat) {
+            let display_name = format_with_ext(&stem, ext.as_deref());
+            return ResolvedName {
+                display_name,
+                stem: Some(stem),
+                extension: ext,
+                source: NameSource::Dictionary,
+                is_resolved: true,
+            };
+        }
+
+        let fallback = match ext.as_deref() {
+            Some(e) => format!("0x{hash64:016x}.{e}"),
+            None => format!("0x{hash64:016x}"),
+        };
+        ResolvedName {
+            display_name: fallback,
+            stem: None,
+            extension: ext,
+            source: NameSource::Unresolved,
+            is_resolved: false,
+        }
+    }
+
+    pub fn resolve_hash_only(&self, joaat_hash: u32) -> Option<&str> {
+        self.custom_joaat
+            .get(&joaat_hash)
+            .or_else(|| self.harvested_joaat.get(&joaat_hash))
+            .or_else(|| self.dict_joaat.get(&joaat_hash))
+            .map(String::as_str)
+    }
+
+    /// Persist harvested names and custom labels (or full registry) as JSON.
+    pub fn save_json(&self, path: &Path) -> NameResult<()> {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn load_json(path: &Path) -> NameResult<Self> {
+        let data = fs::read(path)?;
+        Ok(serde_json::from_slice(&data)?)
+    }
+}
+
+/// Normalize a candidate name: lowercase ASCII, forward slashes, strip leading `./` or `/`.
+/// Preserves extension for untyped files (`setup2.xml`), callers strip typed extensions when needed.
+pub fn normalize_stem(input: &str) -> String {
+    let mut s = input
+        .trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_string()
+}
+
+fn format_with_ext(stem: &str, ext: Option<&str>) -> String {
+    match ext {
+        Some(e) if !stem.ends_with(&format!(".{e}")) => format!("{stem}.{e}"),
+        _ => stem.to_string(),
+    }
+}
+
+fn parse_hex_u64(s: &str) -> Result<u64, std::num::ParseIntError> {
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(stripped, 16)
+}
+
+fn expand_candidates(raw: &str) -> Vec<String> {
+    let mut out = vec![raw.to_string()];
+    let normalized = raw.replace('\\', "/");
+    if normalized != raw {
+        out.push(normalized.clone());
+    }
+    // Strip known extension so typed entries (which store hash without ext) also match.
+    if let Some((stem, _ext)) = normalized.rsplit_once('.') {
+        if !stem.is_empty() {
+            out.push(stem.to_string());
+        }
+    }
+    // Also test basename.
+    if let Some((_, base)) = normalized.rsplit_once('/') {
+        if !base.is_empty() {
+            out.push(base.to_string());
+            if let Some((stem, _)) = base.rsplit_once('.') {
+                if !stem.is_empty() {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_precedence_and_harvesting() {
+        let p = PlatformProfile::xbox_series();
+        let mut reg = NameRegistry::new();
+        let h64 = name64("data/version.txt");
+        let hj = joaat(b"data/version.txt");
+
+        // Unresolved fallback
+        let r = reg.resolve(h64, Some(hj), 0xFF, &p);
+        assert!(!r.is_resolved);
+        assert_eq!(r.display_name, format!("0x{h64:016x}"));
+
+        // Dictionary import with validation (1 good, 1 mismatched)
+        let dict = format!(
+            "# comment\n0x{h64:016x}=data/version.txt\n0xdeadbeefdeadbeef=wrong_name\n"
+        );
+        let stats = reg.import_reader(dict.as_bytes()).unwrap();
+        assert_eq!(stats.entries_added, 1);
+        assert_eq!(stats.mismatched_hashes, 1);
+        assert_eq!(reg.resolve(h64, Some(hj), 0xFF, &p).source, NameSource::Dictionary);
+
+        // Local harvest overrides dictionary
+        let mut t64 = HashSet::new();
+        t64.insert(name64("models/car_demo"));
+        let tj = HashSet::new();
+        let added = reg.harvest_from_bytes(b"foo models\\car_demo.zdr bar", &t64, &tj);
+        assert_eq!(added, 1);
+        let res = reg.resolve(name64("models/car_demo"), None, 2, &p);
+        assert_eq!(res.display_name, "models/car_demo.zdr");
+        assert_eq!(res.source, NameSource::Harvested);
+
+        // Custom label has highest precedence
+        reg.set_custom_label(h64, Some(hj), Some("my_version_label".into()));
+        let res2 = reg.resolve(h64, Some(hj), 0xFF, &p);
+        assert_eq!(res2.display_name, "my_version_label");
+        assert_eq!(res2.source, NameSource::CustomLabel);
+    }
+}

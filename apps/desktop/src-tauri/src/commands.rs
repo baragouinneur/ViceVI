@@ -1,0 +1,710 @@
+use crate::state::AppState;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+use vicevi_assets::audio::AwcContainer;
+use vicevi_assets::metadata::gxt::TextTable;
+use vicevi_assets::metadata::psin::PsinContainer;
+use vicevi_assets::metadata::rbf0::rbf0_to_xml;
+use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
+use vicevi_assets::raw::inspect_raw;
+use vicevi_assets::texture::codec::{dxgi_format_name, encode_png_rgba};
+use vicevi_assets::texture::ttpf::TtpfStore;
+use vicevi_assets::texture::ztd::ZtdDictionary;
+use vicevi_assets::{
+    base64_encode, classify_asset, AssetKind, AssetPreview, PreviewPayload, SpecCoverage,
+    TexturePreviewItem,
+};
+use vicevi_crypto::{PlatformKind, PlatformProfile};
+use vicevi_fixtures::generate_synthetic_game_dir;
+use vicevi_index::{
+    auto_detect_installations, run_index, search_entries as run_search, ArchiveRow,
+    DetectedInstallation, EntryRow, IndexConfig, IndexDb, IndexHandle, IndexProgress,
+    ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery, SearchResultPage,
+};
+use vicevi_mods::{
+    ChangeSetState, DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager,
+    StagedChange,
+};
+use vicevi_names::ImportStats;
+use vicevi_rpf9::Archive;
+
+struct TauriProgressSink {
+    app: AppHandle,
+}
+
+impl ProgressSink for TauriProgressSink {
+    fn on_progress(&self, progress: &IndexProgress) {
+        let _ = self.app.emit("vicevi://index-progress", progress);
+    }
+}
+
+#[tauri::command]
+pub fn detect_installations() -> Vec<DetectedInstallation> {
+    auto_detect_installations()
+}
+
+#[tauri::command]
+pub fn get_profiles(state: State<'_, AppState>) -> Result<ProfileStoreData, String> {
+    let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    Ok(store.data.clone())
+}
+
+#[tauri::command]
+pub fn create_demo_profile(
+    state: State<'_, AppState>,
+    name: String,
+    target_dir: String,
+) -> Result<vicevi_index::GameProfile, String> {
+    let dir = PathBuf::from(target_dir);
+    generate_synthetic_game_dir(&dir).map_err(|e| e.to_string())?;
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    let prof = store
+        .add_profile(name, dir, Some(PlatformKind::SyntheticDemo))
+        .map_err(|e| e.to_string())?;
+    Ok(prof)
+}
+
+#[tauri::command]
+pub fn add_profile(
+    state: State<'_, AppState>,
+    name: String,
+    game_dir: String,
+    platform: Option<PlatformKind>,
+) -> Result<vicevi_index::GameProfile, String> {
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    store
+        .add_profile(name, PathBuf::from(game_dir), platform)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_active_profile(
+    state: State<'_, AppState>,
+    id_or_name: String,
+) -> Result<vicevi_index::GameProfile, String> {
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    store.set_active(&id_or_name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn validate_profile(
+    state: State<'_, AppState>,
+    id_or_name: String,
+) -> Result<ProfileValidation, String> {
+    let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    let prof = store
+        .find(&id_or_name)
+        .ok_or_else(|| format!("profile '{id_or_name}' not found"))?;
+    Ok(store.validate(prof))
+}
+
+#[tauri::command]
+pub fn relink_profile(
+    state: State<'_, AppState>,
+    id_or_name: String,
+    new_dir: String,
+) -> Result<vicevi_index::GameProfile, String> {
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    let updated = store
+        .relink_profile(&id_or_name, PathBuf::from(new_dir))
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut kc) = state.key_cache.lock() {
+        kc.remove(&updated.id);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn start_index(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    full_reindex: bool,
+    max_nested_depth: usize,
+) -> Result<IndexProgress, String> {
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let names = state.names_for(&prof, &pdir.join("names.json"));
+    let handle = IndexHandle::new(prof.id.clone());
+    if let Ok(mut map) = state.index_handles.lock() {
+        map.insert(prof.id.clone(), handle.clone());
+    }
+    let sink = Arc::new(TauriProgressSink { app });
+    let prog = run_index(
+        prof.game_dir.clone(),
+        db_path,
+        PlatformProfile::for_kind(prof.platform),
+        keys,
+        names,
+        IndexConfig {
+            full_reindex,
+            max_nested_depth,
+            ..Default::default()
+        },
+        handle,
+        sink,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Ok(mut store) = state.profiles.lock() {
+        if let Some(p) = store.find_mut(&prof.id) {
+            p.last_indexed_at = Some(chrono::Utc::now());
+        }
+        let _ = store.save();
+    }
+    Ok(prog)
+}
+
+#[tauri::command]
+pub fn pause_index(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+    if let Ok(map) = state.index_handles.lock() {
+        if let Some(h) = map.get(&profile_id) {
+            h.pause();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resume_index(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+    if let Ok(map) = state.index_handles.lock() {
+        if let Some(h) = map.get(&profile_id) {
+            h.resume();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_index(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+    if let Ok(map) = state.index_handles.lock() {
+        if let Some(h) = map.get(&profile_id) {
+            h.cancel();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_index_status(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<IndexProgress, String> {
+    if let Ok(map) = state.index_handles.lock() {
+        if let Some(h) = map.get(&profile_id) {
+            return Ok(h.status());
+        }
+    }
+    Ok(IndexHandle::new(profile_id).status())
+}
+
+#[tauri::command]
+pub fn list_archives(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<ArchiveRow>, String> {
+    let (_, _, db_path) = state.profile(&profile_id)?;
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    db.list_archives().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_archive_entries(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<EntryRow>, String> {
+    let (_, _, db_path) = state.profile(&profile_id)?;
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    db.list_entries_in_archive(&archive_virtual_path, limit, offset)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn search_entries(
+    state: State<'_, AppState>,
+    profile_id: String,
+    query: SearchQuery,
+) -> Result<SearchResultPage, String> {
+    let (_, _, db_path) = state.profile(&profile_id)?;
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    run_search(&db, &query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn preview_entry(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    hex_offset: u64,
+) -> Result<AssetPreview, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let names = state.names_for(&prof, &pdir.join("names.json"));
+    let plat = PlatformProfile::for_kind(prof.platform);
+
+    // Handle loose `.ttpf` stores directly.
+    if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+        let store = TtpfStore::open(&prof.game_dir.join(&archive_virtual_path))
+            .map_err(|e| e.to_string())?;
+        let texs = store.textures().map_err(|e| e.to_string())?;
+        let items: Vec<TexturePreviewItem> = texs
+            .iter()
+            .take(64)
+            .map(|t| {
+                let png_b64 = store
+                    .decode_texture_rgba(t, None)
+                    .and_then(|rgba| encode_png_rgba(&rgba, t.width, t.height))
+                    .ok()
+                    .map(|p| base64_encode(&p));
+                TexturePreviewItem {
+                    name: format!("0x{:016x}", t.hash),
+                    hash_hex: format!("0x{:016x}", t.hash),
+                    width: t.width,
+                    height: t.height,
+                    mips: t.mips,
+                    dxgi: t.dxgi,
+                    format_name: dxgi_format_name(t.dxgi).into(),
+                    tile_mode: t.tile_mode,
+                    png_base64: png_b64,
+                    note: None,
+                }
+            })
+            .collect();
+        return Ok(AssetPreview {
+            kind: AssetKind::TextureStore,
+            coverage: SpecCoverage::Verified,
+            editable: true,
+            summary: format!("RDS5/ETPF store ({} texture(s))", texs.len()),
+            warnings: None,
+            payload: PreviewPayload::Textures { textures: items },
+        });
+    }
+
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+
+    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let ext = plat.extension_for_type(entry.location.type_id);
+    let (kind, coverage) = classify_asset(entry.location.type_id, ext, Some(&data));
+
+    match kind {
+        AssetKind::TextureDict => {
+            let v_sz = entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0);
+            match ZtdDictionary::parse(&data, v_sz) {
+                Ok(dict) => {
+                    let items = dict
+                        .textures
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let png_b64 = dict
+                                .decode_rgba(&data, i)
+                                .and_then(|rgba| encode_png_rgba(&rgba, t.width as u32, t.height as u32))
+                                .ok()
+                                .map(|b| base64_encode(&b));
+                            TexturePreviewItem {
+                                name: t.name.clone(),
+                                hash_hex: format!("0x{:08x}", t.hash),
+                                width: t.width as u32,
+                                height: t.height as u32,
+                                mips: t.levels as u32,
+                                dxgi: t.dxgi as u32,
+                                format_name: dxgi_format_name(t.dxgi as u32).into(),
+                                tile_mode: t.tile_mode as u32,
+                                png_base64: png_b64,
+                                note: None,
+                            }
+                        })
+                        .collect();
+                    Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Verified,
+                        editable: true,
+                        summary: format!(".ztd dictionary ({} texture(s))", dict.textures.len()),
+                        warnings: None,
+                        payload: PreviewPayload::Textures { textures: items },
+                    })
+                }
+                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            }
+        }
+        AssetKind::Drawable | AssetKind::DrawableDict => {
+            let v_sz = entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0);
+            match decode_drawable_or_dict(&data, v_sz, kind == AssetKind::DrawableDict)
+                .and_then(|m| encode_glb(&m))
+            {
+                Ok((glb, summary)) => Ok(AssetPreview {
+                    kind,
+                    coverage: SpecCoverage::Partial,
+                    editable: false,
+                    summary: format!(
+                        "{} drawable(s), {} verts, {} tris",
+                        summary.drawable_count, summary.vertex_count, summary.triangle_count
+                    ),
+                    warnings: Some(vec!["3D drawables are read-only (preview + glTF export) in v1.".into()]),
+                    payload: PreviewPayload::Model {
+                        summary,
+                        glb_base64: base64_encode(&glb),
+                    },
+                }),
+                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            }
+        }
+        AssetKind::MetadataPsin if data.starts_with(b"PSIN") => {
+            match PsinContainer::parse(&data) {
+                Ok(psin) => {
+                    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+                    let xml = psin.to_xml(Some(&guard));
+                    let lc = xml.lines().count();
+                    let warnings = psin.has_unverified_sections.then(|| {
+                        vec!["PSIN contains unverified sections (LSNS/LGID/LRSC/CHKS); read-only view.".into()]
+                    });
+                    Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Partial,
+                        editable: false,
+                        summary: format!("PSIN PSO v122 ({} nodes, {} structs)", psin.nodes.len(), psin.structs.len()),
+                        warnings,
+                        payload: PreviewPayload::Text {
+                            language: "xml".into(),
+                            content: xml,
+                            line_count: lc,
+                        },
+                    })
+                }
+                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            }
+        }
+        AssetKind::MetadataRbf0 => match rbf0_to_xml(&data) {
+            Ok(xml) => {
+                let lc = xml.lines().count();
+                Ok(AssetPreview {
+                    kind,
+                    coverage: SpecCoverage::Verified,
+                    editable: true,
+                    summary: format!("RBF0 binary XML ({lc} lines)"),
+                    warnings: None,
+                    payload: PreviewPayload::Text {
+                        language: "xml".into(),
+                        content: xml,
+                        line_count: lc,
+                    },
+                })
+            }
+            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+        },
+        AssetKind::TextTable => match TextTable::parse(&data) {
+            Ok(tbl) => Ok(AssetPreview {
+                kind,
+                coverage: SpecCoverage::Verified,
+                editable: true,
+                summary: format!("0DRP text table ({} entries)", tbl.entries.len()),
+                warnings: None,
+                payload: PreviewPayload::TextTable {
+                    entries: tbl.entries,
+                    groups: tbl.groups,
+                    string_pages: tbl.string_pages,
+                },
+            }),
+            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+        },
+        AssetKind::XmlText => {
+            let text = String::from_utf8_lossy(&data).to_string();
+            let lc = text.lines().count();
+            let lang = if text.trim_start().starts_with('{') {
+                "json"
+            } else if text.trim_start().starts_with('<') {
+                "xml"
+            } else {
+                "text"
+            };
+            Ok(AssetPreview {
+                kind,
+                coverage,
+                editable: true,
+                summary: format!("UTF-8 {lang} ({lc} lines)"),
+                warnings: None,
+                payload: PreviewPayload::Text {
+                    language: lang.into(),
+                    content: text,
+                    line_count: lc,
+                },
+            })
+        }
+        AssetKind::AudioAwc => match AwcContainer::parse(data.clone()) {
+            Ok(awc) => {
+                let streams = awc.summaries();
+                Ok(AssetPreview {
+                    kind,
+                    coverage: SpecCoverage::Verified,
+                    editable: true,
+                    summary: format!("ADAT AWC bank ({} stream(s))", streams.len()),
+                    warnings: None,
+                    payload: PreviewPayload::Audio { streams },
+                })
+            }
+            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+        },
+        _ => Ok(raw_fallback(
+            &data,
+            entry.location.decoded_size,
+            hex_offset,
+            "Unverified or binary format — safe read-only raw/hex inspector".into(),
+        )),
+    }
+}
+
+fn raw_fallback(data: &[u8], total_size: u64, hex_offset: u64, reason: String) -> AssetPreview {
+    let info = inspect_raw(data, total_size, hex_offset, 512, reason);
+    AssetPreview {
+        kind: AssetKind::Unknown,
+        coverage: SpecCoverage::UnverifiedRaw,
+        editable: false,
+        summary: format!("Raw binary ({total_size} bytes, entropy {:.2} bits/B)", info.entropy_bits_per_byte),
+        warnings: Some(vec![info.reason.clone()]),
+        payload: PreviewPayload::Raw { info },
+    }
+}
+
+fn open_nested_chain(
+    game_dir: &std::path::Path,
+    virtual_path: &str,
+    keys: &dyn vicevi_crypto::KeyProvider,
+) -> Result<Archive, String> {
+    let parts: Vec<&str> = virtual_path.split('/').collect();
+    let mut disk_idx = 0usize;
+    let mut candidate = game_dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        candidate.push(part);
+        if candidate.is_file() {
+            disk_idx = i + 1;
+            break;
+        }
+    }
+    let mut arch = Archive::open_file(&candidate, keys).map_err(|e| e.to_string())?;
+    for seg in &parts[disk_idx..] {
+        let h = if let Some(hx) = seg.strip_prefix("0x").or_else(|| seg.strip_prefix("0X")) {
+            u64::from_str_radix(hx, 16).unwrap_or_else(|_| vicevi_rpf9::name64(seg))
+        } else {
+            let stem = seg.strip_suffix(".rpf").unwrap_or(seg);
+            vicevi_rpf9::name64(stem)
+        };
+        let entry = arch
+            .find_entry_by_name64(h)
+            .cloned()
+            .ok_or_else(|| format!("nested segment '{seg}' not found"))?;
+        arch = arch.open_nested(&entry, keys).map_err(|e| e.to_string())?;
+    }
+    Ok(arch)
+}
+
+#[tauri::command]
+pub fn set_custom_label(
+    state: State<'_, AppState>,
+    profile_id: String,
+    hash64_hex: String,
+    joaat_hex: Option<String>,
+    label: String,
+) -> Result<(), String> {
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    db.set_custom_label(&hash64_hex, joaat_hex.as_deref(), &label)
+        .map_err(|e| e.to_string())?;
+    let names_path = pdir.join("names.json");
+    let names = state.names_for(&prof, &names_path);
+    let mut guard = names.lock().map_err(|_| "names lock poisoned")?;
+    let h64 = u64::from_str_radix(hash64_hex.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("invalid hash64: {e}"))?;
+    let j = joaat_hex
+        .as_deref()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    guard.set_custom_label(h64, j, Some(label));
+    guard.save_json(&names_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn import_name_dictionary(
+    state: State<'_, AppState>,
+    profile_id: String,
+    dictionary_path: String,
+) -> Result<ImportStats, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let names_path = pdir.join("names.json");
+    let names = state.names_for(&prof, &names_path);
+    let mut guard = names.lock().map_err(|_| "names lock poisoned")?;
+    let stats = guard
+        .import_dictionary_file(&PathBuf::from(dictionary_path))
+        .map_err(|e| e.to_string())?;
+    guard.save_json(&names_path).map_err(|e| e.to_string())?;
+    Ok(stats)
+}
+
+#[tauri::command]
+pub fn get_edit_workspace(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<ChangeSetState, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    Ok(ws.state)
+}
+
+#[tauri::command]
+pub fn set_edit_mode(
+    state: State<'_, AppState>,
+    profile_id: String,
+    enabled: bool,
+) -> Result<ChangeSetState, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    ws.set_edit_mode(enabled).map_err(|e| e.to_string())?;
+    Ok(ws.state)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_text_edit(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    new_text: String,
+) -> Result<StagedChange, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(entry_name64_hex.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .find_entry_by_name64(h64)
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found"))?;
+    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    ws.stage_replacement(
+        &archive_rel_path,
+        &entry_path,
+        h64,
+        type_id,
+        "text",
+        &orig,
+        new_text.as_bytes(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn revert_staged_change(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    change_id: String,
+) -> Result<bool, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    ws.revert_change(&archive_rel_path, &change_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_mods(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<InstalledMod>, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    Ok(mgr.list_mods().to_vec())
+}
+
+#[tauri::command]
+pub fn install_mod_folder(
+    state: State<'_, AppState>,
+    profile_id: String,
+    folder_path: String,
+) -> Result<InstalledMod, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.install_folder(&PathBuf::from(folder_path))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_mod_enabled(
+    state: State<'_, AppState>,
+    profile_id: String,
+    mod_id: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.set_enabled(&mod_id, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn check_deploy(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<DeployPreflight, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.check_deploy(&prof.game_dir, keys.as_ref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn deploy_mods(
+    state: State<'_, AppState>,
+    profile_id: String,
+    target_dir: String,
+    confirm_original_mutation: bool,
+) -> Result<DeployReceipt, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.deploy(
+        &prof.game_dir,
+        &PathBuf::from(target_dir),
+        keys.as_ref(),
+        confirm_original_mutation,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rollback_deploy(
+    state: State<'_, AppState>,
+    profile_id: String,
+    receipt_id: String,
+) -> Result<bool, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.rollback(&receipt_id).map_err(|e| e.to_string())
+}

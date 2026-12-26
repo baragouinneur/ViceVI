@@ -1,0 +1,30 @@
+[package]
+name = "vicevi-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ViceVI Tauri 2 desktop IPC backend"
+
+[lib]
+name = "vicevi_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+vicevi-crypto.workspace = true
+vicevi-rpf9.workspace = true
+vicevi-names.workspace = true
+vicevi-assets.workspace = true
+vicevi-index.workspace = true
+vicevi-mods.workspace = true
+vicevi-fixtures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true

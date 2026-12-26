@@ -1,0 +1,21 @@
+[package]
+name = "vicevi-mods"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Edit Mode workspace, mod.toml v2 structural patch engine, conflict resolver, and atomic deployer"
+
+[dependencies]
+vicevi-crypto.workspace = true
+vicevi-rpf9.workspace = true
+vicevi-assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

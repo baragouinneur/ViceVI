@@ -1,0 +1,17 @@
+[package]
+name = "vicevi-rpf9"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clean-room RPF9 (9FPR) archive reader, verifier, in-place patcher, and rebuilder"
+
+[dependencies]
+vicevi-crypto.workspace = true
+flate2.workspace = true
+rsa.workspace = true
+sha2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+tempfile.workspace = true
