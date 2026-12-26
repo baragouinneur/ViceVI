@@ -39,7 +39,7 @@ rand = "0.8"
 flate2 = "1"
 walkdir = "2"
 directories = "6"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
