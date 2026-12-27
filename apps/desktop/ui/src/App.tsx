@@ -446,14 +446,14 @@ export function App() {
 
   const modeLabel =
     view === "mods"
-      ? preflight?.ok !== false
-        ? "Pre-Flight Ready"
-        : "Pre-Flight Blocked"
+      ? `${editState.edit_mode_enabled ? "Edit Mode · " : ""}${
+          preflight?.ok !== false ? "Pre-Flight Ready" : "Pre-Flight Blocked"
+        }`
       : editState.edit_mode_enabled
         ? "Edit Mode (mods/workspace/)"
         : "Read-Only";
 
-  const activeEditShift = view === "explorer" && editState.edit_mode_enabled;
+  const activeEditShift = view !== "onboarding" && !!activeProfile && editState.edit_mode_enabled;
 
   return (
     <div className="app-shell" data-edit-mode={activeEditShift ? "true" : "false"}>
