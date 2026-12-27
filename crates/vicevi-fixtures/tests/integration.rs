@@ -321,6 +321,6 @@ fn hostile_corrupt_archives_fail_cleanly_without_panicking() {
     assert!(PsinContainer::parse(b"PSIN\xff\xff\xff\xff").is_err());
     assert!(TtpfStore::from_bytes(b"RDS5\x01\x00\x00\x00".to_vec()).is_err());
     assert!(AwcContainer::parse(b"ADAT\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00".to_vec()).is_err());
-    assert!(ZtdDictionary::parse(&vec![0u8; 16], 16).is_err());
+    assert!(ZtdDictionary::parse(&[0u8; 16], 16).is_err());
     assert!(rbf0_to_xml(b"RBF0\xff\xff").is_err());
 }

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { AlertTriangle, Download, Pause, Play, RefreshCw, Square, User } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { BatchExtractProgress, GameProfile, IndexProgress } from "../types/vicevi";
 import { formatBytes } from "../utils/format";
 
@@ -38,6 +39,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isOnboarding = false,
   detectedCount = 0,
 }) => {
+  const { t } = useI18n();
   const [showWarnings, setShowWarnings] = useState(false);
 
   const isRunning = progress?.state === "running";
@@ -63,10 +65,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const indexedArchives = progress?.archives_done || archivesCount;
 
   const leftStatusText = isOnboarding
-    ? `First-Run Setup · ${detectedCount} ${detectedCount === 1 ? "Profile" : "Profiles"} Detected`
+    ? `${t("status.firstRunSetup")} · ${detectedCount} ${t("status.profilesDetected")}`
     : !activeProfile
-      ? "No Game Folder Mounted · 0 Archives Indexed"
-      : `RAGE 9 Engine Ready · ${indexedArchives} ${indexedArchives === 1 ? "Archive" : "Archives"} Indexed`;
+      ? `${t("status.noGameFolderMounted")} · 0 ${t("status.archivesIndexed")}`
+      : `${t("status.engineReady")} · ${indexedArchives} ${t("status.archivesIndexed")}`;
 
   return (
     <footer className="status-bar mono" style={{ fontSize: 11 }}>
@@ -75,7 +77,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <span className="truncate">{leftStatusText}</span>
         {isPreviewMode ? (
           <span className="pill pill-neutral pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-            UI Preview
+            {t("status.uiPreview")}
           </span>
         ) : activeProfile?.platform === "synthetic_demo" ? (
           <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
@@ -89,7 +91,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <div className="index-strip">
             <Download size={11} color="var(--accent)" />
             <span className="truncate" style={{ fontSize: 10.5, color: "var(--text)" }}>
-              Extracting {batchProgress.done}/{batchProgress.total} ({formatBytes(batchProgress.bytes_written)})
+              {t("toolbar.extract")} {batchProgress.done}/{batchProgress.total} ({formatBytes(batchProgress.bytes_written)})
             </span>
             <div className="progress-track">
               <div
@@ -103,7 +105,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             {isActive && (
               <>
                 <span className="truncate" style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                  Indexing {progress.current_archive ? progress.current_archive.split("/").pop() : "archives"} (
+                  {progress.current_archive ? progress.current_archive.split("/").pop() : "RPF9"} (
                   {progress.archives_done}/{progress.archives_total})
                 </span>
                 <div className="progress-track" aria-label={`Indexing ${pct}%`}>
@@ -118,7 +120,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onPause}
-                title="Pause indexing"
+                title="Pause"
               >
                 <Pause size={11} />
               </button>
@@ -129,7 +131,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onResume}
-                title="Resume indexing"
+                title="Resume"
               >
                 <Play size={11} />
               </button>
@@ -140,7 +142,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onCancel}
-                title="Cancel indexing"
+                title="Cancel"
               >
                 <Square size={10} />
               </button>
@@ -151,7 +153,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onReindex}
-                title="Full reindex (F5)"
+                title={t("menu.refreshReindex")}
               >
                 <RefreshCw size={11} />
               </button>
@@ -166,7 +168,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               >
                 <AlertTriangle size={10} />
                 <span>
-                  {progress.warnings.length} {progress.warnings.length === 1 ? "warning" : "warnings"}
+                  {progress.warnings.length}{" "}
+                  {progress.warnings.length === 1 ? t("status.warning") : t("status.warnings")}
                 </span>
               </button>
             )}
@@ -185,19 +188,19 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           type="button"
           className={`status-profile-btn ${!activeProfile && !isOnboarding ? "empty" : ""}`}
           onClick={onOpenProfilesInSettings}
-          title="Switch or manage game profiles in Settings (Ctrl+Shift+P)"
+          title={t("toolbar.settingsTitle")}
         >
           <User size={11} color={activeProfile ? "var(--accent)" : undefined} />
           <span className="truncate" style={{ maxWidth: 170 }}>
             {activeProfile
-              ? `Profile: ${activeProfile.name}`
+              ? `${t("status.profile")}: ${activeProfile.name}`
               : isOnboarding
-                ? "Manage later in Settings"
-                : "No Profile · Configure"}
+                ? t("empty.openSettings")
+                : t("status.noProfileConfigure")}
           </span>
         </button>
         <span style={{ color: "var(--border)" }}>|</span>
-        <span style={{ color: "var(--accent)", fontWeight: 500 }}>Engine Status</span>
+        <span style={{ color: "var(--accent)", fontWeight: 500 }}>{t("status.engineStatus")}</span>
       </div>
 
       {showWarnings && progress && progress.warnings.length > 0 && (

@@ -527,16 +527,28 @@ pub fn preview_entry(
     entry_name64_hex: String,
     type_id: u8,
     hex_offset: u64,
+    bypass_staged: Option<bool>,
 ) -> Result<AssetPreview, String> {
+    let bypass_staged = bypass_staged.unwrap_or(false);
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let names = state.names_for(&prof, &pdir.join("names.json"));
     let plat = PlatformProfile::for_kind(prof.platform);
 
-    // Handle loose `.ttpf` stores directly (preferring staged sandbox rebuild if present).
+    // Handle loose `.ttpf` stores directly (preferring staged sandbox rebuild unless bypassed).
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
-        let store = if let Some(staged_bytes) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
-            TtpfStore::from_bytes(staged_bytes).map_err(|e| e.to_string())?
+        let store = if !bypass_staged {
+            if let Some(staged_bytes) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
+                TtpfStore::from_bytes(staged_bytes).map_err(|e| e.to_string())?
+            } else {
+                let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+                let mut ttpf_path = prof.game_dir.clone();
+                for seg in segs {
+                    ttpf_path.push(seg);
+                }
+                let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                TtpfStore::open(&contained).map_err(|e| e.to_string())?
+            }
         } else {
             let segs = safe_virtual_rel_path(&archive_virtual_path)?;
             let mut ttpf_path = prof.game_dir.clone();
@@ -597,10 +609,14 @@ pub fn preview_entry(
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
 
-    let data = if let Some(staged) =
-        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-    {
-        staged
+    let data = if !bypass_staged {
+        if let Some(staged) =
+            load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+        {
+            staged
+        } else {
+            archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+        }
     } else {
         archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
     };
@@ -1768,6 +1784,227 @@ pub fn exit_app(app: AppHandle) {
     app.exit(0);
 }
 
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    state: State<'_, AppState>,
+    profile_id: String,
+    target_kind: String,
+    archive_virtual_path: Option<String>,
+    entry_name64_hex: Option<String>,
+    type_id: Option<u8>,
+) -> Result<String, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let target_path: PathBuf = match target_kind.as_str() {
+        "game_dir" => prof.game_dir.clone(),
+        "mods_dir" => {
+            let mods_dir = pdir.join("mods");
+            std::fs::create_dir_all(&mods_dir)
+                .map_err(|e| format!("failed to prepare mods directory: {e}"))?;
+            ensure_within_dir(&pdir, &mods_dir)?
+        }
+        "archive" => {
+            let vpath = archive_virtual_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "archive_virtual_path is required".to_string())?;
+            let outer = vpath.split("::").next().unwrap_or(vpath);
+            let segs = safe_virtual_rel_path(outer)?;
+            let mut candidate = prof.game_dir.clone();
+            for seg in segs {
+                candidate.push(seg);
+            }
+            ensure_within_dir(&prof.game_dir, &candidate)?
+        }
+        "staged" => {
+            let vpath = archive_virtual_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "archive_virtual_path is required".to_string())?;
+            let hash64 = entry_name64_hex
+                .as_deref()
+                .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .unwrap_or(0);
+            let tid = type_id.unwrap_or(0);
+            let id = format!("{:016x}_{}", hash64, tid);
+            let ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+            let ch = ws
+                .state
+                .changes
+                .iter()
+                .find(|c| c.archive_rel_path == vpath && c.id == id)
+                .ok_or_else(|| "no staged sandbox file found for this entry".to_string())?;
+            ensure_within_dir(&pdir, &ch.staged_file)?
+        }
+        other => return Err(format!("unsupported reveal target '{other}'")),
+    };
+
+    if !target_path.is_file() && !target_path.is_dir() {
+        return Err(format!("target path does not exist: {}", target_path.display()));
+    }
+    let open_target = target_path;
+
+    #[cfg(target_os = "windows")]
+    {
+        if open_target.is_file() {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", open_target.display()))
+                .spawn()
+                .map_err(|e| format!("Failed to open Windows Explorer: {e}"))?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(&open_target)
+                .spawn()
+                .map_err(|e| format!("Failed to open Windows Explorer: {e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if open_target.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&open_target)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if open_target.is_file() {
+            open_target.parent().unwrap_or(&open_target)
+        } else {
+            &open_target
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+    }
+
+    Ok(open_target.display().to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMode {
+    WindowsNsis,
+    WindowsMsi,
+    WindowsPortable,
+    LinuxAppImage,
+    LinuxDeb,
+    LinuxPortable,
+    MacosApp,
+    MacosPortable,
+}
+
+impl InstallMode {
+    pub fn supports_silent_self_update(&self) -> bool {
+        matches!(
+            self,
+            Self::WindowsNsis
+                | Self::WindowsMsi
+                | Self::WindowsPortable
+                | Self::LinuxAppImage
+                | Self::LinuxPortable
+                | Self::MacosPortable
+        )
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn detect_windows_install_mode(exe_path: &std::path::Path) -> InstallMode {
+    if exe_path
+        .parent()
+        .is_some_and(|d| d.join("uninstall.exe").is_file() || d.join("uninst.exe").is_file())
+    {
+        return InstallMode::WindowsNsis;
+    }
+    let norm = exe_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if norm.contains("/appdata/local/vicevi/") {
+        InstallMode::WindowsNsis
+    } else if norm.contains("/program files/") || norm.contains("/program files (x86)/") {
+        InstallMode::WindowsMsi
+    } else {
+        InstallMode::WindowsPortable
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn detect_linux_install_mode(exe_path: &std::path::Path, appimage_env: Option<&str>) -> InstallMode {
+    if appimage_env.is_some_and(|v| !v.trim().is_empty()) {
+        InstallMode::LinuxAppImage
+    } else if exe_path.starts_with("/usr/") || exe_path.starts_with("/opt/") {
+        InstallMode::LinuxDeb
+    } else {
+        InstallMode::LinuxPortable
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn detect_macos_install_mode(exe_path: &std::path::Path) -> InstallMode {
+    let norm = exe_path.to_string_lossy();
+    if norm.contains(".app/Contents/MacOS/") {
+        InstallMode::MacosApp
+    } else {
+        InstallMode::MacosPortable
+    }
+}
+
+fn detect_current_install_mode() -> InstallMode {
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_install_mode(&exe_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_install_mode(&exe_path)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let appimage = std::env::var("APPIMAGE").ok();
+        detect_linux_install_mode(&exe_path, appimage.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyStrategy {
+    WindowsNsisSilent,
+    WindowsMsiPassive,
+    WindowsPortableSwap,
+    UnixSelfSwap,
+    OpenPackageFallback,
+}
+
+fn determine_apply_strategy(mode: InstallMode, asset_filename: &str) -> ApplyStrategy {
+    let low = asset_filename.to_ascii_lowercase();
+    match mode {
+        InstallMode::WindowsNsis | InstallMode::WindowsMsi | InstallMode::WindowsPortable => {
+            if low.ends_with("-setup.exe") {
+                ApplyStrategy::WindowsNsisSilent
+            } else if low.ends_with(".msi") {
+                ApplyStrategy::WindowsMsiPassive
+            } else if low.ends_with(".exe") {
+                ApplyStrategy::WindowsPortableSwap
+            } else {
+                ApplyStrategy::OpenPackageFallback
+            }
+        }
+        InstallMode::LinuxAppImage | InstallMode::LinuxPortable | InstallMode::MacosPortable => {
+            if low.ends_with(".deb") || low.ends_with(".dmg") {
+                ApplyStrategy::OpenPackageFallback
+            } else {
+                ApplyStrategy::UnixSelfSwap
+            }
+        }
+        InstallMode::LinuxDeb | InstallMode::MacosApp => ApplyStrategy::OpenPackageFallback,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
@@ -1784,6 +2021,63 @@ pub struct UpdateCheckResult {
     pub checksums_url: Option<String>,
     pub is_official_repo: bool,
     pub checked_repo: Option<String>,
+    pub install_mode: InstallMode,
+    pub auto_apply_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingUpdate {
+    pub version: String,
+    pub current_version: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub bytes_written: u64,
+    pub install_mode: InstallMode,
+    pub auto_apply_supported: bool,
+    pub release_notes: Option<String>,
+    pub release_url: Option<String>,
+    pub downloaded_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutoUpdateOutcome {
+    pub status: String, // "ready" | "up_to_date" | "not_official_build" | "no_asset" | "busy" | "error"
+    pub message: String,
+    pub install_mode: InstallMode,
+    pub pending: Option<PendingUpdate>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApplyUpdateResult {
+    pub restarting: bool,
+    pub action: String,
+    pub message: String,
+}
+
+static AUTO_UPDATE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct AutoUpdateLockGuard;
+
+impl AutoUpdateLockGuard {
+    fn try_acquire() -> Option<Self> {
+        AUTO_UPDATE_RUNNING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AutoUpdateLockGuard {
+    fn drop(&mut self) {
+        AUTO_UPDATE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn validate_github_repo(raw: &str) -> Result<String, String> {
@@ -1848,27 +2142,62 @@ fn is_newer_semver(current: &str, latest: &str) -> bool {
     }
 }
 
-fn pick_platform_asset(assets: &[(String, String)]) -> Option<(String, String)> {
-    let priorities: &[&str] = if cfg!(target_os = "windows") {
-        &["-setup.exe", ".msi", "windows"]
-    } else if cfg!(target_os = "macos") {
-        &[".dmg", "macos"]
-    } else {
-        &[".appimage", ".deb", "linux"]
+fn is_ignorable_release_asset(low: &str) -> bool {
+    low == "sha256sums.txt" || low.ends_with(".txt") || low.ends_with(".sig")
+}
+
+fn pick_platform_asset_for_mode(
+    assets: &[(String, String)],
+    mode: InstallMode,
+) -> Option<(String, String)> {
+    let find_matching = |pred: fn(&str) -> bool| -> Option<(String, String)> {
+        assets
+            .iter()
+            .find(|(n, _)| {
+                let low = n.to_ascii_lowercase();
+                !is_ignorable_release_asset(&low) && pred(&low)
+            })
+            .map(|(n, u)| (n.clone(), u.clone()))
     };
-    for token in priorities {
-        if let Some((name, url)) = assets.iter().find(|(n, _)| {
-            let low = n.to_ascii_lowercase();
-            if *token == "windows" {
-                low.contains("windows") && low.ends_with(".exe")
-            } else {
-                low.ends_with(token) || low.contains(token)
-            }
-        }) {
-            return Some((name.clone(), url.clone()));
+
+    match mode {
+        InstallMode::WindowsNsis => find_matching(|l| l.ends_with("-setup.exe"))
+            .or_else(|| find_matching(|l| l.ends_with(".msi")))
+            .or_else(|| find_matching(|l| l.contains("windows") && l.ends_with(".exe"))),
+        InstallMode::WindowsMsi => find_matching(|l| l.ends_with(".msi"))
+            .or_else(|| find_matching(|l| l.ends_with("-setup.exe")))
+            .or_else(|| find_matching(|l| l.contains("windows") && l.ends_with(".exe"))),
+        InstallMode::WindowsPortable => {
+            find_matching(|l| l.contains("windows") && l.ends_with(".exe") && !l.ends_with("-setup.exe"))
+                .or_else(|| find_matching(|l| l.ends_with("-setup.exe")))
+                .or_else(|| find_matching(|l| l.ends_with(".msi")))
         }
+        InstallMode::LinuxAppImage => find_matching(|l| l.ends_with(".appimage"))
+            .or_else(|| {
+                find_matching(|l| l.contains("linux") && !l.ends_with(".deb") && !l.ends_with(".rpm"))
+            })
+            .or_else(|| find_matching(|l| l.ends_with(".deb"))),
+        InstallMode::LinuxDeb => find_matching(|l| l.ends_with(".deb"))
+            .or_else(|| find_matching(|l| l.ends_with(".appimage")))
+            .or_else(|| find_matching(|l| l.contains("linux") && !l.ends_with(".rpm"))),
+        InstallMode::LinuxPortable => find_matching(|l| {
+            l.contains("linux")
+                && !l.ends_with(".appimage")
+                && !l.ends_with(".deb")
+                && !l.ends_with(".rpm")
+        })
+        .or_else(|| find_matching(|l| l.ends_with(".appimage")))
+        .or_else(|| find_matching(|l| l.ends_with(".deb"))),
+        InstallMode::MacosApp => find_matching(|l| l.ends_with(".dmg"))
+            .or_else(|| find_matching(|l| l.contains("macos"))),
+        InstallMode::MacosPortable => find_matching(|l| l.contains("macos") && !l.ends_with(".dmg"))
+            .or_else(|| find_matching(|l| l.ends_with(".dmg"))),
     }
-    None
+}
+
+#[cfg(test)]
+fn pick_platform_asset(assets: &[(String, String)]) -> Option<(String, String)> {
+    pick_platform_asset_for_mode(assets, detect_current_install_mode())
 }
 
 fn truncate_notes(notes: &str, max_chars: usize) -> String {
@@ -1899,8 +2228,7 @@ struct GitHubLatestRelease {
 }
 
 fn official_update_repo() -> Option<String> {
-    option_env!("VICEVI_UPDATE_REPO")
-        .and_then(|raw| validate_github_repo(raw).ok())
+    option_env!("VICEVI_UPDATE_REPO").and_then(|raw| validate_github_repo(raw).ok())
 }
 
 fn empty_update_result(
@@ -1909,6 +2237,7 @@ fn empty_update_result(
     message: String,
     checked_repo: Option<String>,
     is_official_repo: bool,
+    install_mode: InstallMode,
 ) -> UpdateCheckResult {
     UpdateCheckResult {
         current_version,
@@ -1925,11 +2254,15 @@ fn empty_update_result(
         checksums_url: None,
         is_official_repo,
         checked_repo,
+        install_mode,
+        auto_apply_supported: install_mode.supports_silent_self_update(),
     }
 }
 
-#[tauri::command]
-pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult, String> {
+async fn check_for_updates_inner(
+    repo: Option<String>,
+    mode: InstallMode,
+) -> Result<UpdateCheckResult, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let official = official_update_repo();
     let raw_repo = repo
@@ -1945,6 +2278,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
             "Enter a public GitHub release repository (owner/repo) to check for updates.".into(),
             None,
             false,
+            mode,
         ));
     };
 
@@ -1957,6 +2291,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 msg,
                 None,
                 false,
+                mode,
             ));
         }
     };
@@ -1986,6 +2321,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 format!("Network error while checking updates: {e}"),
                 Some(owner_repo),
                 is_official,
+                mode,
             ));
         }
     };
@@ -2000,6 +2336,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
             ),
             Some(owner_repo),
             is_official,
+            mode,
         ));
     }
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -2009,6 +2346,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
             "GitHub API rate limit reached. Please try again later.".into(),
             Some(owner_repo),
             is_official,
+            mode,
         ));
     }
     if !status.is_success() {
@@ -2018,6 +2356,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
             format!("GitHub returned HTTP {}.", status.as_u16()),
             Some(owner_repo),
             is_official,
+            mode,
         ));
     }
 
@@ -2029,6 +2368,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 "Release metadata response exceeded safety size limit.".into(),
                 Some(owner_repo),
                 is_official,
+                mode,
             ));
         }
     }
@@ -2042,6 +2382,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 "Release metadata response exceeded safety size limit.".into(),
                 Some(owner_repo),
                 is_official,
+                mode,
             ));
         }
         Err(e) => {
@@ -2051,6 +2392,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 format!("Network error reading GitHub release metadata: {e}"),
                 Some(owner_repo),
                 is_official,
+                mode,
             ));
         }
     };
@@ -2064,6 +2406,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
                 format!("Invalid release metadata returned by GitHub: {e}"),
                 Some(owner_repo),
                 is_official,
+                mode,
             ));
         }
     };
@@ -2076,7 +2419,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         .filter(|a| validate_release_url(&a.browser_download_url).is_ok())
         .map(|a| (a.name.clone(), a.browser_download_url.clone()))
         .collect();
-    let picked = pick_platform_asset(&asset_pairs);
+    let picked = pick_platform_asset_for_mode(&asset_pairs, mode);
     let checksums_url = asset_pairs
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
@@ -2084,6 +2427,10 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
     let safe_release_url = release
         .html_url
         .filter(|u| validate_release_url(u).is_ok());
+    let auto_apply_supported = picked
+        .as_ref()
+        .map(|(n, _)| determine_apply_strategy(mode, n) != ApplyStrategy::OpenPackageFallback)
+        .unwrap_or_else(|| mode.supports_silent_self_update());
     let message = if update_available {
         format!("Update available: v{latest_clean} (installed: v{current_version}).")
     } else {
@@ -2109,7 +2456,14 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         checksums_url,
         is_official_repo: is_official,
         checked_repo: Some(owner_repo),
+        install_mode: mode,
+        auto_apply_supported,
     })
+}
+
+#[tauri::command]
+pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult, String> {
+    check_for_updates_inner(repo, detect_current_install_mode()).await
 }
 
 fn validate_release_url(url: &str) -> Result<(), String> {
@@ -2227,6 +2581,8 @@ pub struct VerifiedUpdateDownload {
     pub bytes_written: u64,
 }
 
+const PENDING_UPDATE_META_FILE: &str = "pending-update.json";
+
 fn updates_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()
@@ -2237,19 +2593,104 @@ fn updates_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-#[tauri::command]
-pub async fn download_and_verify_update(
-    app: AppHandle,
-    download_url: String,
-    asset_name: String,
-    checksums_url: String,
+fn pending_update_meta_path(cache_dir: &std::path::Path) -> PathBuf {
+    cache_dir.join(PENDING_UPDATE_META_FILE)
+}
+
+fn save_pending_update(cache_dir: &std::path::Path, pending: &PendingUpdate) -> Result<(), String> {
+    let meta_path = pending_update_meta_path(cache_dir);
+    let tmp_path = cache_dir.join(format!("{PENDING_UPDATE_META_FILE}.tmp"));
+    let json = serde_json::to_vec_pretty(pending)
+        .map_err(|e| format!("Failed to serialize pending update metadata: {e}"))?;
+    std::fs::write(&tmp_path, &json)
+        .map_err(|e| format!("Failed to write pending update metadata: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &meta_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to commit pending update metadata: {e}"));
+    }
+    Ok(())
+}
+
+fn clear_stale_update_files(cache_dir: &std::path::Path, keep_filename: Option<&str>) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == PENDING_UPDATE_META_FILE {
+            continue;
+        }
+        if keep_filename.is_some_and(|keep| keep == name_str.as_ref()) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn load_valid_pending_update(
+    cache_dir: &std::path::Path,
+    current_version: &str,
+) -> Option<PendingUpdate> {
+    let meta_path = pending_update_meta_path(cache_dir);
+    if !meta_path.is_file() {
+        return None;
+    }
+    let meta_bytes = read_bounded_file(&meta_path, MAX_UPDATE_RESPONSE_BYTES as u64).ok()?;
+    let pending: PendingUpdate = match serde_json::from_slice(&meta_bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&meta_path);
+            return None;
+        }
+    };
+
+    // Automatic post-upgrade cleanup if current version is already >= pending version.
+    if !is_newer_semver(current_version, &pending.version) {
+        let _ = std::fs::remove_file(&meta_path);
+        clear_stale_update_files(cache_dir, None);
+        return None;
+    }
+
+    let contained = match ensure_within_dir(cache_dir, &PathBuf::from(&pending.file_path)) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = std::fs::remove_file(&meta_path);
+            return None;
+        }
+    };
+    let bytes = match read_bounded_file(&contained, MAX_UPDATE_DOWNLOAD_BYTES) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = std::fs::remove_file(&contained);
+            let _ = std::fs::remove_file(&meta_path);
+            return None;
+        }
+    };
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if actual_sha != pending.sha256.trim().to_ascii_lowercase() {
+        let _ = std::fs::remove_file(&contained);
+        let _ = std::fs::remove_file(&meta_path);
+        return None;
+    }
+
+    Some(pending)
+}
+
+async fn download_and_verify_update_inner(
+    cache_dir: &std::path::Path,
+    official_repo: &str,
+    download_url: &str,
+    asset_name: &str,
+    checksums_url: &str,
 ) -> Result<VerifiedUpdateDownload, String> {
-    let official_repo = official_update_repo().ok_or_else(|| {
-        "In-app verified downloads are enabled only in official release builds (VICEVI_UPDATE_REPO unset).".to_string()
-    })?;
-    validate_official_download_url(&download_url, &official_repo)?;
-    validate_official_download_url(&checksums_url, &official_repo)?;
-    let safe_name = sanitize_asset_filename(&asset_name)?;
+    validate_official_download_url(download_url, official_repo)?;
+    validate_official_download_url(checksums_url, official_repo)?;
+    let safe_name = sanitize_asset_filename(asset_name)?;
 
     let current_version = env!("CARGO_PKG_VERSION");
     let client = reqwest::Client::builder()
@@ -2261,7 +2702,7 @@ pub async fn download_and_verify_update(
 
     // 1. Download and parse mandatory SHA256SUMS.txt first.
     let sums_resp = client
-        .get(&checksums_url)
+        .get(checksums_url)
         .send()
         .await
         .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
@@ -2285,12 +2726,11 @@ pub async fn download_and_verify_update(
     })?;
 
     // 2. Download installer into <app_cache_dir>/updates/<safe_name> while hashing.
-    let cache_dir = updates_cache_dir(&app)?;
     let target_path = cache_dir.join(&safe_name);
     let _ = std::fs::remove_file(&target_path);
 
     let mut asset_resp = client
-        .get(&download_url)
+        .get(download_url)
         .send()
         .await
         .map_err(|e| format!("Failed to download update installer: {e}"))?;
@@ -2312,14 +2752,10 @@ pub async fn download_and_verify_update(
     let mut total_written = 0u64;
     use std::io::Write;
 
-    while let Some(chunk) = asset_resp
-        .chunk()
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&target_path);
-            format!("Network error while downloading update: {e}")
-        })?
-    {
+    while let Some(chunk) = asset_resp.chunk().await.map_err(|e| {
+        let _ = std::fs::remove_file(&target_path);
+        format!("Network error while downloading update: {e}")
+    })? {
         total_written = total_written.saturating_add(chunk.len() as u64);
         if total_written > MAX_UPDATE_DOWNLOAD_BYTES {
             drop(file);
@@ -2333,7 +2769,8 @@ pub async fn download_and_verify_update(
             return Err(format!("Failed writing update file: {e}"));
         }
     }
-    file.flush().map_err(|e| format!("Failed flushing update file: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("Failed flushing update file: {e}"))?;
     drop(file);
 
     // 3. Enforce exact SHA-256 integrity match — delete immediately on mismatch.
@@ -2351,6 +2788,455 @@ pub async fn download_and_verify_update(
         sha256: actual_sha256,
         bytes_written: total_written,
     })
+}
+
+#[tauri::command]
+pub async fn download_and_verify_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    checksums_url: String,
+) -> Result<VerifiedUpdateDownload, String> {
+    let official_repo = official_update_repo().ok_or_else(|| {
+        "In-app verified downloads are enabled only in official release builds (VICEVI_UPDATE_REPO unset).".to_string()
+    })?;
+    let cache_dir = updates_cache_dir(&app)?;
+    download_and_verify_update_inner(
+        &cache_dir,
+        &official_repo,
+        &download_url,
+        &asset_name,
+        &checksums_url,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn get_pending_update(app: AppHandle) -> Result<Option<PendingUpdate>, String> {
+    let cache_dir = updates_cache_dir(&app)?;
+    Ok(load_valid_pending_update(&cache_dir, env!("CARGO_PKG_VERSION")))
+}
+
+#[tauri::command]
+pub async fn auto_check_and_download_update(app: AppHandle) -> Result<AutoUpdateOutcome, String> {
+    let mode = detect_current_install_mode();
+    let Some(_guard) = AutoUpdateLockGuard::try_acquire() else {
+        return Ok(AutoUpdateOutcome {
+            status: "busy".into(),
+            message: "An automatic update check is already running.".into(),
+            install_mode: mode,
+            pending: None,
+        });
+    };
+
+    let Some(official_repo) = official_update_repo() else {
+        return Ok(AutoUpdateOutcome {
+            status: "not_official_build".into(),
+            message: "Automatic background updates are enabled only in official release builds.".into(),
+            install_mode: mode,
+            pending: None,
+        });
+    };
+
+    let current_version = env!("CARGO_PKG_VERSION");
+    let cache_dir = updates_cache_dir(&app)?;
+    let existing = load_valid_pending_update(&cache_dir, current_version);
+
+    let check = check_for_updates_inner(Some(official_repo.clone()), mode).await?;
+    if check.status == "error" || check.status == "not_found" {
+        if let Some(pending) = existing {
+            let _ = app.emit("vicevi://update-ready", &pending);
+            return Ok(AutoUpdateOutcome {
+                status: "ready".into(),
+                message: format!("Update v{} is already verified and ready.", pending.version),
+                install_mode: mode,
+                pending: Some(pending),
+            });
+        }
+        return Ok(AutoUpdateOutcome {
+            status: "error".into(),
+            message: check.message,
+            install_mode: mode,
+            pending: None,
+        });
+    }
+
+    if !check.update_available {
+        let _ = std::fs::remove_file(pending_update_meta_path(&cache_dir));
+        clear_stale_update_files(&cache_dir, None);
+        return Ok(AutoUpdateOutcome {
+            status: "up_to_date".into(),
+            message: check.message,
+            install_mode: mode,
+            pending: None,
+        });
+    }
+
+    let latest_version = check.latest_version.clone().unwrap_or_default();
+    if let Some(pending) = existing {
+        if pending.version == latest_version {
+            let _ = app.emit("vicevi://update-ready", &pending);
+            return Ok(AutoUpdateOutcome {
+                status: "ready".into(),
+                message: format!("Update v{} is verified and ready to install.", pending.version),
+                install_mode: mode,
+                pending: Some(pending),
+            });
+        }
+    }
+
+    let (Some(dl_url), Some(dl_name), Some(sums_url)) = (
+        check.download_url,
+        check.download_name,
+        check.checksums_url,
+    ) else {
+        return Ok(AutoUpdateOutcome {
+            status: "no_asset".into(),
+            message: format!(
+                "Update v{latest_version} is available, but no matching verified package was found for this platform."
+            ),
+            install_mode: mode,
+            pending: None,
+        });
+    };
+
+    let verified = match download_and_verify_update_inner(
+        &cache_dir,
+        &official_repo,
+        &dl_url,
+        &dl_name,
+        &sums_url,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return Ok(AutoUpdateOutcome {
+                status: "error".into(),
+                message: err,
+                install_mode: mode,
+                pending: None,
+            });
+        }
+    };
+
+    clear_stale_update_files(&cache_dir, Some(&verified.file_name));
+    let auto_apply_supported =
+        determine_apply_strategy(mode, &verified.file_name) != ApplyStrategy::OpenPackageFallback;
+    let pending = PendingUpdate {
+        version: latest_version.clone(),
+        current_version: current_version.to_string(),
+        file_path: verified.file_path,
+        file_name: verified.file_name,
+        sha256: verified.sha256,
+        bytes_written: verified.bytes_written,
+        install_mode: mode,
+        auto_apply_supported,
+        release_notes: check.release_notes,
+        release_url: check.release_url,
+        downloaded_at: jiff::Timestamp::now().to_string(),
+    };
+    save_pending_update(&cache_dir, &pending)?;
+    let _ = app.emit("vicevi://update-ready", &pending);
+
+    Ok(AutoUpdateOutcome {
+        status: "ready".into(),
+        message: format!("Update v{latest_version} downloaded and SHA-256 verified."),
+        install_mode: mode,
+        pending: Some(pending),
+    })
+}
+
+#[cfg(unix)]
+fn atomic_unix_replace_binary(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = dst.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination executable has no parent directory",
+        )
+    })?;
+    let staging = parent.join(format!(".vicevi-update.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::copy(src, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staging, dst) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn spawn_open_package(contained: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let is_msi = contained
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+        if is_msi {
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(contained)
+                .spawn()
+                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+        } else {
+            std::process::Command::new(contained)
+                .spawn()
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(contained)
+            .spawn()
+            .map_err(|e| format!("Failed to open installer: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(contained)
+            .spawn()
+            .map_err(|e| format!("Failed to open update package: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn apply_update_and_restart(
+    app: AppHandle,
+    file_path: String,
+    expected_sha256: String,
+) -> Result<ApplyUpdateResult, String> {
+    let _official_repo = official_update_repo().ok_or_else(|| {
+        "Automatic update installation is restricted to official release builds (VICEVI_UPDATE_REPO unset).".to_string()
+    })?;
+    let cache_dir = updates_cache_dir(&app)?;
+    let meta_path = pending_update_meta_path(&cache_dir);
+    let contained = ensure_within_dir(&cache_dir, &PathBuf::from(file_path.trim()))?;
+
+    // Re-hash right before applying to prevent TOCTOU tampering.
+    let bytes = read_bounded_file(&contained, MAX_UPDATE_DOWNLOAD_BYTES)?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected_sha256.trim().to_ascii_lowercase() {
+        let _ = std::fs::remove_file(&contained);
+        let _ = std::fs::remove_file(&meta_path);
+        return Err("Update integrity check failed prior to install; file deleted.".into());
+    }
+
+    let file_name = contained
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mode = detect_current_install_mode();
+    let strategy = determine_apply_strategy(mode, &file_name);
+
+    match strategy {
+        ApplyStrategy::WindowsNsisSilent
+        | ApplyStrategy::WindowsMsiPassive
+        | ApplyStrategy::WindowsPortableSwap => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let current_exe = std::env::current_exe()
+                    .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+                let (action, message, script) = match strategy {
+                    ApplyStrategy::WindowsNsisSilent => (
+                        "nsis_silent",
+                        "Installing update silently and restarting ViceVI…",
+                        "$p = [int]$env:VICEVI_UPD_PID; \
+                         for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 }; \
+                         $proc = Start-Process -FilePath $env:VICEVI_UPD_SRC -ArgumentList '/S' -Wait -PassThru; \
+                         if ($proc.ExitCode -eq 0) { \
+                           Remove-Item -LiteralPath $env:VICEVI_UPD_META -Force -ErrorAction SilentlyContinue; \
+                           if (Test-Path -LiteralPath $env:VICEVI_UPD_DST) { Start-Process -FilePath $env:VICEVI_UPD_DST } \
+                         }",
+                    ),
+                    ApplyStrategy::WindowsMsiPassive => (
+                        "msi_passive",
+                        "Applying MSI update and restarting ViceVI…",
+                        "$p = [int]$env:VICEVI_UPD_PID; \
+                         for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 }; \
+                         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:VICEVI_UPD_SRC, '/passive') -Wait -PassThru; \
+                         if ($proc.ExitCode -eq 0) { \
+                           Remove-Item -LiteralPath $env:VICEVI_UPD_META -Force -ErrorAction SilentlyContinue; \
+                           if (Test-Path -LiteralPath $env:VICEVI_UPD_DST) { Start-Process -FilePath $env:VICEVI_UPD_DST } \
+                         }",
+                    ),
+                    _ => (
+                        "windows_portable_swap",
+                        "Replacing ViceVI executable and restarting…",
+                        "$p = [int]$env:VICEVI_UPD_PID; \
+                         for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 }; \
+                         $dst = $env:VICEVI_UPD_DST; \
+                         $old = \"$dst.old\"; \
+                         $ok = $false; \
+                         for ($i = 0; $i -lt 20; $i++) { \
+                           try { \
+                             if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }; \
+                             Move-Item -LiteralPath $dst -Destination $old -Force -ErrorAction Stop; \
+                             try { \
+                               Copy-Item -LiteralPath $env:VICEVI_UPD_SRC -Destination $dst -Force -ErrorAction Stop; \
+                               $ok = $true; \
+                               break \
+                             } catch { \
+                               if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $dst -Force -ErrorAction SilentlyContinue }; \
+                               throw \
+                             } \
+                           } catch { Start-Sleep -Milliseconds 400 } \
+                         }; \
+                         if ($ok) { \
+                           Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue; \
+                           Remove-Item -LiteralPath $env:VICEVI_UPD_SRC -Force -ErrorAction SilentlyContinue; \
+                           Remove-Item -LiteralPath $env:VICEVI_UPD_META -Force -ErrorAction SilentlyContinue; \
+                           Start-Process -FilePath $dst \
+                         }",
+                    ),
+                };
+
+                std::process::Command::new("powershell.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        script,
+                    ])
+                    .env("VICEVI_UPD_PID", std::process::id().to_string())
+                    .env("VICEVI_UPD_SRC", &contained)
+                    .env("VICEVI_UPD_DST", &current_exe)
+                    .env("VICEVI_UPD_META", &meta_path)
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn Windows update helper: {e}"))?;
+
+                let exit_handle = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    exit_handle.exit(0);
+                });
+
+                Ok(ApplyUpdateResult {
+                    restarting: true,
+                    action: action.into(),
+                    message: message.into(),
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::fs::remove_file(&meta_path);
+                spawn_open_package(&contained)?;
+                Ok(ApplyUpdateResult {
+                    restarting: false,
+                    action: "opened_package".into(),
+                    message: "Verified update package opened.".into(),
+                })
+            }
+        }
+        ApplyStrategy::UnixSelfSwap => {
+            #[cfg(unix)]
+            {
+                let target_path = if mode == InstallMode::LinuxAppImage {
+                    let raw = std::env::var("APPIMAGE").map_err(|_| {
+                        "APPIMAGE path environment variable is not set.".to_string()
+                    })?;
+                    if raw.trim().is_empty() {
+                        return Err("APPIMAGE path environment variable is empty.".into());
+                    }
+                    PathBuf::from(raw)
+                } else {
+                    std::env::current_exe()
+                        .map_err(|e| format!("Failed to resolve current executable path: {e}"))?
+                };
+
+                if let Err(e) = atomic_unix_replace_binary(&contained, &target_path) {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        return Err(format!(
+                            "Permission denied replacing '{}'. The verified update is saved at '{}'.",
+                            target_path.display(),
+                            contained.display()
+                        ));
+                    }
+                    return Err(format!(
+                        "Failed to replace executable '{}': {e}",
+                        target_path.display()
+                    ));
+                }
+
+                let _ = std::fs::remove_file(&contained);
+                let _ = std::fs::remove_file(&meta_path);
+
+                let mut cmd = std::process::Command::new(&target_path);
+                if mode == InstallMode::LinuxAppImage {
+                    let old_appdir = std::env::var("APPDIR").ok();
+                    cmd.env_remove("APPIMAGE")
+                        .env_remove("APPDIR")
+                        .env_remove("OWD")
+                        .env_remove("ARGV0");
+                    if let (Some(appdir), Ok(ld_path)) = (old_appdir, std::env::var("LD_LIBRARY_PATH"))
+                    {
+                        if !appdir.is_empty() {
+                            let filtered: Vec<&str> = ld_path
+                                .split(':')
+                                .filter(|seg| !seg.is_empty() && !seg.starts_with(&appdir))
+                                .collect();
+                            if filtered.is_empty() {
+                                cmd.env_remove("LD_LIBRARY_PATH");
+                            } else {
+                                cmd.env("LD_LIBRARY_PATH", filtered.join(":"));
+                            }
+                        }
+                    }
+                }
+                cmd.spawn()
+                    .map_err(|e| format!("Failed to relaunch updated ViceVI: {e}"))?;
+
+                let exit_handle = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    exit_handle.exit(0);
+                });
+
+                Ok(ApplyUpdateResult {
+                    restarting: true,
+                    action: "unix_swap".into(),
+                    message: "Update applied — restarting ViceVI…".into(),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::remove_file(&meta_path);
+                spawn_open_package(&contained)?;
+                Ok(ApplyUpdateResult {
+                    restarting: false,
+                    action: "opened_package".into(),
+                    message: "Verified update package opened.".into(),
+                })
+            }
+        }
+        ApplyStrategy::OpenPackageFallback => {
+            spawn_open_package(&contained)?;
+            let _ = std::fs::remove_file(&meta_path);
+            Ok(ApplyUpdateResult {
+                restarting: false,
+                action: "opened_package".into(),
+                message: "Verified update package opened in your OS installer.".into(),
+            })
+        }
+    }
 }
 
 #[tauri::command]
@@ -2373,39 +3259,7 @@ pub fn launch_verified_installer(
         return Err("Installer integrity check failed prior to launch; file deleted.".into());
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        let is_msi = contained
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
-        if is_msi {
-            std::process::Command::new("msiexec")
-                .arg("/i")
-                .arg(&contained)
-                .spawn()
-                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
-        } else {
-            std::process::Command::new(&contained)
-                .spawn()
-                .map_err(|e| format!("Failed to launch installer: {e}"))?;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&contained)
-            .spawn()
-            .map_err(|e| format!("Failed to open installer: {e}"))?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&contained)
-            .spawn()
-            .map_err(|e| format!("Failed to open update package: {e}"))?;
-    }
-    Ok(())
+    spawn_open_package(&contained)
 }
 
 #[tauri::command]
@@ -2595,5 +3449,249 @@ not_a_hash  ViceVI_bad.exe
         ];
         let picked = pick_platform_asset(&assets).expect("should match current OS");
         assert!(picked.1.starts_with("https://github.com/"));
+    }
+
+    #[test]
+    fn detect_windows_install_mode_distinguishes_nsis_msi_and_portable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nsis_dir = tmp.path().join("custom_nsis");
+        std::fs::create_dir_all(&nsis_dir).unwrap();
+        std::fs::write(nsis_dir.join("uninstall.exe"), b"stub").unwrap();
+        assert_eq!(
+            detect_windows_install_mode(&nsis_dir.join("ViceVI.exe")),
+            InstallMode::WindowsNsis
+        );
+        assert_eq!(
+            detect_windows_install_mode(std::path::Path::new(
+                r"C:\Users\Alex\AppData\Local\ViceVI\ViceVI.exe"
+            )),
+            InstallMode::WindowsNsis
+        );
+        assert_eq!(
+            detect_windows_install_mode(std::path::Path::new(
+                r"C:\Program Files\ViceVI\ViceVI.exe"
+            )),
+            InstallMode::WindowsMsi
+        );
+        assert_eq!(
+            detect_windows_install_mode(std::path::Path::new(
+                r"D:\Tools\ViceVI-windows-x86_64.exe"
+            )),
+            InstallMode::WindowsPortable
+        );
+    }
+
+    #[test]
+    fn detect_linux_install_mode_distinguishes_appimage_deb_and_portable() {
+        assert_eq!(
+            detect_linux_install_mode(
+                std::path::Path::new("/tmp/.mount_ViceVI/usr/bin/vicevi-desktop"),
+                Some("/home/user/Apps/ViceVI.AppImage")
+            ),
+            InstallMode::LinuxAppImage
+        );
+        assert_eq!(
+            detect_linux_install_mode(std::path::Path::new("/usr/bin/vicevi-desktop"), None),
+            InstallMode::LinuxDeb
+        );
+        assert_eq!(
+            detect_linux_install_mode(std::path::Path::new("/opt/vicevi/vicevi-desktop"), None),
+            InstallMode::LinuxDeb
+        );
+        assert_eq!(
+            detect_linux_install_mode(
+                std::path::Path::new("/home/user/bin/ViceVI-linux-x86_64"),
+                Some("")
+            ),
+            InstallMode::LinuxPortable
+        );
+    }
+
+    #[test]
+    fn detect_macos_install_mode_distinguishes_bundle_and_portable() {
+        assert_eq!(
+            detect_macos_install_mode(std::path::Path::new(
+                "/Applications/ViceVI.app/Contents/MacOS/vicevi-desktop"
+            )),
+            InstallMode::MacosApp
+        );
+        assert_eq!(
+            detect_macos_install_mode(std::path::Path::new("/Users/alex/bin/ViceVI-macos")),
+            InstallMode::MacosPortable
+        );
+    }
+
+    #[test]
+    fn pick_platform_asset_for_mode_selects_exact_distribution() {
+        let base = "https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0";
+        let assets = vec![
+            ("SHA256SUMS.txt".into(), format!("{base}/SHA256SUMS.txt")),
+            ("ViceVI-linux-x86_64".into(), format!("{base}/ViceVI-linux-x86_64")),
+            ("ViceVI-macos".into(), format!("{base}/ViceVI-macos")),
+            (
+                "ViceVI-windows-x86_64.exe".into(),
+                format!("{base}/ViceVI-windows-x86_64.exe"),
+            ),
+            (
+                "ViceVI_0.2.0_aarch64.dmg".into(),
+                format!("{base}/ViceVI_0.2.0_aarch64.dmg"),
+            ),
+            (
+                "ViceVI_0.2.0_amd64.AppImage".into(),
+                format!("{base}/ViceVI_0.2.0_amd64.AppImage"),
+            ),
+            (
+                "ViceVI_0.2.0_amd64.deb".into(),
+                format!("{base}/ViceVI_0.2.0_amd64.deb"),
+            ),
+            (
+                "ViceVI_0.2.0_x64-setup.exe".into(),
+                format!("{base}/ViceVI_0.2.0_x64-setup.exe"),
+            ),
+            (
+                "ViceVI_0.2.0_x64_en-US.msi".into(),
+                format!("{base}/ViceVI_0.2.0_x64_en-US.msi"),
+            ),
+        ];
+
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsNsis).unwrap().0,
+            "ViceVI_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsMsi).unwrap().0,
+            "ViceVI_0.2.0_x64_en-US.msi"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsPortable).unwrap().0,
+            "ViceVI-windows-x86_64.exe"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxAppImage).unwrap().0,
+            "ViceVI_0.2.0_amd64.AppImage"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxDeb).unwrap().0,
+            "ViceVI_0.2.0_amd64.deb"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxPortable).unwrap().0,
+            "ViceVI-linux-x86_64"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::MacosApp).unwrap().0,
+            "ViceVI_0.2.0_aarch64.dmg"
+        );
+        assert_eq!(
+            pick_platform_asset_for_mode(&assets, InstallMode::MacosPortable).unwrap().0,
+            "ViceVI-macos"
+        );
+    }
+
+    #[test]
+    fn determine_apply_strategy_matches_mode_and_asset() {
+        assert_eq!(
+            determine_apply_strategy(InstallMode::WindowsNsis, "ViceVI_0.3.1_x64-setup.exe"),
+            ApplyStrategy::WindowsNsisSilent
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::WindowsPortable, "ViceVI_0.3.1_x64-setup.exe"),
+            ApplyStrategy::WindowsNsisSilent
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::WindowsMsi, "ViceVI_0.3.1_x64_en-US.msi"),
+            ApplyStrategy::WindowsMsiPassive
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::WindowsPortable, "ViceVI-windows-x86_64.exe"),
+            ApplyStrategy::WindowsPortableSwap
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::LinuxAppImage, "ViceVI_0.3.1_amd64.AppImage"),
+            ApplyStrategy::UnixSelfSwap
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::LinuxAppImage, "ViceVI_0.3.1_amd64.deb"),
+            ApplyStrategy::OpenPackageFallback
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::LinuxPortable, "ViceVI-linux-x86_64"),
+            ApplyStrategy::UnixSelfSwap
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::LinuxDeb, "ViceVI_0.3.1_amd64.deb"),
+            ApplyStrategy::OpenPackageFallback
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::MacosApp, "ViceVI_0.3.1_aarch64.dmg"),
+            ApplyStrategy::OpenPackageFallback
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::MacosPortable, "ViceVI-macos"),
+            ApplyStrategy::UnixSelfSwap
+        );
+        assert_eq!(
+            determine_apply_strategy(InstallMode::MacosPortable, "ViceVI_0.3.1_aarch64.dmg"),
+            ApplyStrategy::OpenPackageFallback
+        );
+    }
+
+    #[test]
+    fn pending_update_persistence_verifies_sha256_and_cleans_stale_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let payload_bytes = b"vicevi-verified-binary-v0.3.1";
+        let payload_path = cache.join("ViceVI_0.3.1_x64-setup.exe");
+        std::fs::write(&payload_path, payload_bytes).unwrap();
+        let sha = hex::encode(Sha256::digest(payload_bytes));
+
+        let pending = PendingUpdate {
+            version: "0.3.1".into(),
+            current_version: "0.3.0".into(),
+            file_path: payload_path.display().to_string(),
+            file_name: "ViceVI_0.3.1_x64-setup.exe".into(),
+            sha256: sha,
+            bytes_written: payload_bytes.len() as u64,
+            install_mode: InstallMode::WindowsNsis,
+            auto_apply_supported: true,
+            release_notes: Some("Release notes".into()),
+            release_url: Some("https://github.com/baragouinneur/ViceVI/releases/tag/v0.3.1".into()),
+            downloaded_at: "2026-12-27T12:00:00Z".into(),
+        };
+        save_pending_update(cache, &pending).unwrap();
+
+        // Valid pending update loads cleanly for older current version.
+        let loaded = load_valid_pending_update(cache, "0.3.0").expect("should load valid update");
+        assert_eq!(loaded, pending);
+
+        // Tampered payload is deleted and rejected.
+        std::fs::write(&payload_path, b"corrupted-payload").unwrap();
+        assert!(load_valid_pending_update(cache, "0.3.0").is_none());
+        assert!(!payload_path.exists());
+        assert!(!pending_update_meta_path(cache).exists());
+
+        // Already-upgraded version cleans stale cache and metadata.
+        std::fs::write(&payload_path, payload_bytes).unwrap();
+        save_pending_update(cache, &pending).unwrap();
+        assert!(load_valid_pending_update(cache, "0.3.1").is_none());
+        assert!(!payload_path.exists());
+        assert!(!pending_update_meta_path(cache).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_atomic_replace_binary_swaps_and_sets_exec_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("new_vicevi");
+        let dst = tmp.path().join("vicevi");
+        std::fs::write(&src, b"new-binary").unwrap();
+        std::fs::write(&dst, b"old-binary").unwrap();
+
+        atomic_unix_replace_binary(&src, &dst).unwrap();
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-binary");
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 }

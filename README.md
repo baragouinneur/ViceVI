@@ -1,29 +1,95 @@
 # ViceVI
 
-Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench, and mod manager for Grand Theft Auto VI (`RPF9` / RAGE 9).
+Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench, and non-destructive mod studio for **Grand Theft Auto VI** (`RPF9` / RAGE 9), built with **Rust + Tauri 2 + React**.
 
-## Legal & Clean-Room Hygiene
+[![CI — Tests, Clippy & Security Checks](https://github.com/baragouinneur/ViceVI/actions/workflows/ci.yml/badge.svg)](https://github.com/baragouinneur/ViceVI/actions/workflows/ci.yml)
+[![Build ViceVI Release Binaries](https://github.com/baragouinneur/ViceVI/actions/workflows/build.yml/badge.svg)](https://github.com/baragouinneur/ViceVI/actions/workflows/build.yml)
 
-- **Zero copyrighted content.** This repository contains no game assets, executables, encryption keys, cipher tables, or copyrighted hash wordlists.
-- **User-supplied key material.** Decryption tables and keys are discovered at runtime from your own legally obtained executable (`game_scarlett_master.exe` for Xbox Series X|S, cached locally in your OS app-data folder) or loaded from external `forge9`-compatible `tables.bin` / `keys.bin` files.
-- **Original fixtures only.** All automated tests synthesize zero-copyright archives, keys, and assets in memory or temporary directories.
-- **Non-destructive modding.** Edit Mode operates strictly on a mirrored `mods/` workspace. Original game files are never modified without explicit confirmation and a verified SHA-256 backup.
+---
+
+## Screenshots
+
+| RPF9 Explorer, Right-Click Context Menu & Favorites | Compare Original vs Staged (Split / Unified & Texture Slider) |
+| :---: | :---: |
+| ![ViceVI Explorer with Context Menu and Bookmarks](docs/screenshots/explorer-context-bookmarks.png) | ![Compare Original vs Staged Diff Modal](docs/screenshots/diff-original-vs-staged.png) |
+
+| Edit Mode Sandbox (Warm-Carbon Theme + Asset Replacement) | Explorer Empty State (No Folder Selected) |
+| :---: | :---: |
+| ![ViceVI Edit Mode Sandbox](docs/screenshots/edit-mode-sandbox.png) | ![ViceVI Empty Explorer State](docs/screenshots/empty-explorer.png) |
+
+---
+
+## Key Features
+
+### Desktop Workbench & Navigation
+- **Native Windows Desktop Shell:** Integrated `28px` dark Menu Bar (`File | Edit | View | Tools | Help`), full keyboard shortcuts (`Ctrl+O`, `Ctrl+Shift+P`, `Ctrl+,`, `Ctrl+K`, `F6`, `F5`, `Ctrl+1/2`, `Ctrl+I`, `Ctrl+A`), native OS Open/Save/Folder pickers (`tauri-plugin-dialog`), and OS drag-and-drop (`.zip`, `.png`, `.dds`, `.wav`, `.txt`/`.csv`).
+- **Right-Click Context Menus:** OpenIV-style context actions on VFS archives and Explorer rows/cards — Extract / Batch Extract, Replace in Sandbox, Compare Original vs Staged, Copy Name / Virtual Path / Murmur3-64 / JOAAT-32 hashes, Rename Custom Label, Pin/Unpin Favorites, and Reveal in OS Explorer / Finder.
+- **VFS Favorites & Recents:** Per-profile pinned archives/entries and recent archive history directly in the sidebar.
+- **Advanced Explorer:** Whitelisted SQL sorting (`Name`, `Kind`, `Coverage`, `Storage`, `Size`), paged loading, `34px` fixed-row virtualizer, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Ctrl+A`, checkboxes), and async batch extraction preserving internal archive hierarchy.
+- **Bilingual Interface (`EN` / `FR`):** Automatic OS locale detection with instant **Auto / English / Français** switching inside *Settings & Profiles*.
+
+### Asset Inspection & Non-Destructive Edit Mode
+- **Visual Mode Distinction:** Edit Mode shifts the entire workspace into Warm-Carbon (`#1C1C12`) with a `2px` `#D8E32F` outline toggle and a persistent Sandbox Banner. Every edit mirrors strictly into `mods/workspace/` — original archives are never modified without explicit confirmation and verified SHA-256 backups.
+- **Compare Original vs Staged:** Dedicated diff modal comparing untouched archive payloads against sandbox edits with **Split / Unified** line diffing for text/XML/JSON/GXT and an interactive **Before / After Slider** + **Side-by-Side** view for textures.
+- **Complete Asset Pipelines:**
+  - **Textures (`.ztd` & loose `.ttpf`):** RGBA channel viewer, PNG & DX10 `.dds` export, sandbox `.dds`/`.png` replacement with opt-in bilinear auto-resize, and non-BCPack `.ttpf` (`<= 256 MiB`) rebuilds.
+  - **3D Drawables (`.zdr` / `.zdd`):** Interactive Three.js WebGL orbit viewport (wireframe + AABB) and glTF 2.0 (`.glb`) export.
+  - **Audio (`AWC` / `ADAT`):** 200-bin peak waveform scrubber, WAV/Opus stream export, and WAV stream replacement.
+  - **Metadata & Text (`PSIN`, `RBF0`, XML, JSON, `0DRP` GXT):** Syntax-highlighted editor, structured text table inspector, and read-only hex + Shannon entropy fallback for unverified binaries.
+- **Mod Manager & Pre-Flight:** Load-order management, ZIP/folder install, structural conflict auto-merge diagnostics, atomic deployment receipts, and rollback.
+
+---
+
+## Security & Clean-Room Hygiene
+
+- **Zero copyrighted content:** No game assets, executables, encryption keys, cipher tables, or copyrighted hash wordlists are distributed in this repository.
+- **User-supplied key material:** Decryption tables/keys are discovered at runtime from your own legally obtained executable (`game_scarlett_master.exe` for Xbox Series X|S) or loaded from user-supplied `tables.bin` / `keys.bin`.
+- **Zero `unsafe` Rust code:** Enforced automatically in CI on every commit and pull request.
+- **Strict Offline CSP:** Inter and JetBrains Mono variable fonts are bundled locally (zero Google Fonts network requests) with a strict `'self'` Content Security Policy.
+- **Automatic SHA-256 Verified Updates:** Silent background update checks and downloads at startup validate mandatory `SHA256SUMS.txt` digests from the compile-time official release repository (`baragouinneur/ViceVI`), delete mismatched files immediately, re-hash right before install (TOCTOU guard), auto-detect Windows (`NSIS /S`, `MSI /passive`, Portable swap) and Linux (`AppImage` / Portable atomic swap), and offer a discreet 1-click **Restart for vX.Y.Z** pill with automatic relaunch (zero GitHub secrets required).
+- **Path Containment:** Archive extraction, batch export, mod ZIP installation, and OS file manager reveal enforce strict canonical path containment against traversal (`..`) and Zip-Slip attacks.
+
+---
 
 ## Workspace Architecture
 
-| Crate | Purpose |
-|---|---|
-| `crates/vicevi-crypto` | Platform abstractions, table-form AES-256, striped AES-256-CTR, RSA-2048 double-SHA-256 verifier, PE64 shape scanner, `tables.bin`/`keys.bin` loader |
-| `crates/vicevi-rpf9` | Clean-room `RPF9` (`9FPR`) container reader, lazy positioned I/O, chunk formats 2/3/4, 4 storage forms (including 16-byte resource lead), `RSC8` loose resources, verification, size-preserving in-place patching, and full archive rebuild |
-| `crates/vicevi-names` | Dual-source MurmurHash3-64 / JOAAT-32 hash registry: importable dictionaries, local string harvester, and custom user labels |
-| `crates/vicevi-assets` | Verified-only asset pipelines: `.ttpf`/`RDS5`/`ETPF` & `.ztd` textures, `PSIN`/`RBF0`/XML/GXT text & metadata, `.zdr`/`.zdd` → glTF 2.0/GLB models, `AWC`/`ADAT` audio, and strict `UnverifiedRaw` hex fallback |
-| `crates/vicevi-index` | Frontend-independent game discovery, multi-profile management, moved-directory relink, persistent per-profile SQLite WAL + FTS5 indexer with pause/resume/cancel and fuzzy search |
-| `crates/vicevi-mods` | Edit Mode `ChangeSet` workspace, `mod.toml` v2 manifest + SHA-256-guarded structural patches (`text`, `xml`, `json`, `gxt`, `bytes`), conflict detection, pre-flight check, atomic deploy & rollback |
-| `crates/vicevi-fixtures` | Zero-copyright synthetic GTA VI directory generator (PE64 exe, signed+encrypted RPF9s, textures, PSIN, GXT, RBF0, drawable, AWC) |
-| `crates/vicevi-cli` | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`) |
-| `apps/desktop` | Tauri 2 Rust IPC backend + minimal unstyled TypeScript/React contract harness (awaiting Figma designs for Phase 2) |
+| Crate / App | Purpose |
+| :--- | :--- |
+| [`crates/vicevi-crypto`](crates/vicevi-crypto) | Platform profiles, table-form AES-256, striped AES-256-CTR, RSA-2048 double-SHA-256 verifier, PE64 shape scanner, `tables.bin`/`keys.bin` loader |
+| [`crates/vicevi-rpf9`](crates/vicevi-rpf9) | Clean-room `RPF9` (`9FPR`) reader, lazy positioned I/O, chunk formats 2/3/4, 4 storage forms, `RSC8` loose resources, integrity verification, in-place patching & archive rebuild |
+| [`crates/vicevi-names`](crates/vicevi-names) | Dual-source MurmurHash3-64 / JOAAT-32 hash registry (importable dictionaries, local string harvester, custom user labels) |
+| [`crates/vicevi-assets`](crates/vicevi-assets) | Asset codecs & viewers: `.ztd`/`.ttpf` textures (PNG/DX10 DDS), `PSIN`/`RBF0`/XML/JSON/GXT, `.zdr`/`.zdd` → `.glb` 3D models, `AWC` audio, and bounded raw hex inspector |
+| [`crates/vicevi-index`](crates/vicevi-index) | Multi-profile management, moved-folder relinking, persistent SQLite WAL + FTS5 indexer with pause/resume/cancel, whitelisted SQL sorting, and fuzzy search |
+| [`crates/vicevi-mods`](crates/vicevi-mods) | Edit Mode `ChangeSet` sandbox (`mods/workspace/`), `mod.toml` v2 packaging, SHA-256 structural patching, conflict detection, pre-flight check, atomic deploy & rollback |
+| [`crates/vicevi-fixtures`](crates/vicevi-fixtures) | Zero-copyright synthetic GTA VI directory generator (PE64 exe, signed+encrypted RPF9s, textures, PSIN, GXT, RBF0, drawable, AWC) |
+| [`crates/vicevi-cli`](crates/vicevi-cli) | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`) |
+| [`apps/desktop`](apps/desktop) | Tauri 2 Rust IPC backend + React/TypeScript desktop studio (see [DESIGN.md](DESIGN.md)) |
 
-## Quickstart (Synthetic Demo — No Game Files Needed)
+---
+
+## Quickstart & Development
+
+### Download a Pre-Built Release
+Pre-built installers and portable executables for **Windows (`x86_64`)**, **macOS**, and **Linux (`x86_64`)** along with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/baragouinneur/ViceVI/releases).
+
+### Build from Source
+
+Prerequisites: **Rust 1.89+**, **Node.js 22+**, **pnpm 10+**, and Tauri 2 OS prerequisites.
+
+```bash
+# 1. Install UI dependencies & build the offline React bundle
+pnpm --dir apps/desktop/ui install --frozen-lockfile
+pnpm --dir apps/desktop/ui run build
+
+# 2. Run strict clippy + full Rust workspace test suite
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 3. Launch the Tauri 2 desktop app in dev mode (or build release binary)
+cargo run -p vicevi-desktop
+```
+
+### Synthetic Demo CLI Smoke Test (No Game Files Needed)
 
 ```bash
 cargo run -p vicevi-cli -- fixtures generate /tmp/vicevi-smoke
@@ -33,13 +99,9 @@ cargo run -p vicevi-cli -- index smoke
 cargo run -p vicevi-cli -- search smoke "version"
 ```
 
-## Testing Against Real Xbox Series Files (2-Week Verification Checklist)
+You can also click **Launch Dev Sandbox** directly inside the desktop app on first run or from *File → Launch Dev Sandbox* to explore a complete zero-copyright synthetic RPF9 environment.
 
-1. Build `cargo build --release -p vicevi-cli` (or run the desktop app).
-2. `vicevi verify "/path/to/GTA6" --exe "/path/to/GTA6/game_scarlett_master.exe"` — verifies runtime PE64 key discovery, TOC decryption, RSA-2048 signatures, chunk round-trips, and resource memory block maps.
-3. `vicevi profile add xbox "/path/to/GTA6"` and `vicevi index xbox`.
-4. Test read-only extraction and conversion on sample `.ztd`, `.ttpf`, `.zmt`, `.zdr`, and `.awc` entries before staging any mod.
-5. Check every edit with `vicevi mod check` prior to deploying into your compatibility layer's `mods/` folder.
+---
 
 ## License
 

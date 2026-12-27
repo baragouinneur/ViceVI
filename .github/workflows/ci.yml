@@ -1,0 +1,109 @@
+name: CI — Tests, Clippy & Security Checks
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    name: UI Typecheck, Offline Fonts & Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+
+      - name: Install UI dependencies & build
+        run: |
+          pnpm --dir apps/desktop/ui install --frozen-lockfile
+          pnpm --dir apps/desktop/ui run build
+
+      - name: Verify offline font bundling & zero external Google Fonts
+        run: |
+          if grep -RiqE "fonts\.googleapis\.com|fonts\.gstatic\.com" apps/desktop/ui/dist/; then
+            echo "ERROR: External Google Fonts reference found in dist/!"
+            exit 1
+          fi
+          WOFF_COUNT=$(find apps/desktop/ui/dist/assets -name '*.woff2' | wc -l)
+          echo "Bundled offline .woff2 font files: $WOFF_COUNT"
+          if [ "$WOFF_COUNT" -lt 2 ]; then
+            echo "ERROR: Expected bundled Inter & JetBrains Mono .woff2 fonts in dist/assets/"
+            exit 1
+          fi
+
+  rust:
+    name: Rust Tests, Clippy (-D warnings) & Unsafe Guard
+    runs-on: ubuntu-24.04
+    needs: ui
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libopus-dev \
+            pkg-config \
+            build-essential
+
+      - name: Setup Node.js 22 & pnpm (for Tauri frontendDist)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+
+      - name: Build UI dist for Tauri compilation
+        run: |
+          pnpm --dir apps/desktop/ui install --frozen-lockfile
+          pnpm --dir apps/desktop/ui run build
+
+      - name: Setup Rust stable with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Enforce zero unsafe Rust code
+        run: |
+          if grep -RnE '^[[:space:]]*(pub[[:space:]]+)?unsafe[[:space:]]+(fn|impl|trait|\{)' crates/ apps/desktop/src-tauri/src/; then
+            echo "ERROR: Found forbidden unsafe Rust block!"
+            exit 1
+          fi
+          echo "Verified: 0 unsafe Rust blocks across workspace."
+
+      - name: Run cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run cargo test --workspace
+        run: cargo test --workspace

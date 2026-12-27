@@ -1,5 +1,6 @@
 import React from "react";
 import { Archive, FlaskConical, FolderOpen, Gamepad2, Settings } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { DetectedInstallation, GameProfile } from "../types/vicevi";
 
 interface ExplorerEmptyStateProps {
@@ -21,7 +22,15 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
   onOpenSavedProfile,
   onOpenSettings,
 }) => {
-  const filters = ["All", "Textures", "Models", "Audio", "Metadata", "Mods"];
+  const { t } = useI18n();
+  const filters = [
+    t("explorer.filterAll"),
+    t("explorer.filterTextures"),
+    t("explorer.filterModels"),
+    t("explorer.filterAudio"),
+    t("explorer.filterMetadata"),
+    t("explorer.filterMods"),
+  ];
 
   return (
     <div className="workbench no-right">
@@ -30,7 +39,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
         <div className="pane-sidebar-scroll">
           <section className="sidebar-section">
             <div className="sidebar-section-header">
-              <span>Asset Filter</span>
+              <span>{t("empty.assetFilter")}</span>
             </div>
             <div className="asset-filter-grid" role="group" aria-label="Asset kind filter (disabled)">
               {filters.map((label) => (
@@ -43,7 +52,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
 
           <section className="sidebar-section">
             <div className="sidebar-section-header">
-              <span>VFS Archives</span>
+              <span>{t("empty.vfsArchives")}</span>
               <span className="mono" style={{ fontSize: 10, color: "var(--subtle)" }}>
                 0 RPF
               </span>
@@ -51,10 +60,10 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
             <div className="empty-sidebar-box">
               <Archive size={16} color="var(--subtle)" />
               <strong style={{ fontSize: 11.5, fontWeight: 500, color: "var(--muted)" }}>
-                No folder mounted
+                {t("empty.noFolderMounted")}
               </strong>
               <span style={{ fontSize: 10.5, color: "var(--subtle)", lineHeight: 1.45 }}>
-                Select a GTA VI directory or start the Dev Sandbox to browse RPF9 archives.
+                {t("empty.sidebarHint")}
               </span>
             </div>
           </section>
@@ -63,13 +72,13 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
         <div className="pane-sidebar-footer">
           <div className="sidebar-summary-card">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ color: "var(--muted)" }}>Archives Mounted</span>
+              <span style={{ color: "var(--muted)" }}>{t("empty.archivesMounted")}</span>
               <span className="mono tabular" style={{ color: "var(--text)", fontWeight: 600 }}>
                 0
               </span>
             </div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ color: "var(--muted)" }}>Indexed Entries</span>
+              <span style={{ color: "var(--muted)" }}>{t("empty.indexedEntries")}</span>
               <span className="mono tabular" style={{ color: "var(--subtle)", fontWeight: 600 }}>
                 0
               </span>
@@ -82,9 +91,9 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
       <main className="pane-center" aria-label="No game folder selected">
         <div className="pane-center-header" style={{ padding: "8px 16px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--muted)" }}>RPF9 Explorer</span>
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--muted)" }}>RPF9 {t("toolbar.explorer")}</span>
             <span className="pill pill-amber pill-mono" style={{ padding: "1px 7px", fontSize: 10.5 }}>
-              No folder mounted
+              {t("empty.noFolderMounted")}
             </span>
           </div>
           <span className="mono" style={{ fontSize: 11, color: "var(--subtle)" }}>
@@ -100,12 +109,10 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
 
             <div style={{ display: "flex", flexDirection: "column", gap: 7, maxWidth: 460 }}>
               <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600, letterSpacing: "-0.015em" }}>
-                No GTA VI Game Folder Selected
+                {t("empty.title")}
               </h1>
               <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--muted)" }}>
-                Select your Grand Theft Auto VI installation directory to mount{" "}
-                <code style={{ color: "var(--text)" }}>.rpf</code> archives, inspect textures, 3D models,
-                and audio banks, or start editing in the non-destructive sandbox.
+                {t("empty.description")}
               </p>
             </div>
 
@@ -117,7 +124,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
                 onClick={onSelectGameFolder}
               >
                 <FolderOpen size={15} />
-                <span>Select Game Folder…</span>
+                <span>{t("empty.selectGameFolder")}</span>
                 <span
                   className="mono"
                   style={{
@@ -139,18 +146,18 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
                 onClick={onLaunchDevSandbox}
               >
                 <FlaskConical size={15} />
-                <span>Launch Dev Sandbox</span>
+                <span>{t("empty.launchDevSandbox")}</span>
               </button>
             </div>
 
             {(detected.length > 0 || savedProfiles.length > 0) && (
               <div className="empty-detected-block">
                 <div className="sidebar-section-header" style={{ padding: 0 }}>
-                  <span>{detected.length > 0 ? "Detected Installations" : "Saved Profiles"}</span>
+                  <span>{detected.length > 0 ? t("empty.detectedInstallations") : t("empty.savedProfiles")}</span>
                   <span className="mono" style={{ fontSize: 10.5, color: "var(--subtle)", textTransform: "none", letterSpacing: 0 }}>
                     {detected.length > 0
-                      ? `${detected.length} available on disk`
-                      : `${savedProfiles.length} saved`}
+                      ? `${detected.length} ${t("empty.availableOnDisk")}`
+                      : `${savedProfiles.length} ${t("empty.saved")}`}
                   </span>
                 </div>
 
@@ -178,7 +185,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
                       style={{ color: "var(--accent)", fontWeight: 600 }}
                       onClick={() => onMountDetected(inst)}
                     >
-                      Mount
+                      {t("empty.mount")}
                     </button>
                   </div>
                 ))}
@@ -203,7 +210,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
                         style={{ color: "var(--accent)", fontWeight: 600 }}
                         onClick={() => onOpenSavedProfile(p.id)}
                       >
-                        Mount
+                        {t("empty.mount")}
                       </button>
                     </div>
                   ))}
@@ -211,17 +218,14 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
             )}
 
             <div className="empty-explorer-footer">
-              <span>
-                Manage or switch profiles anytime in <strong style={{ color: "var(--muted)" }}>Settings</strong>{" "}
-                or <strong style={{ color: "var(--muted)" }}>File → Manage Profiles</strong>
-              </span>
+              <span>{t("empty.footerHint")}</span>
               <button
                 type="button"
                 className="empty-settings-link"
                 onClick={onOpenSettings}
               >
                 <Settings size={13} />
-                <span>Open Settings</span>
+                <span>{t("empty.openSettings")}</span>
               </button>
             </div>
           </div>

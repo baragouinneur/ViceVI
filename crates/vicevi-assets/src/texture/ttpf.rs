@@ -444,6 +444,7 @@ impl TtpfStore {
 
     /// Build a minimal valid `RDS5` + `ETPF` store using `CODEC_STORED` or `CODEC_ZLIB`
     /// (used by synthetic fixtures and unit tests).
+    #[allow(clippy::type_complexity)]
     pub fn build_stored_store(textures: &[(u64, u32, u32, u32, u32, Vec<u8>)]) -> AssetResult<Vec<u8>> {
         // Each tuple: (hash, width, height, mips, dxgi, tiled_bytes)
         let chunk_table_entries = textures.len() + 1; // + sentinel

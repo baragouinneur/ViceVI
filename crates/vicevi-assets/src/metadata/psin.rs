@@ -456,9 +456,9 @@ fn parse_lenm(body: &[u8]) -> AssetResult<Vec<PsinEnum>> {
     Ok(enums)
 }
 
-fn parse_root_dom(
-    body: &[u8],
-) -> AssetResult<(Vec<PsinDomNode>, Vec<PsinDomAttr>, Vec<[f32; 3]>, Vec<u64>)> {
+type PsinRootDomTuple = (Vec<PsinDomNode>, Vec<PsinDomAttr>, Vec<[f32; 3]>, Vec<u64>);
+
+fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
     let mut blk_headers = Vec::new();
     let mut off = 0usize;
     while off + 16 <= body.len() {

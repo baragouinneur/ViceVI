@@ -81,8 +81,8 @@ pub fn encode_glb(mesh: &DecodedMesh) -> AssetResult<(Vec<u8>, ModelSummary)> {
             if geom.normals.len() == geom.positions.len() {
                 let mut nbytes = Vec::with_capacity(geom.normals.len() * 12);
                 for n in &geom.normals {
-                    for c in 0..3 {
-                        nbytes.extend_from_slice(&n[c].to_le_bytes());
+                    for comp in n {
+                        nbytes.extend_from_slice(&comp.to_le_bytes());
                     }
                 }
                 let (noff, nlen) = append_bytes(&mut bin, &nbytes);

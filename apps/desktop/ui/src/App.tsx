@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { X } from "lucide-react";
 import { pickFolderDialog, saveFileDialog } from "./api/dialogs";
 import { isTauriRuntime, setPreviewSandboxMode, viceviApi } from "./api/vicevi";
+import { DiffCompareModal, type DiffTarget } from "./components/DiffCompareModal";
 import { ExplorerEmptyState } from "./components/ExplorerEmptyState";
 import { ExplorerView } from "./components/ExplorerView";
 import { ModelInspector } from "./components/inspector/ModelInspector";
@@ -12,6 +13,7 @@ import { OnboardingView } from "./components/OnboardingView";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
 import { TopToolbar } from "./components/TopToolbar";
+import { archiveBookmarkKey, useBookmarks, type BookmarkItem } from "./hooks/useBookmarks";
 import type {
   AppView,
   ArchiveRow,
@@ -26,12 +28,14 @@ import type {
   GameProfile,
   IndexProgress,
   InstalledMod,
+  PendingUpdate,
   PlatformKind,
   ProfileValidation,
   SearchResultPage,
   SortDir,
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
+import { useI18n } from "./i18n";
 
 interface ToastMessage {
   id: number;
@@ -40,6 +44,7 @@ interface ToastMessage {
 }
 
 const PAGE_SIZE = 500;
+const AUTO_UPDATE_STORAGE_KEY = "vicevi.autoUpdate";
 
 export function App() {
   const [skipMode, setSkipMode] = useState(false);
@@ -77,12 +82,23 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   const [expandedModelOpen, setExpandedModelOpen] = useState(false);
   const [installModSignal, setInstallModSignal] = useState(0);
   const [exportModSignal, setExportModSignal] = useState(0);
   const [maxNestedDepth, setMaxNestedDepth] = useState(8);
   const [dragActive, setDragActive] = useState(false);
   const [droppedDictPath, setDroppedDictPath] = useState<string | null>(null);
+
+  const pendingBookmarkEntryRef = useRef<string | null>(null);
+  const {
+    favorites,
+    recents,
+    isFavorite,
+    toggleFavorite,
+    removeFavorite,
+    recordRecent,
+  } = useBookmarks(activeProfile?.id ?? null);
 
   const activeTextureIndexRef = useRef(0);
   const textureAutoResizeRef = useRef(false);
@@ -94,10 +110,21 @@ export function App() {
     edit_mode_enabled: false,
     changes: [],
   });
+  const { t } = useI18n();
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [preflight, setPreflight] = useState<DeployPreflight | null>(null);
   const [receipts, setReceipts] = useState<DeployReceipt[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(AUTO_UPDATE_STORAGE_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [pendingUpdate, setPendingUpdate] = useState<PendingUpdate | null>(null);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   const pushToast = useCallback((kind: ToastMessage["kind"], text: string) => {
     const id = Date.now() + Math.random();
@@ -106,6 +133,49 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
   }, []);
+
+  const handleToggleAutoUpdate = useCallback((enabled: boolean) => {
+    setAutoUpdateEnabled(enabled);
+    try {
+      window.localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, enabled ? "true" : "false");
+    } catch {
+      // ignore restricted storage
+    }
+  }, []);
+
+  const handleAutoCheckAndDownload = useCallback(async () => {
+    const outcome = await viceviApi.autoCheckAndDownloadUpdate();
+    if (outcome.pending) {
+      setPendingUpdate(outcome.pending);
+    } else if (outcome.status === "up_to_date") {
+      setPendingUpdate(null);
+    }
+    return outcome;
+  }, []);
+
+  const handleApplyPendingUpdate = useCallback(async () => {
+    if (!pendingUpdate || applyingUpdate) return;
+    setApplyingUpdate(true);
+    try {
+      const res = await viceviApi.applyUpdateAndRestart(
+        pendingUpdate.file_path,
+        pendingUpdate.sha256
+      );
+      if (res.restarting) {
+        pushToast("success", t("update.applyingToast"));
+        if (!isTauriRuntime()) {
+          window.setTimeout(() => setApplyingUpdate(false), 1200);
+        }
+      } else {
+        pushToast("success", t("update.openedPkgToast"));
+        setPendingUpdate(null);
+        setApplyingUpdate(false);
+      }
+    } catch (err) {
+      pushToast("error", `${t("update.applyFailedToast")} ${String(err)}`);
+      setApplyingUpdate(false);
+    }
+  }, [pendingUpdate, applyingUpdate, pushToast, t]);
 
   const refreshProfileData = useCallback(
     async (profile: GameProfile) => {
@@ -200,6 +270,54 @@ export function App() {
       unlistenBatch?.();
     };
   }, [loadProfilesAndDetect]);
+
+  // Silent background auto-update check & ready listener (VS Code / Discord style)
+  useEffect(() => {
+    let active = true;
+    let unlistenUpdate: (() => void) | undefined;
+
+    viceviApi
+      .onUpdateReady((pending) => {
+        if (active) setPendingUpdate(pending);
+      })
+      .then((fn) => {
+        unlistenUpdate = fn;
+      })
+      .catch(() => {});
+
+    viceviApi
+      .getPendingUpdate()
+      .then((pending) => {
+        if (active && pending) setPendingUpdate(pending);
+      })
+      .catch(() => {});
+
+    let timer: number | undefined;
+    if (autoUpdateEnabled) {
+      const delayMs = isTauriRuntime() ? 3000 : 200;
+      timer = window.setTimeout(() => {
+        viceviApi
+          .autoCheckAndDownloadUpdate()
+          .then((outcome) => {
+            if (!active) return;
+            if (outcome.pending) {
+              setPendingUpdate(outcome.pending);
+            } else if (outcome.status === "up_to_date") {
+              setPendingUpdate(null);
+            }
+          })
+          .catch(() => {
+            // Silent failure on startup (offline or dev build without official repo lock).
+          });
+      }, delayMs);
+    }
+
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      unlistenUpdate?.();
+    };
+  }, [autoUpdateEnabled]);
 
   // Load paged & sorted entries whenever selected archive or sort changes
   useEffect(() => {
@@ -296,16 +414,94 @@ export function App() {
     void loadPreview(selectedEntry, 0);
   }, [selectedEntry, loadPreview]);
 
-  const navigateArchive = (virtualPath: string) => {
-    setSearchResult(null);
-    setSelectedArchivePath(virtualPath);
-    const nextHist = archiveHistory.slice(0, historyIndex + 1);
-    if (nextHist[nextHist.length - 1] !== virtualPath) {
-      nextHist.push(virtualPath);
-      setArchiveHistory(nextHist);
-      setHistoryIndex(nextHist.length - 1);
+  const navigateArchive = useCallback(
+    (virtualPath: string) => {
+      setSearchResult(null);
+      setSelectedArchivePath(virtualPath);
+      const label = virtualPath.split("/").pop() || virtualPath;
+      recordRecent({
+        key: archiveBookmarkKey(virtualPath),
+        kind: "archive",
+        label,
+        archivePath: virtualPath,
+      });
+      setArchiveHistory((prevHist) => {
+        const nextHist = prevHist.slice(0, historyIndex + 1);
+        if (nextHist[nextHist.length - 1] !== virtualPath) {
+          nextHist.push(virtualPath);
+          setHistoryIndex(nextHist.length - 1);
+        }
+        return nextHist;
+      });
+    },
+    [historyIndex, recordRecent]
+  );
+
+  useEffect(() => {
+    const targetHash = pendingBookmarkEntryRef.current;
+    if (!targetHash || entries.length === 0) return;
+    const found = entries.find((e) => e.name64_hex === targetHash);
+    if (found) {
+      pendingBookmarkEntryRef.current = null;
+      setSelectedEntry(found);
+      setSelectedEntryIds(new Set([found.id]));
     }
-  };
+  }, [entries]);
+
+  const handleOpenBookmark = useCallback(
+    (item: BookmarkItem) => {
+      setView("explorer");
+      if (item.kind === "entry" && item.entryName64Hex) {
+        if (selectedArchivePath === item.archivePath) {
+          const found = entries.find((e) => e.name64_hex === item.entryName64Hex);
+          if (found) {
+            setSelectedEntry(found);
+            setSelectedEntryIds(new Set([found.id]));
+            return;
+          }
+        }
+        pendingBookmarkEntryRef.current = item.entryName64Hex;
+      }
+      navigateArchive(item.archivePath);
+    },
+    [entries, navigateArchive, selectedArchivePath]
+  );
+
+  const handleRevealInOs = useCallback(
+    async (
+      targetKind: "game_dir" | "mods_dir" | "archive" | "staged",
+      archivePath?: string,
+      entryName64Hex?: string,
+      typeId?: number
+    ) => {
+      if (!activeProfile) return;
+      try {
+        const path = await viceviApi.revealInFileManager(
+          activeProfile.id,
+          targetKind,
+          archivePath,
+          entryName64Hex,
+          typeId
+        );
+        pushToast("success", `Revealed: ${path}`);
+      } catch (err) {
+        pushToast("error", `Could not open OS file manager: ${String(err)}`);
+      }
+    },
+    [activeProfile, pushToast]
+  );
+
+  const handleCopyText = useCallback(
+    async (value: string, label: string) => {
+      try {
+        await navigator.clipboard.writeText(value);
+        pushToast("success", `Copied ${label}: ${value}`);
+      } catch {
+        pushToast("warn", `${label}: ${value}`);
+      }
+    },
+    [pushToast]
+  );
 
   const handleOpenProfile = useCallback(
     async (profileId: string) => {
@@ -847,6 +1043,9 @@ export function App() {
         hasSelection={selectedEntryIds.size > 0}
         viewMode={viewMode}
         rightPaneOpen={rightPaneOpen}
+        pendingUpdate={pendingUpdate}
+        applyingUpdate={applyingUpdate}
+        onApplyPendingUpdate={() => void handleApplyPendingUpdate()}
         onOpenGameFolder={() => void handleSelectGameFolder()}
         onManageProfiles={() => setSettingsOpen(true)}
         onLaunchDevSandbox={() => void handleLaunchDevSandbox()}
@@ -919,6 +1118,7 @@ export function App() {
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
         onOpenSettings={() => setSettingsOpen(true)}
         onSkipToExplorer={() => void handleSkipOnboarding()}
+        hasPendingUpdate={!!pendingUpdate}
       />
 
       {view === "onboarding" && (
@@ -981,6 +1181,18 @@ export function App() {
           editState={editState}
           dragActive={dragActive}
           exportSignal={exportModSignal}
+          favorites={favorites}
+          recents={recents}
+          isFavorite={isFavorite}
+          onToggleFavorite={(item) => {
+            const added = toggleFavorite(item);
+            pushToast("success", added ? `Pinned to Favorites: ${item.label}` : `Removed from Favorites: ${item.label}`);
+          }}
+          onRemoveFavorite={removeFavorite}
+          onOpenBookmark={handleOpenBookmark}
+          onOpenDiff={(target) => setDiffTarget(target)}
+          onRevealInOs={(kind, archPath, hash, tid) => void handleRevealInOs(kind, archPath, hash, tid)}
+          onCopyText={(val, lbl) => void handleCopyText(val, lbl)}
           onExtract={() => void handleExtract()}
           onRenameLabel={handleRenameLabel}
           onStageTextEdit={handleStageTextEdit}
@@ -1137,6 +1349,12 @@ export function App() {
               pushToast("error", `Installer launch blocked: ${String(err)}`);
             }
           }}
+          autoUpdateEnabled={autoUpdateEnabled}
+          onToggleAutoUpdate={handleToggleAutoUpdate}
+          pendingUpdate={pendingUpdate}
+          applyingUpdate={applyingUpdate}
+          onAutoCheckAndDownload={handleAutoCheckAndDownload}
+          onApplyPendingUpdate={handleApplyPendingUpdate}
           droppedDictPath={droppedDictPath}
         />
       )}
@@ -1190,7 +1408,7 @@ export function App() {
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <span className="brand-mark">VI</span>
                 <div>
-                  <strong style={{ fontSize: 15, display: "block" }}>ViceVI v0.2.0</strong>
+                  <strong style={{ fontSize: 15, display: "block" }}>ViceVI v0.3.0</strong>
                   <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
                     GTA VI RPF9 / RAGE 9 Explorer &amp; Mod Studio
                   </span>
@@ -1198,6 +1416,7 @@ export function App() {
               </div>
               <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)", lineHeight: 1.55 }}>
                 Clean-room Rust + Tauri 2 desktop workbench with non-destructive Edit Mode sandboxing,
+                right-click VFS workflow, visual Original vs Staged diffing, FR/EN localization,
                 offline bundled typography, strict CSP, and SHA-256 verified updates.
               </p>
             </div>
@@ -1208,6 +1427,14 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {diffTarget && activeProfile && (
+        <DiffCompareModal
+          profileId={activeProfile.id}
+          target={diffTarget}
+          onClose={() => setDiffTarget(null)}
+        />
       )}
 
       {expandedModelOpen && preview?.payload.type === "model" && selectedEntry && (

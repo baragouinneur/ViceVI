@@ -228,6 +228,7 @@ impl ModManager {
 
     /// Collect enabled patches grouped by archive, detecting conflicts and distinguishing
     /// structural auto-merge patches from whole-file overrides.
+    #[allow(clippy::type_complexity)]
     pub fn collect_active_patches(&self) -> ModResult<(BTreeMap<String, Vec<(String, PathBuf, ModPatch)>>, Vec<ConflictReport>)> {
         let mut sorted = self.data.mods.clone();
         sorted.sort_by_key(|m| m.load_order);

@@ -135,6 +135,47 @@
   white-space: nowrap;
 }
 
+.menubar-update-pill {
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--green-bg);
+  color: var(--green);
+  border: 1px solid var(--green-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.menubar-update-pill:hover:not(:disabled) {
+  background: var(--green);
+  color: #141416;
+  border-color: var(--green);
+}
+
+.menubar-update-pill:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.menubar-update-pill:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+@keyframes vicevi-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin-icon {
+  animation: vicevi-spin 900ms linear infinite;
+}
+
 /* Unified Top Action Toolbar */
 .top-toolbar {
   height: var(--toolbar-h);

@@ -125,16 +125,16 @@ impl TableSet {
             )));
         }
         let mut input = [[0u8; 256]; 16];
-        for i in 0..16 {
+        for (i, row) in input.iter_mut().enumerate() {
             let start = i * 256;
-            input[i].copy_from_slice(&bytes[start..start + 256]);
+            row.copy_from_slice(&bytes[start..start + 256]);
         }
         let mut t = [[0u32; 256]; 16];
         let t_base = 16 * 256;
-        for i in 0..16 {
-            for v in 0..256 {
+        for (i, row) in t.iter_mut().enumerate() {
+            for (v, cell) in row.iter_mut().enumerate() {
                 let off = t_base + (i * 256 + v) * 4;
-                t[i][v] = u32::from_le_bytes([
+                *cell = u32::from_le_bytes([
                     bytes[off],
                     bytes[off + 1],
                     bytes[off + 2],
@@ -245,15 +245,14 @@ impl KeyBlob {
             )));
         }
         let mut round_keys = [0u32; 60];
-        for i in 0..60 {
+        for (i, key) in round_keys.iter_mut().enumerate() {
             let off = 4 + i * 4;
-            round_keys[i] =
-                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            *key = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         }
         let mut final_tables = [[0u8; 256]; 16];
-        for i in 0..16 {
+        for (i, table) in final_tables.iter_mut().enumerate() {
             let off = 4 + 240 + i * 256;
-            final_tables[i].copy_from_slice(&bytes[off..off + 256]);
+            table.copy_from_slice(&bytes[off..off + 256]);
         }
         Ok(Self {
             magic,

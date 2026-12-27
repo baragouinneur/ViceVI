@@ -124,11 +124,10 @@ pub fn classify_asset(type_id: u8, ext: Option<&str>, head: Option<&[u8]>) -> (A
                 }
                 return (AssetKind::MetadataPsin, SpecCoverage::Partial);
             }
-            if &h[0..4] == b"<?xm" || h.starts_with(b"<") || h.starts_with(b"{") {
-                if std::str::from_utf8(h).is_ok() {
+            if (&h[0..4] == b"<?xm" || h.starts_with(b"<") || h.starts_with(b"{"))
+                && std::str::from_utf8(h).is_ok() {
                     return (AssetKind::XmlText, SpecCoverage::Verified);
                 }
-            }
         }
     }
 

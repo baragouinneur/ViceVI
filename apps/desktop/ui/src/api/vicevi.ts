@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ApplyUpdateResult,
   ArchiveRow,
   AssetPreview,
+  AutoUpdateOutcome,
   BatchExtractItem,
   BatchExtractProgress,
   BatchExtractResult,
@@ -20,6 +22,7 @@ import type {
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
+  PendingUpdate,
   PlatformKind,
   ProfileStoreData,
   ProfileValidation,
@@ -151,7 +154,8 @@ export const viceviApi = {
     archiveVirtualPath: string,
     entryName64Hex: string,
     typeId: number,
-    hexOffset = 0
+    hexOffset = 0,
+    bypassStaged = false
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<AssetPreview>("preview_entry", {
@@ -160,8 +164,16 @@ export const viceviApi = {
           entryName64Hex,
           typeId,
           hexOffset,
+          bypassStaged,
         })
-      : previewMock.previewEntry(profileId, archiveVirtualPath, entryName64Hex, typeId, hexOffset),
+      : previewMock.previewEntry(
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          hexOffset,
+          bypassStaged
+        ),
 
   extractEntryToFile: (
     profileId: string,
@@ -337,6 +349,26 @@ export const viceviApi = {
       ? invoke<void>("launch_verified_installer", { filePath, expectedSha256 })
       : previewMock.launchVerifiedInstaller(),
 
+  getPendingUpdate: () =>
+    isTauriRuntime()
+      ? invoke<PendingUpdate | null>("get_pending_update")
+      : previewMock.getPendingUpdate(),
+
+  autoCheckAndDownloadUpdate: () =>
+    isTauriRuntime()
+      ? invoke<AutoUpdateOutcome>("auto_check_and_download_update")
+      : previewMock.autoCheckAndDownloadUpdate(),
+
+  applyUpdateAndRestart: (filePath: string, expectedSha256: string) =>
+    isTauriRuntime()
+      ? invoke<ApplyUpdateResult>("apply_update_and_restart", { filePath, expectedSha256 })
+      : previewMock.applyUpdateAndRestart(),
+
+  onUpdateReady: (handler: (pending: PendingUpdate) => void): Promise<UnlistenFn> =>
+    isTauriRuntime()
+      ? listen<PendingUpdate>("vicevi://update-ready", (e) => handler(e.payload))
+      : Promise.resolve(() => {}),
+
   // v0.2.0 Paged/Sorted Explorer, Batch Extract, Asset Replacement & App Exit
   listArchiveEntriesPaged: (
     profileId: string,
@@ -446,6 +478,23 @@ export const viceviApi = {
     !isUsingPreviewSandbox()
       ? listen<BatchExtractProgress>("vicevi://batch-extract-progress", (e) => handler(e.payload))
       : Promise.resolve(() => {}),
+
+  revealInFileManager: (
+    profileId: string,
+    targetKind: "game_dir" | "mods_dir" | "archive" | "staged",
+    archiveVirtualPath?: string,
+    entryName64Hex?: string,
+    typeId?: number
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<string>("reveal_in_file_manager", {
+          profileId,
+          targetKind,
+          archiveVirtualPath: archiveVirtualPath ?? null,
+          entryName64Hex: entryName64Hex ?? null,
+          typeId: typeId ?? null,
+        })
+      : previewMock.revealInFileManager(targetKind, archiveVirtualPath),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

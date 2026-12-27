@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { AppView } from "../types/vicevi";
+import { ArrowUpCircle, RefreshCw } from "lucide-react";
+import { useI18n } from "../i18n";
+import type { AppView, PendingUpdate } from "../types/vicevi";
 
 export type MenuKey = "File" | "Edit" | "View" | "Tools" | "Help";
 
@@ -25,6 +27,9 @@ interface MenuBarProps {
   hasSelection: boolean;
   viewMode: "list" | "grid";
   rightPaneOpen: boolean;
+  pendingUpdate?: PendingUpdate | null;
+  applyingUpdate?: boolean;
+  onApplyPendingUpdate?: () => void;
   onOpenGameFolder: () => void;
   onManageProfiles: () => void;
   onLaunchDevSandbox: () => void;
@@ -52,6 +57,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   hasSelection,
   viewMode,
   rightPaneOpen,
+  pendingUpdate = null,
+  applyingUpdate = false,
+  onApplyPendingUpdate,
   onOpenGameFolder,
   onManageProfiles,
   onLaunchDevSandbox,
@@ -70,6 +78,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onCheckForUpdates,
   onOpenAbout,
 }) => {
+  const { t } = useI18n();
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
 
@@ -91,98 +100,119 @@ export const MenuBar: React.FC<MenuBarProps> = ({
     };
   }, [openMenu]);
 
+  const topLabels: Record<MenuKey, string> = {
+    File: t("menu.file"),
+    Edit: t("menu.edit"),
+    View: t("menu.view"),
+    Tools: t("menu.tools"),
+    Help: t("menu.help"),
+  };
+
   const menus: Record<MenuKey, MenuEntry[]> = {
     File: [
-      { label: "Open Game Folder…", shortcut: "Ctrl+O", onClick: onOpenGameFolder },
-      { label: "Manage Profiles…", shortcut: "Ctrl+Shift+P", onClick: onManageProfiles },
-      { label: "Launch Dev Sandbox", onClick: onLaunchDevSandbox },
+      { label: t("menu.openGameFolder"), shortcut: "Ctrl+O", onClick: onOpenGameFolder },
+      { label: t("menu.manageProfiles"), shortcut: "Ctrl+Shift+P", onClick: onManageProfiles },
+      { label: t("menu.launchDevSandbox"), onClick: onLaunchDevSandbox },
       { separator: true },
       {
-        label: "Export Mod Package…",
+        label: t("menu.exportModPackage"),
         disabled: !hasProfile || !hasStagedChanges,
         onClick: onExportModPackage,
       },
-      { label: "Settings…", shortcut: "Ctrl+,", onClick: onOpenSettings },
+      { label: t("menu.settings"), shortcut: "Ctrl+,", onClick: onOpenSettings },
       { separator: true },
-      { label: "Exit", shortcut: "Alt+F4", onClick: onExitApp },
+      { label: t("menu.exit"), shortcut: "Alt+F4", onClick: onExitApp },
     ],
     Edit: [
       {
-        label: editMode ? "Disable Edit Mode (Read-Only)" : "Enable Edit Mode (Sandbox)",
+        label: editMode ? t("menu.disableEditMode") : t("menu.enableEditMode"),
         shortcut: "F6",
         disabled: !hasProfile,
         onClick: onToggleEditMode,
       },
       {
-        label: "Revert All Staged Changes",
+        label: t("menu.revertAllStaged"),
         disabled: !hasProfile || !hasStagedChanges,
         onClick: onRevertAllStaged,
       },
       { separator: true },
       {
-        label: "Select All Entries",
+        label: t("menu.selectAllVisible"),
         shortcut: "Ctrl+A",
         disabled: !hasProfile || view !== "explorer",
         onClick: onSelectAll,
       },
       {
-        label: "Clear Selection",
+        label: t("explorer.clear"),
         disabled: !hasSelection,
         onClick: onClearSelection,
       },
     ],
     View: [
       {
-        label: "RPF9 Explorer",
+        label: t("menu.explorer"),
         shortcut: "Ctrl+1",
         onClick: () => onChangeView("explorer"),
       },
       {
-        label: "Mod Manager",
+        label: t("menu.modManager"),
         shortcut: "Ctrl+2",
         disabled: !hasProfile,
         onClick: () => onChangeView("mods"),
       },
       { separator: true },
       {
-        label: viewMode === "list" ? "Switch to Grid View" : "Switch to List View",
+        label: viewMode === "list" ? t("menu.gridView") : t("menu.listView"),
         disabled: !hasProfile || view !== "explorer",
         onClick: onToggleViewMode,
       },
       {
-        label: rightPaneOpen ? "Hide Inspector / Pre-Flight" : "Show Inspector / Pre-Flight",
+        label: t("menu.toggleInspector"),
         shortcut: "Ctrl+I",
         disabled: !hasProfile,
         onClick: onToggleRightPane,
       },
       { separator: true },
       {
-        label: "Rescan & Refresh Index",
+        label: t("menu.refreshReindex"),
         shortcut: "F5",
         disabled: !hasProfile,
         onClick: onRefreshIndex,
       },
     ],
     Tools: [
-      { label: "Hash Dictionaries…", onClick: onOpenSettings },
+      { label: t("menu.importHashDict"), onClick: onOpenSettings },
       {
-        label: "Pre-Flight Conflict Check",
+        label: t("menu.verifyPreFlight"),
         disabled: !hasProfile,
         onClick: () => onChangeView("mods"),
       },
       {
-        label: "Full Reindex Archives",
+        label: t("menu.refreshReindex"),
         disabled: !hasProfile,
         onClick: onRefreshIndex,
       },
       { separator: true },
-      { label: "Settings & Profiles…", shortcut: "Ctrl+,", onClick: onOpenSettings },
+      { label: t("menu.settings"), shortcut: "Ctrl+,", onClick: onOpenSettings },
     ],
     Help: [
-      { label: "Keyboard Shortcuts", onClick: onOpenShortcuts },
-      { label: "Check for Updates (SHA-256)", onClick: onCheckForUpdates },
+      { label: t("menu.shortcutsHint"), onClick: onOpenShortcuts },
+      { label: t("menu.checkUpdates"), onClick: onCheckForUpdates },
+      ...(pendingUpdate && onApplyPendingUpdate
+        ? [
+            {
+              label: `${
+                pendingUpdate.auto_apply_supported
+                  ? t("update.restartFor")
+                  : t("update.openPackageFor")
+              } v${pendingUpdate.version}`,
+              disabled: applyingUpdate,
+              onClick: onApplyPendingUpdate,
+            } as MenuEntry,
+          ]
+        : []),
       { separator: true },
-      { label: "About ViceVI v0.2.0", onClick: onOpenAbout },
+      { label: t("menu.about"), onClick: onOpenAbout },
     ],
   };
 
@@ -206,16 +236,16 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                   if (openMenu && openMenu !== key) setOpenMenu(key);
                 }}
               >
-                {key}
+                {topLabels[key]}
               </button>
               {isOpen && (
-                <div className="menubar-dropdown" role="menu" aria-label={`${key} menu`}>
+                <div className="menubar-dropdown" role="menu" aria-label={`${topLabels[key]} menu`}>
                   {menus[key].map((entry, idx) =>
                     entry.separator ? (
                       <div key={`sep-${idx}`} className="menubar-sep" role="separator" />
                     ) : (
                       <button
-                        key={entry.label}
+                        key={`${key}-${idx}`}
                         type="button"
                         role="menuitem"
                         className="menubar-option"
@@ -238,11 +268,36 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       </div>
 
       <div className="menubar-right">
-        {editMode ? (
-          <span className="menubar-sandbox-pill">SANDBOX ACTIVE · mods/workspace/</span>
-        ) : (
-          <span className="menubar-hint">Ctrl+O Open · F6 Edit Mode · Ctrl+, Settings</span>
+        {pendingUpdate && onApplyPendingUpdate && (
+          <button
+            type="button"
+            id="btn-update-ready"
+            className="menubar-update-pill"
+            disabled={applyingUpdate}
+            onClick={onApplyPendingUpdate}
+            title={`${pendingUpdate.file_name} · SHA-256: ${pendingUpdate.sha256.slice(0, 16)}…`}
+          >
+            {applyingUpdate ? (
+              <RefreshCw size={12} className="spin-icon" />
+            ) : (
+              <ArrowUpCircle size={12} />
+            )}
+            <span>
+              {applyingUpdate
+                ? t("update.applying")
+                : `${
+                    pendingUpdate.auto_apply_supported
+                      ? t("update.restartFor")
+                      : t("update.openPackageFor")
+                  } v${pendingUpdate.version}`}
+            </span>
+          </button>
         )}
+        {editMode ? (
+          <span className="menubar-sandbox-pill">{t("menu.sandboxActive")}</span>
+        ) : !pendingUpdate ? (
+          <span className="menubar-hint">{t("menu.shortcutsHint")}</span>
+        ) : null}
       </div>
     </div>
   );

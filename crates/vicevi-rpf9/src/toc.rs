@@ -32,7 +32,7 @@ pub const KNOWN_ARRAY_COLS: [u64; 9] = [
 
 pub const KNOWN_EXTRA_INLINE_COLS: [u64; 4] = [
     0x354D_34A2_F990_40D1, // collision box (28 B)
-    0xEACDFB5A_68C9_9445,  // zmap parent joaat (4 B)
+    0xEACD_FB5A_68C9_9445, // zmap parent joaat (4 B)
     0x658E_1EF6_E7B6_29CA, // unused trailer (80 B)
     0x938F_A71D_A04C_F30D, // unused trailer (96 B)
 ];
@@ -199,24 +199,24 @@ pub struct ParsedToc {
 }
 
 fn rd16(b: &[u8], o: usize) -> RpfResult<u16> {
-    let s = b.get(o..o + 2).ok_or_else(|| RpfError::TruncatedToc(o))?;
+    let s = b.get(o..o + 2).ok_or(RpfError::TruncatedToc(o))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn rd32(b: &[u8], o: usize) -> RpfResult<u32> {
-    let s = b.get(o..o + 4).ok_or_else(|| RpfError::TruncatedToc(o))?;
+    let s = b.get(o..o + 4).ok_or(RpfError::TruncatedToc(o))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn rd64(b: &[u8], o: usize) -> RpfResult<u64> {
-    let s = b.get(o..o + 8).ok_or_else(|| RpfError::TruncatedToc(o))?;
+    let s = b.get(o..o + 8).ok_or(RpfError::TruncatedToc(o))?;
     Ok(u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn read_index(b: &[u8], o: usize, width: u8) -> RpfResult<Option<usize>> {
     match width {
         1 => {
-            let v = *b.get(o).ok_or_else(|| RpfError::TruncatedToc(o))?;
+            let v = *b.get(o).ok_or(RpfError::TruncatedToc(o))?;
             Ok((v != 0xFF).then_some(v as usize))
         }
         2 => {
@@ -376,7 +376,7 @@ pub fn parse_toc(
 
         let s1_slice = work
             .get_mut(layout.sec_a_start..stream1_end)
-            .ok_or_else(|| RpfError::TruncatedToc(stream1_end))?;
+            .ok_or(RpfError::TruncatedToc(stream1_end))?;
         if s1_slice.len() % 16 != 0 {
             return Err(RpfError::Crypto(format!(
                 "TOC stream 1 length ({}) is not 16-byte aligned",
@@ -426,8 +426,8 @@ pub fn parse_toc(
                     chunk_key = Some(TocKeyChunk { key_id, alg, iv });
                 }
             }
-            CHUNK_ID_SIGNATURE => {
-                if b_abs + 4 + 256 <= layout.sec_b_end {
+            CHUNK_ID_SIGNATURE
+                if b_abs + 4 + 256 <= layout.sec_b_end => {
                     let scheme = work[b_abs];
                     let key_id = rd16(&work, b_abs + 2)?;
                     let mut sig_bytes = [0u8; 256];
@@ -439,7 +439,6 @@ pub fn parse_toc(
                         sig_bytes,
                     });
                 }
-            }
             _ => {}
         }
     }
@@ -463,7 +462,7 @@ pub fn parse_toc(
             if stream1_end < layout.toc_end {
                 let s2 = work
                     .get_mut(stream1_end..layout.toc_end)
-                    .ok_or_else(|| RpfError::TruncatedToc(layout.toc_end))?;
+                    .ok_or(RpfError::TruncatedToc(layout.toc_end))?;
                 let aligned = (s2.len() / 16) * 16;
                 cbc_decrypt(tables, key, &ck.iv, &mut s2[..aligned])
                     .map_err(|e| RpfError::Crypto(e.to_string()))?;
@@ -471,7 +470,7 @@ pub fn parse_toc(
             if layout.toc_end < layout.front_size {
                 let tr = work
                     .get_mut(layout.toc_end..layout.front_size)
-                    .ok_or_else(|| RpfError::TruncatedToc(layout.front_size))?;
+                    .ok_or(RpfError::TruncatedToc(layout.front_size))?;
                 let aligned = (tr.len() / 16) * 16;
                 cbc_decrypt(tables, key, &ck.iv, &mut tr[..aligned])
                     .map_err(|e| RpfError::Crypto(e.to_string()))?;

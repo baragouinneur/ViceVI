@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  ArrowUpCircle,
   BookOpen,
   DownloadCloud,
   ExternalLink,
@@ -7,6 +8,7 @@ import {
   FolderOpen,
   Gamepad2,
   HardDrive,
+  Languages,
   Minus,
   Plus,
   RefreshCw,
@@ -15,9 +17,14 @@ import {
   X,
 } from "lucide-react";
 import { pickFileDialog, pickFolderDialog } from "../api/dialogs";
+import { useI18n } from "../i18n";
+import type { LocalePreference } from "../i18n/translations";
 import type {
+  AutoUpdateOutcome,
   GameProfile,
   ImportNameDictionaryStats,
+  InstallMode,
+  PendingUpdate,
   PlatformKind,
   ProfileValidation,
   UpdateCheckResult,
@@ -26,6 +33,27 @@ import type {
 import { formatBytes, platformLabel } from "../utils/format";
 
 const UPDATE_REPO_STORAGE_KEY = "vicevi.updateRepo";
+
+function installModeLabel(mode: InstallMode): string {
+  switch (mode) {
+    case "windows_nsis":
+      return "NSIS";
+    case "windows_msi":
+      return "MSI";
+    case "windows_portable":
+      return "Portable";
+    case "linux_app_image":
+      return "AppImage";
+    case "linux_deb":
+      return ".deb";
+    case "linux_portable":
+      return "Portable";
+    case "macos_app":
+      return "macOS";
+    case "macos_portable":
+      return "Portable";
+  }
+}
 
 interface SettingsModalProps {
   profiles: GameProfile[];
@@ -48,6 +76,12 @@ interface SettingsModalProps {
     checksumsUrl: string
   ) => Promise<VerifiedUpdateDownload>;
   onLaunchVerifiedInstaller: (filePath: string, expectedSha256: string) => Promise<void>;
+  autoUpdateEnabled: boolean;
+  onToggleAutoUpdate: (enabled: boolean) => void;
+  pendingUpdate: PendingUpdate | null;
+  applyingUpdate: boolean;
+  onAutoCheckAndDownload: () => Promise<AutoUpdateOutcome>;
+  onApplyPendingUpdate: () => Promise<void>;
   droppedDictPath?: string | null;
 }
 
@@ -68,8 +102,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenReleaseUrl,
   onDownloadAndVerifyUpdate,
   onLaunchVerifiedInstaller,
+  autoUpdateEnabled,
+  onToggleAutoUpdate,
+  pendingUpdate,
+  applyingUpdate,
+  onAutoCheckAndDownload,
+  onApplyPendingUpdate,
   droppedDictPath,
 }) => {
+  const { t, preference, setPreference } = useI18n();
   const [addingProfile, setAddingProfile] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDir, setNewDir] = useState("");
@@ -89,6 +130,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [verifiedDownload, setVerifiedDownload] = useState<VerifiedUpdateDownload | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [autoOutcomeMsg, setAutoOutcomeMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   React.useEffect(() => {
@@ -165,9 +207,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleCheckUpdates = async () => {
     setCheckingUpdates(true);
     setUpdateError(null);
+    setAutoOutcomeMsg(null);
     setVerifiedDownload(null);
     try {
-      const res = await onCheckForUpdates(updateRepo.trim() || undefined);
+      const customRepo = updateRepo.trim();
+      if (!customRepo && autoUpdateEnabled) {
+        const outcome = await onAutoCheckAndDownload();
+        if (outcome.status === "error") {
+          setUpdateError(outcome.message);
+        } else {
+          setAutoOutcomeMsg(outcome.message);
+        }
+        return;
+      }
+      const res = await onCheckForUpdates(customRepo || undefined);
       setUpdateResult(res);
     } catch (err) {
       setUpdateError(String(err));
@@ -176,19 +229,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleDownloadVerified = async () => {
-    if (!updateResult?.download_url || !updateResult.download_name || !updateResult.checksums_url) {
-      return;
-    }
+  const handleDownloadAndPrepare = async () => {
     setDownloadingUpdate(true);
     setUpdateError(null);
+    setAutoOutcomeMsg(null);
     try {
-      const dl = await onDownloadAndVerifyUpdate(
-        updateResult.download_url,
-        updateResult.download_name,
-        updateResult.checksums_url
-      );
-      setVerifiedDownload(dl);
+      const outcome = await onAutoCheckAndDownload();
+      if (outcome.status === "error") {
+        setUpdateError(outcome.message);
+      } else {
+        setAutoOutcomeMsg(outcome.message);
+        setUpdateResult(null);
+      }
     } catch (err) {
       setUpdateError(String(err));
     } finally {
@@ -196,21 +248,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const statusPillClass =
-    updateResult?.status === "update_available"
+  const statusPillClass = pendingUpdate
+    ? "pill-green"
+    : updateResult?.status === "update_available"
       ? "pill-accent"
       : updateResult?.status === "up_to_date"
         ? "pill-green"
         : "pill-amber";
 
-  const statusPillLabel =
-    updateResult?.status === "update_available"
-      ? "Update Available"
+  const statusPillLabel = pendingUpdate
+    ? t("update.readyBadge")
+    : updateResult?.status === "update_available"
+      ? t("update.available")
       : updateResult?.status === "up_to_date"
-        ? "SHA-256 Verified · Up to date"
+        ? t("update.upToDate")
         : updateResult?.status === "not_configured"
-          ? "Not Configured"
-          : "Unavailable";
+          ? t("update.notConfigured")
+          : t("update.unavailable");
+
+  const activeInstallMode = pendingUpdate?.install_mode ?? updateResult?.install_mode ?? null;
 
   const canInAppDownload =
     !!updateResult?.update_available &&
@@ -240,9 +296,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <SlidersHorizontal size={15} />
             </span>
             <div>
-              <strong style={{ fontSize: 15, display: "block" }}>Settings &amp; Profiles</strong>
+              <strong style={{ fontSize: 15, display: "block" }}>{t("settings.title")}</strong>
               <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                Switch GTA VI installations, configure key sources, hash dictionaries, and verified updates
+                {t("settings.subtitle")}
               </span>
             </div>
           </div>
@@ -256,9 +312,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <section className="settings-section">
             <div className="settings-section-head">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13.5 }}>Game Profiles &amp; Active Installation</strong>
+                <strong style={{ fontSize: 13.5 }}>{t("settings.profilesTitle")}</strong>
                 <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
-                  {profiles.length} saved
+                  {profiles.length} {t("empty.saved")}
                 </span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -276,7 +332,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                 >
                   <FlaskConical size={12} />
-                  <span>Dev Sandbox</span>
+                  <span>{t("settings.devSandbox")}</span>
                 </button>
                 <button
                   type="button"
@@ -284,7 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={() => setAddingProfile((v) => !v)}
                 >
                   <Plus size={12} />
-                  <span>Add Profile</span>
+                  <span>{t("settings.addProfile")}</span>
                 </button>
               </div>
             </div>
@@ -467,7 +523,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             disabled={busy}
                             onClick={() => handleBrowseRelink(prof)}
                           >
-                            Relink…
+                            {t("settings.relink")}
                           </button>
                         ) : isActive ? (
                           <button
@@ -476,7 +532,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             disabled={busy}
                             onClick={() => handleBrowseRelink(prof)}
                           >
-                            Browse…
+                            {t("settings.browse")}
                           </button>
                         ) : (
                           <button
@@ -485,7 +541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             disabled={busy}
                             onClick={() => onSelectProfile(prof.id)}
                           >
-                            Switch
+                            {t("settings.switch")}
                           </button>
                         )}
                       </div>
@@ -543,11 +599,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* Section 2: Hash Dictionaries & Custom Labels */}
+          {/* Section 2: Interface Language (FR / EN) */}
+          <section className="settings-section">
+            <div className="settings-section-head">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Languages size={15} color="var(--accent)" />
+                <div>
+                  <strong style={{ fontSize: 13.5, display: "block" }}>{t("settings.languageTitle")}</strong>
+                  <span style={{ fontSize: 11, color: "var(--muted)" }}>{t("settings.languageDesc")}</span>
+                </div>
+              </div>
+              <div className="segmented" role="group" aria-label="Interface language">
+                {(
+                  [
+                    ["auto", t("settings.langAuto")],
+                    ["en", t("settings.langEn")],
+                    ["fr", t("settings.langFr")],
+                  ] as [LocalePreference, string][]
+                ).map(([code, label]) => (
+                  <button
+                    key={code}
+                    type="button"
+                    className={`segmented-btn ${preference === code ? "active" : ""}`}
+                    aria-pressed={preference === code}
+                    onClick={() => setPreference(code)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Section 3: Hash Dictionaries & Custom Labels */}
           <section className="settings-section">
             <div className="settings-section-head">
               <div>
-                <strong style={{ fontSize: 13.5, display: "block" }}>Hash Dictionaries &amp; Custom Labels</strong>
+                <strong style={{ fontSize: 13.5, display: "block" }}>{t("settings.hashDictTitle")}</strong>
                 <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
                   Import Murmur3 / JOAAT hash lists · Drop .txt / .csv onto window or click Browse
                 </span>
@@ -559,7 +647,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={handleBrowseDict}
               >
                 <FolderOpen size={12} />
-                <span>Browse (.txt / .csv)</span>
+                <span>{t("settings.browse")} (.txt / .csv)</span>
               </button>
             </div>
 
@@ -590,35 +678,137 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </section>
 
-          {/* Section 3: Verified Application Updates */}
-          <section className="settings-section">
+          {/* Section 4: Automatic Verified Application Updates */}
+          <section className="settings-section" id="settings-updates-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <strong style={{ fontSize: 13.5 }}>Application Updates</strong>
+                <strong style={{ fontSize: 13.5 }}>{t("settings.updatesTitle")}</strong>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    ViceVI v0.2.0 · {updateResult?.checked_repo ?? (updateRepo.trim() || "baragouinneur/ViceVI")}
+                    ViceVI v0.3.0 · {updateResult?.checked_repo ?? (updateRepo.trim() || "baragouinneur/ViceVI")}
                   </span>
-                  <span className={`pill pill-mono ${updateResult ? statusPillClass : "pill-green"}`} style={{ fontSize: 10.5 }}>
+                  {activeInstallMode && (
+                    <span className="pill pill-neutral pill-mono" style={{ fontSize: 10 }}>
+                      {installModeLabel(activeInstallMode)}
+                    </span>
+                  )}
+                  <span
+                    className={`pill pill-mono ${pendingUpdate || updateResult ? statusPillClass : "pill-green"}`}
+                    style={{ fontSize: 10.5 }}
+                  >
                     <ShieldCheck size={11} />
-                    <span>{updateResult ? statusPillLabel : "SHA-256 Verified · Ready"}</span>
+                    <span>{pendingUpdate || updateResult ? statusPillLabel : t("update.readyDefault")}</span>
                   </span>
                 </div>
               </div>
               <button
                 type="button"
                 className="btn btn-secondary"
-                disabled={checkingUpdates}
+                disabled={checkingUpdates || downloadingUpdate}
                 onClick={handleCheckUpdates}
               >
                 <DownloadCloud size={13} />
-                <span>{checkingUpdates ? "Checking…" : "Check for Updates"}</span>
+                <span>{checkingUpdates ? t("update.checking") : t("settings.checkUpdates")}</span>
               </button>
             </div>
 
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                padding: "9px 11px",
+                borderRadius: 8,
+                background: "var(--bg)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text)" }}>
+                  {t("settings.autoUpdateTitle")}
+                </span>
+                <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                  {t("settings.autoUpdateDesc")}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                id="toggle-auto-update"
+                aria-checked={autoUpdateEnabled}
+                aria-label={t("settings.autoUpdateTitle")}
+                className="switch"
+                onClick={() => onToggleAutoUpdate(!autoUpdateEnabled)}
+              >
+                <span className="switch-knob" />
+              </button>
+            </div>
+
+            {pendingUpdate && (
+              <div
+                className="alert-banner alert-green"
+                style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                    <ShieldCheck size={14} />
+                    <span>
+                      {t("update.readyBannerTitle")} — v{pendingUpdate.version}
+                    </span>
+                  </div>
+                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10 }}>
+                    {installModeLabel(pendingUpdate.install_mode)}
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: 11, wordBreak: "break-all", color: "var(--text)" }}>
+                  {pendingUpdate.file_name} ({formatBytes(pendingUpdate.bytes_written)})
+                  <br />
+                  SHA-256: {pendingUpdate.sha256}
+                </div>
+                {pendingUpdate.release_notes && (
+                  <pre className="mono" style={{ margin: 0, fontSize: 10.5, color: "var(--muted)", whiteSpace: "pre-wrap" }}>
+                    {pendingUpdate.release_notes}
+                  </pre>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                  {pendingUpdate.release_url && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => pendingUpdate.release_url && onOpenReleaseUrl(pendingUpdate.release_url)}
+                    >
+                      <ExternalLink size={12} />
+                      <span>{t("update.openGithubRelease")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    id="btn-settings-apply-update"
+                    className="btn btn-primary btn-sm"
+                    disabled={applyingUpdate}
+                    onClick={() => void onApplyPendingUpdate()}
+                  >
+                    {applyingUpdate ? (
+                      <RefreshCw size={12} className="spin-icon" />
+                    ) : (
+                      <ArrowUpCircle size={12} />
+                    )}
+                    <span>
+                      {applyingUpdate
+                        ? t("update.applying")
+                        : pendingUpdate.auto_apply_supported
+                          ? `${t("update.restartAndUpdate")} (v${pendingUpdate.version})`
+                          : `${t("update.openVerifiedPkg")} (v${pendingUpdate.version})`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="form-field">
               <label className="form-label" htmlFor="settings-update-repo">
-                Custom Release Repository Override (optional — browser download only)
+                {t("settings.customRepoLabel")}
               </label>
               <input
                 id="settings-update-repo"
@@ -636,7 +826,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {updateResult && (
+            {autoOutcomeMsg && !pendingUpdate && (
+              <div className="update-result-card">
+                <div style={{ fontSize: 12, color: "var(--text)" }}>{autoOutcomeMsg}</div>
+              </div>
+            )}
+
+            {updateResult && !pendingUpdate && (
               <div className="update-result-card">
                 <div style={{ fontSize: 12, color: "var(--text)" }}>{updateResult.message}</div>
                 {updateResult.release_notes && (
@@ -650,13 +846,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       type="button"
                       className="btn btn-primary btn-sm"
                       disabled={downloadingUpdate}
-                      onClick={handleDownloadVerified}
+                      onClick={() => void handleDownloadAndPrepare()}
                     >
                       <ShieldCheck size={12} />
                       <span>
                         {downloadingUpdate
-                          ? "Downloading & Verifying SHA-256…"
-                          : `Download & Verify (${updateResult.download_name})`}
+                          ? t("update.downloading")
+                          : `${t("update.downloadAndPrepare")} (${updateResult.download_name})`}
                       </span>
                     </button>
                   )}
@@ -667,22 +863,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onClick={() => updateResult.release_url && onOpenReleaseUrl(updateResult.release_url)}
                     >
                       <ExternalLink size={12} />
-                      <span>Open GitHub Release</span>
+                      <span>{t("update.openGithubRelease")}</span>
                     </button>
                   )}
                 </div>
               </div>
             )}
 
-            {/* Verified Installer Confirmation Box */}
-            {verifiedDownload && (
+            {/* Legacy manual verified installer box (fallback when invoked directly) */}
+            {verifiedDownload && !pendingUpdate && (
               <div className="alert-banner alert-green" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                   <ShieldCheck size={14} />
-                  <span>SHA-256 Integrity Verified — Ready to Install</span>
+                  <span>{t("update.readyBannerTitle")}</span>
                 </div>
                 <div className="mono" style={{ fontSize: 11, wordBreak: "break-all", color: "var(--text)" }}>
-                  File: {verifiedDownload.file_name} ({formatBytes(verifiedDownload.bytes_written)})
+                  {verifiedDownload.file_name} ({formatBytes(verifiedDownload.bytes_written)})
                   <br />
                   SHA-256: {verifiedDownload.sha256}
                 </div>
@@ -692,7 +888,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="btn btn-secondary btn-sm"
                     onClick={() => setVerifiedDownload(null)}
                   >
-                    Dismiss
+                    {t("settings.dismiss")}
                   </button>
                   <button
                     type="button"
@@ -702,7 +898,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setVerifiedDownload(null);
                     }}
                   >
-                    Confirm &amp; Launch Installer
+                    {t("update.openVerifiedPkg")}
                   </button>
                 </div>
               </div>
@@ -721,15 +917,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }}
           >
             <RefreshCw size={13} />
-            <span>Full Reindex</span>
+            <span>{t("settings.fullReindex")}</span>
           </button>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
-              Cancel
+              {t("settings.cancel")}
             </button>
             <button type="button" className="btn btn-primary" onClick={onClose}>
-              Save Settings
+              {t("settings.saveSettings")}
             </button>
           </div>
         </div>

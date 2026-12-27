@@ -59,6 +59,10 @@ pub fn run() {
             commands::open_release_url,
             commands::download_and_verify_update,
             commands::launch_verified_installer,
+            commands::get_pending_update,
+            commands::auto_check_and_download_update,
+            commands::apply_update_and_restart,
+            commands::reveal_in_file_manager,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

@@ -195,7 +195,7 @@ impl AwcContainer {
         if stream.codec == CODEC_PCM16 {
             if let Some(pcm) = self.tag_bytes(stream, TAG_DATA) {
                 let samples: Vec<i16> = pcm
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| i16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 return compute_waveform(&samples, bins);
@@ -204,7 +204,7 @@ impl AwcContainer {
         // Use embedded 0x36 peaks tag if present.
         if let Some(peaks) = self.tag_bytes(stream, TAG_PEAKS) {
             let vals: Vec<f32> = peaks
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]) as f32 / 65535.0)
                 .collect();
             if !vals.is_empty() {
@@ -236,7 +236,7 @@ impl AwcContainer {
                 {
                     let mut wr = WavWriter::new(&mut cur, spec)
                         .map_err(|e| AssetError::Codec(e.to_string()))?;
-                    for c in data.chunks_exact(2) {
+                    for c in data.as_chunks::<2>().0 {
                         wr.write_sample(i16::from_le_bytes([c[0], c[1]]))
                             .map_err(|e| AssetError::Codec(e.to_string()))?;
                     }

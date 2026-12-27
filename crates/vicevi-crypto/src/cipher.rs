@@ -98,7 +98,7 @@ pub fn cbc_decrypt(
         return Err(CryptoError::UnalignedCiphertext(data.len()));
     }
     let mut prev = *iv;
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         let mut ct = [0u8; 16];
         ct.copy_from_slice(chunk);
         let pt = key.decrypt_block(tables, ct);
@@ -121,7 +121,7 @@ pub fn cbc_encrypt(
         return Err(CryptoError::UnalignedCiphertext(data.len()));
     }
     let mut prev = *iv;
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         let mut block = [0u8; 16];
         for i in 0..16 {
             block[i] = chunk[i] ^ prev[i];

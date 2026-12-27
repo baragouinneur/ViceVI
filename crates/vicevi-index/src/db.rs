@@ -192,6 +192,7 @@ impl IndexDb {
     }
 
     /// Transactionally replace an archive record and all its child entries (cascade deletes descendants).
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_archive_and_entries(
         &mut self,
         virtual_path: &str,

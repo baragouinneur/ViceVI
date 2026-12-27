@@ -15,6 +15,7 @@ import {
   Search,
   Settings,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { AppView, GameProfile } from "../types/vicevi";
 
 interface TopToolbarProps {
@@ -45,6 +46,7 @@ interface TopToolbarProps {
   onToggleRightPane: () => void;
   onOpenSettings: () => void;
   onSkipToExplorer?: () => void;
+  hasPendingUpdate?: boolean;
 }
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
@@ -75,7 +77,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onToggleRightPane,
   onOpenSettings,
   onSkipToExplorer,
+  hasPendingUpdate = false,
 }) => {
+  const { t } = useI18n();
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -100,11 +104,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           type="button"
           className="brand-btn"
           onClick={() => onChangeView("explorer")}
-          title="ViceVI v0.2.0"
+          title="ViceVI v0.3.0"
         >
           <span className="brand-mark">VI</span>
           <span className="brand-name">ViceVI</span>
-          <span className="brand-version">v0.2.0</span>
+          <span className="brand-version">v0.3.0</span>
         </button>
 
         <div className="toolbar-divider" />
@@ -112,7 +116,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {view === "onboarding" ? (
           <span className="setup-badge">
             <span className="status-dot dot-accent" style={{ width: 6, height: 6 }} />
-            <span>First-Run Setup</span>
+            <span>{t("toolbar.firstRunSetup")}</span>
           </span>
         ) : (
           <div className="segmented segmented-tabs" role="tablist" aria-label="Workspace view">
@@ -124,7 +128,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               onClick={() => onChangeView("explorer")}
             >
               <FolderArchive size={13} />
-              <span>Explorer</span>
+              <span>{t("toolbar.explorer")}</span>
             </button>
             <button
               type="button"
@@ -135,7 +139,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               onClick={() => hasProfile && onChangeView("mods")}
             >
               <Layers size={13} />
-              <span>Mods</span>
+              <span>{t("toolbar.mods")}</span>
             </button>
           </div>
         )}
@@ -143,10 +147,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         {view === "mods" && activeProfile && (
           <div className="breadcrumb-nav" style={{ fontFamily: "var(--font-sans)", gap: 7 }}>
             <span className="status-dot dot-green" style={{ width: 7, height: 7 }} />
-            <span style={{ fontSize: 12, fontWeight: 500, color: "var(--text)" }}>Load Order</span>
+            <span style={{ fontSize: 12, fontWeight: 500, color: "var(--text)" }}>{t("toolbar.loadOrder")}</span>
             <span style={{ color: "var(--subtle)" }}>·</span>
             <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-              {activeModsCount} Active {activeModsCount === 1 ? "Mod" : "Mods"}
+              {activeModsCount} {activeModsCount === 1 ? t("toolbar.activeMod") : t("toolbar.activeMods")}
             </span>
           </div>
         )}
@@ -186,7 +190,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             {isEmptyExplorer ? (
               <nav className="breadcrumb-nav" aria-label="Archive path" style={{ color: "var(--subtle)" }}>
                 <FolderArchive size={13} color="var(--subtle)" style={{ flexShrink: 0 }} />
-                <span>No game folder selected</span>
+                <span>{t("toolbar.noGameFolder")}</span>
               </nav>
             ) : breadcrumbs.length > 0 ? (
               <nav className="breadcrumb-nav" aria-label="Archive path">
@@ -214,18 +218,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <>
             {onSkipToExplorer && (
               <button type="button" className="btn btn-secondary" onClick={onSkipToExplorer}>
-                <span>Skip to Explorer</span>
+                <span>{t("toolbar.skipToExplorer")}</span>
                 <ArrowRight size={13} />
               </button>
             )}
             <button
               type="button"
-              className="btn-icon"
+              className="btn-icon settings-gear-btn"
               aria-label="Settings and Profiles"
-              title="Settings & Profiles (Ctrl+,)"
+              title={t("toolbar.settingsTitle")}
               onClick={onOpenSettings}
             >
               <Settings size={15} />
+              {hasPendingUpdate && <span className="settings-update-dot" aria-hidden="true" />}
             </button>
           </>
         ) : (
@@ -239,7 +244,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   aria-pressed={viewMode === "list"}
                   disabled={!hasProfile}
                   onClick={() => onChangeViewMode("list")}
-                  title="List view"
+                  title={t("menu.listView")}
                 >
                   <List size={14} />
                 </button>
@@ -250,7 +255,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   aria-pressed={viewMode === "grid"}
                   disabled={!hasProfile}
                   onClick={() => onChangeViewMode("grid")}
-                  title="Grid view"
+                  title={t("menu.gridView")}
                 >
                   <Grid size={14} />
                 </button>
@@ -273,7 +278,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 className="search-input"
                 aria-label="Global search"
                 disabled={!hasProfile}
-                placeholder={view === "mods" ? "Filter mods or hashes..." : "Search name, .ztd, 0x..."}
+                placeholder={view === "mods" ? t("toolbar.searchMods") : t("toolbar.searchExplorer")}
                 value={searchText}
                 onChange={(e) => onSearchChange(e.target.value)}
               />
@@ -283,7 +288,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             {view === "mods" ? (
               <button type="button" className="btn btn-secondary" onClick={onOpenInstallMod}>
                 <FolderPlus size={13} />
-                <span>Install Mod</span>
+                <span>{t("toolbar.installMod")}</span>
               </button>
             ) : (
               <button
@@ -291,10 +296,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 className="btn btn-secondary"
                 disabled={!hasProfile || extractDisabled}
                 onClick={onExtract}
-                title={selectedCount > 1 ? `Batch extract ${selectedCount} selected entries` : "Extract selected entry"}
+                title={selectedCount > 1 ? `${t("explorer.extractSelected")} (${selectedCount})` : t("toolbar.extract")}
               >
                 <Download size={13} />
-                <span>{selectedCount > 1 ? `Extract (${selectedCount})` : "Extract"}</span>
+                <span>{selectedCount > 1 ? `${t("toolbar.extract")} (${selectedCount})` : t("toolbar.extract")}</span>
               </button>
             )}
 
@@ -309,7 +314,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               title="Toggle Edit Mode sandbox (F6)"
             >
               <Pencil size={13} />
-              <span>Edit Mode</span>
+              <span>{t("toolbar.editMode")}</span>
             </button>
 
             <button
@@ -317,7 +322,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               className={`btn-icon ${rightPaneOpen && hasProfile ? "active" : ""}`}
               aria-label="Toggle right pane"
               disabled={!hasProfile}
-              title={rightPaneOpen ? "Hide Inspector / Pre-Flight (Ctrl+I)" : "Show Inspector / Pre-Flight (Ctrl+I)"}
+              title={t("menu.toggleInspector")}
               onClick={onToggleRightPane}
             >
               <PanelRight size={15} />
@@ -325,12 +330,13 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
             <button
               type="button"
-              className="btn-icon"
+              className="btn-icon settings-gear-btn"
               aria-label="Settings and Profiles"
-              title="Settings & Profiles (Ctrl+,)"
+              title={t("toolbar.settingsTitle")}
               onClick={onOpenSettings}
             >
               <Settings size={15} />
+              {hasPendingUpdate && <span className="settings-update-dot" aria-hidden="true" />}
             </button>
           </>
         )}

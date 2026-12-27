@@ -276,6 +276,12 @@ rounded:
   - **3D Models:** `210px` (expandable to `62vh`) WebGL orbit canvas with radial studio gradient (`#242429` → `#141417`).
   - **Audio:** `68px` 200-bin peak bar waveform scrubber transitioning from `rgba(161,161,166,0.35)` to `#D8E32F` as played, plus `Replace WAV` dropzone.
   - **Code & Hex:** `#161618` recessed box with line numbers, syntax highlights (tags `#D8E32F`, attrs/keys `#DA8FFF`, strings `#30D158`, numbers `#FFD60A`), and Shannon entropy bar.
+- **v0.3.0 Desktop Comfort Additions:**
+  - **Right-Click Context Menu (`ContextMenu`):** Viewport-clamped floating menu (`#262629`, `1px solid #323236`, `shadow-lg`, `z-index: 160`) on both VFS archives and Explorer rows/cards with icons, shortcuts, separators, clipboard hash copy, custom label rename, favorite pinning, sandbox replacement, diff comparison, and scoped OS file manager reveal.
+  - **VFS Favorites & Recents:** Compact per-profile pinned Favorites (`Star` icon + hover unpin) and Recent archives (`Clock` icon) above the VFS tree inside the existing left sidebar — zero extra horizontal tab bar chrome.
+  - **Original vs Staged Diff Modal (`DiffCompareModal`):** Wide (`980px`) modal comparing untouched archive payloads against `mods/workspace/` edits, supporting Split / Unified text diff (`+` green `#30D158` / `-` red `#FF453A` with line numbers) and Before / After interactive curtain slider (`#D8E32F` divider & knob) + Side-by-Side texture comparison.
+  - **Bilingual FR / EN Interface:** OS-auto-detected locale with an instant `Auto (OS) | English | Français` segmented selector inside `Settings & Profiles`.
+  - **Automatic Background Updates (VS Code / Discord style):** Silent background check and download at startup with mandatory `SHA256SUMS.txt` verification and zero GitHub secrets. When ready, a discreet Emerald pill (`.menubar-update-pill` — `Restart for vX.Y.Z` / `Redémarrer pour vX.Y.Z`) appears on the right of the `28px` Menu Bar alongside a `6px` green notification dot on the Settings gear icon (`.settings-update-dot`). Clicking applies the update automatically (`NSIS /S`, MSI `/passive`, Windows portable swap, or Linux AppImage/portable atomic swap) and relaunches ViceVI, controllable via the *Automatic background updates* switch in `Settings & Profiles`.
 
 ## Motion & Micro-interaction
 

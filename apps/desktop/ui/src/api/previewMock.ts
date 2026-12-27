@@ -12,6 +12,7 @@ import type {
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
+  PendingUpdate,
   PlatformKind,
   ProfileStoreData,
   ProfileValidation,
@@ -26,6 +27,32 @@ import { bytesToBase64 } from "../utils/format";
  * Clean-room in-memory simulator used ONLY when running the React UI in a standalone browser
  * (outside the Tauri 2 desktop shell). Zero copyrighted game assets or keys exist here.
  */
+
+function isPreviewUpdateSimulated(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (new URLSearchParams(window.location.search).get("previewUpdate") === "1") return true;
+    return window.localStorage.getItem("vicevi.previewMockUpdate") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function makeSimulatedPendingUpdate(): PendingUpdate {
+  return {
+    version: "0.3.1",
+    current_version: "0.3.0",
+    file_path: "/cache/updates/ViceVI_0.3.1_x64-setup.exe",
+    file_name: "ViceVI_0.3.1_x64-setup.exe",
+    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    bytes_written: 18_420_000,
+    install_mode: "windows_nsis",
+    auto_apply_supported: true,
+    release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
+    release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.3.1",
+    downloaded_at: "2026-12-27T18:00:00Z",
+  };
+}
 
 function makeProceduralTexturePng(
   width: number,
@@ -1163,7 +1190,8 @@ export const previewMock = {
     _archivePath: string,
     entryName64Hex: string,
     _typeId: number,
-    hexOffset = 0
+    hexOffset = 0,
+    bypassStaged = false
   ): Promise<AssetPreview> => {
     const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
     if (!entry) {
@@ -1192,6 +1220,9 @@ export const previewMock = {
 
     if (entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store") {
       const tex = state.getTextures();
+      const isStagedTex = state.editState.changes.some(
+        (c) => c.entry_name64_hex === entry.name64_hex
+      );
       return {
         kind: entry.asset_kind,
         coverage: "verified",
@@ -1209,8 +1240,8 @@ export const previewMock = {
               dxgi: 98,
               format_name: "BC7_UNORM",
               tile_mode: 2,
-              png_base64: tex.albedo,
-              note: null,
+              png_base64: !bypassStaged && isStagedTex ? tex.orm : tex.albedo,
+              note: !bypassStaged && isStagedTex ? "Staged sandbox replacement" : null,
             },
             {
               name: "coupe_body_normal",
@@ -1281,7 +1312,24 @@ export const previewMock = {
     }
 
     if (entry.asset_kind === "xml_text" || entry.asset_kind === "metadata_rbf0") {
-      const content = state.textContents.get(entry.name64_hex) ?? "<Empty />";
+      const stagedSampleHandling = sampleHandlingXml
+        .replace('<fMass value="1420.000000" />', '<fMass value="1310.000000" />')
+        .replace('<fInitialDriveForce value="0.340000" />', '<fInitialDriveForce value="0.460000" />\n      <fDownforceModifier value="1.850000" />')
+        .replace('<fBrakeForce value="1.150000" />', '<fBrakeForce value="1.450000" />');
+      const isStagedHandling =
+        !bypassStaged &&
+        entry.name64_hex === "0x8b12e901f0e3a211" &&
+        state.editState.changes.some((c) => c.entry_name64_hex === "0x8b12e901f0e3a211") &&
+        state.textContents.get("0x8b12e901f0e3a211") === sampleHandlingXml;
+      const content = bypassStaged
+        ? entry.name64_hex === "0x8b12e901f0e3a211"
+          ? sampleHandlingXml
+          : entry.name64_hex === "0x1c90d4429a8102ff"
+            ? sampleTunablesJson
+            : (state.textContents.get(entry.name64_hex) ?? "<Empty />")
+        : isStagedHandling
+          ? stagedSampleHandling
+          : (state.textContents.get(entry.name64_hex) ?? "<Empty />");
       const language = content.trimStart().startsWith("{")
         ? "json"
         : content.trimStart().startsWith("<")
@@ -1662,24 +1710,52 @@ export const previewMock = {
     errors: [],
   }),
 
-  checkForUpdates: async (repo?: string): Promise<UpdateCheckResult> => ({
-    current_version: "0.2.0",
-    latest_version: "0.2.0",
-    update_available: false,
-    status: "up_to_date",
-    message: repo?.trim()
-      ? `ViceVI v0.2.0 is up to date (UI Preview — ${repo.trim()}).`
-      : "ViceVI v0.2.0 is up to date (baragouinneur/ViceVI).",
-    release_name: null,
-    release_notes: null,
-    published_at: null,
-    release_url: null,
-    download_url: null,
-    download_name: null,
-    checksums_url: null,
-    is_official_repo: !repo?.trim() || repo.trim().toLowerCase() === "baragouinneur/vicevi",
-    checked_repo: repo?.trim() || "baragouinneur/ViceVI",
-  }),
+  checkForUpdates: async (repo?: string): Promise<UpdateCheckResult> => {
+    const simulated = isPreviewUpdateSimulated();
+    const isOfficial = !repo?.trim() || repo.trim().toLowerCase() === "baragouinneur/vicevi";
+    if (simulated && isOfficial) {
+      return {
+        current_version: "0.3.0",
+        latest_version: "0.3.1",
+        update_available: true,
+        status: "update_available",
+        message: "Update available: v0.3.1 (installed: v0.3.0).",
+        release_name: "ViceVI v0.3.1",
+        release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
+        published_at: "2026-12-27T18:00:00Z",
+        release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.3.1",
+        download_url:
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.3.1/ViceVI_0.3.1_x64-setup.exe",
+        download_name: "ViceVI_0.3.1_x64-setup.exe",
+        checksums_url:
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.3.1/SHA256SUMS.txt",
+        is_official_repo: true,
+        checked_repo: repo?.trim() || "baragouinneur/ViceVI",
+        install_mode: "windows_nsis",
+        auto_apply_supported: true,
+      };
+    }
+    return {
+      current_version: "0.3.0",
+      latest_version: "0.3.0",
+      update_available: false,
+      status: "up_to_date",
+      message: repo?.trim()
+        ? `ViceVI v0.3.0 is up to date (UI Preview — ${repo.trim()}).`
+        : "ViceVI v0.3.0 is up to date (baragouinneur/ViceVI).",
+      release_name: null,
+      release_notes: null,
+      published_at: null,
+      release_url: null,
+      download_url: null,
+      download_name: null,
+      checksums_url: null,
+      is_official_repo: isOfficial,
+      checked_repo: repo?.trim() || "baragouinneur/ViceVI",
+      install_mode: "windows_nsis",
+      auto_apply_supported: true,
+    };
+  },
 
   downloadAndVerifyUpdate: async (assetName: string) => ({
     file_path: `/cache/updates/${assetName}`,
@@ -1689,6 +1765,44 @@ export const previewMock = {
   }),
 
   launchVerifiedInstaller: async (): Promise<void> => {},
+
+  getPendingUpdate: async () => (isPreviewUpdateSimulated() ? makeSimulatedPendingUpdate() : null),
+
+  autoCheckAndDownloadUpdate: async () => {
+    if (isPreviewUpdateSimulated()) {
+      const pending = makeSimulatedPendingUpdate();
+      return {
+        status: "ready" as const,
+        message: "Update v0.3.1 downloaded and SHA-256 verified.",
+        install_mode: "windows_nsis" as const,
+        pending,
+      };
+    }
+    return {
+      status: "up_to_date" as const,
+      message: "ViceVI v0.3.0 is up to date (baragouinneur/ViceVI).",
+      install_mode: "windows_nsis" as const,
+      pending: null,
+    };
+  },
+
+  applyUpdateAndRestart: async () => ({
+    restarting: true,
+    action: "nsis_silent",
+    message: "UI Preview: simulated silent NSIS update & relaunch for v0.3.1.",
+  }),
+
+  revealInFileManager: async (
+    targetKind: "game_dir" | "mods_dir" | "archive" | "staged",
+    archiveVirtualPath?: string
+  ): Promise<string> => {
+    if (targetKind === "mods_dir") return "AppData/ViceVI/profiles/prof-xsx/mods";
+    if (targetKind === "staged") return `mods/workspace/${archiveVirtualPath ?? "staged"}`;
+    if (targetKind === "archive" && archiveVirtualPath) {
+      return `D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo\\${archiveVirtualPath.replace(/\//g, "\\")}`;
+    }
+    return "D:\\Consoles\\XSX\\GTAVI_Synthetic_Demo";
+  },
 
   openReleaseUrl: async (url: string): Promise<void> => {
     if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/[^\s"'<>`\\]+$/.test(url)) {

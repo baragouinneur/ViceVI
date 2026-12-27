@@ -187,10 +187,12 @@ pub fn encode_resource_payload(
     Ok((stored, descs))
 }
 
+type EncodedEntryReplacement = (Vec<u8>, Vec<ChunkDesc>, Option<u8>, Option<u32>, Option<u32>);
+
 fn encode_replacement_for_entry(
     old: &Entry,
     edit: &ArchiveEdit,
-) -> RpfResult<(Vec<u8>, Vec<ChunkDesc>, Option<u8>, Option<u32>, Option<u32>)> {
+) -> RpfResult<EncodedEntryReplacement> {
     match old.storage_form() {
         StorageForm::Resource => {
             let old_vw = old.location.virtual_word.unwrap_or(0);
@@ -732,13 +734,12 @@ pub fn build_rpf9_bytes(
                             val_count += 1;
                         }
                     }
-                    COL_LOC_RESOURCE => {
-                        if it.is_resource {
+                    COL_LOC_RESOURCE
+                        if it.is_resource => {
                             col_e_data.extend_from_slice(&[0u8; 20]);
                             main_indices[ei][ci] = Some(val_count);
                             val_count += 1;
                         }
-                    }
                     _ => {}
                 }
             }

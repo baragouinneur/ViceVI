@@ -437,7 +437,7 @@ pub fn build_synthetic_zdr(name: &str) -> (Vec<u8>, Vec<u8>) {
     virt[0x400..0x408].copy_from_slice(&(VIRT_BASE + 0x420).to_le_bytes());
     virt[0x408..0x40A].copy_from_slice(&1u16.to_le_bytes()); // clusters
     virt[0x40A..0x40C].copy_from_slice(&(tris.len() as u16).to_le_bytes());
-    virt[0x40C..0x410].copy_from_slice(&(((verts.len() as u32) << 8)).to_le_bytes());
+    virt[0x40C..0x410].copy_from_slice(&((verts.len() as u32) << 8).to_le_bytes());
 
     // Index buffer
     virt[0x428..0x42C].copy_from_slice(&(tris.len() as u32).to_le_bytes());

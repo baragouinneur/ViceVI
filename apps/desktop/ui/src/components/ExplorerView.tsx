@@ -7,21 +7,31 @@ import {
   Box,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
+  Copy,
   Download,
+  Edit2,
+  ExternalLink,
   FileQuestion,
   FolderOpen,
+  GitCompareArrows,
+  Hash,
   Image as ImageIcon,
   Layers,
   Lock,
   PackagePlus,
   RefreshCw,
   ShieldCheck,
+  Star,
   Undo2,
+  Upload,
   Volume2,
   X,
 } from "lucide-react";
-import { pickFolderDialog } from "../api/dialogs";
+import { pickFileDialog, pickFolderDialog } from "../api/dialogs";
+import { archiveBookmarkKey, entryBookmarkKey, type BookmarkItem } from "../hooks/useBookmarks";
+import { useI18n } from "../i18n";
 import type {
   ArchiveRow,
   AssetKind,
@@ -40,6 +50,8 @@ import {
   formatBytes,
   storageFormLabel,
 } from "../utils/format";
+import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
+import type { DiffTarget } from "./DiffCompareModal";
 import { InspectorPane } from "./InspectorPane";
 
 export type CategoryFilter = "all" | "textures" | "models" | "audio" | "metadata" | "raw";
@@ -74,6 +86,20 @@ interface ExplorerViewProps {
   editState: ChangeSetState;
   dragActive?: boolean;
   exportSignal?: number;
+  favorites: BookmarkItem[];
+  recents: BookmarkItem[];
+  isFavorite: (key: string) => boolean;
+  onToggleFavorite: (item: Omit<BookmarkItem, "updatedAt">) => void;
+  onRemoveFavorite: (key: string) => void;
+  onOpenBookmark: (item: BookmarkItem) => void;
+  onOpenDiff: (target: DiffTarget) => void;
+  onRevealInOs: (
+    targetKind: "game_dir" | "mods_dir" | "archive" | "staged",
+    archivePath?: string,
+    entryName64Hex?: string,
+    typeId?: number
+  ) => void;
+  onCopyText: (value: string, label: string) => void;
   onExtract: () => void;
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
@@ -207,6 +233,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   editState,
   dragActive = false,
   exportSignal = 0,
+  favorites,
+  recents,
+  isFavorite,
+  onToggleFavorite,
+  onRemoveFavorite,
+  onOpenBookmark,
+  onOpenDiff,
+  onRevealInOs,
+  onCopyText,
   onExtract,
   onRenameLabel,
   onStageTextEdit,
@@ -226,6 +261,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onOpenModManager,
   onReindex,
 }) => {
+  const { t } = useI18n();
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [drawerOpen, setDrawerOpen] = useState(true);
@@ -236,6 +272,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [modOutDir, setModOutDir] = useState(`${profile.game_dir}/mods/exported-mod`);
   const [autoInstall, setAutoInstall] = useState(true);
   const [exportBusy, setExportBusy] = useState(false);
+  const [renameSignal, setRenameSignal] = useState(0);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
 
   // Virtualizer scroll metrics
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -322,6 +360,200 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     );
   };
 
+  const openArchiveContextMenu = (e: React.MouseEvent, archive: ArchiveRow) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const key = archiveBookmarkKey(archive.virtual_path);
+    const pinned = isFavorite(key);
+    const label = archive.virtual_path.split("/").pop() || archive.virtual_path;
+    const items: ContextMenuEntry[] = [
+      {
+        id: "fav-arch",
+        label: pinned ? t("ctx.unpinFavorite") : t("ctx.pinFavorite"),
+        icon: <Star size={13} color={pinned ? "var(--accent)" : undefined} />,
+        accent: !pinned,
+        onClick: () =>
+          onToggleFavorite({
+            key,
+            kind: "archive",
+            label,
+            archivePath: archive.virtual_path,
+          }),
+      },
+      {
+        id: "copy-arch-path",
+        label: t("ctx.copyArchivePath"),
+        icon: <Copy size={13} />,
+        onClick: () => onCopyText(archive.virtual_path, "Archive path"),
+      },
+      { id: "sep-arch-1", separator: true },
+      {
+        id: "reindex-arch",
+        label: t("ctx.reindexArchive"),
+        icon: <RefreshCw size={13} />,
+        shortcut: "F5",
+        onClick: onReindex,
+      },
+      {
+        id: "reveal-arch",
+        label: t("ctx.revealArchive"),
+        icon: <ExternalLink size={13} />,
+        onClick: () => onRevealInOs("archive", archive.virtual_path),
+      },
+    ];
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const openEntryContextMenu = (e: React.MouseEvent, entry: EntryRow) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selectedEntryIds.has(entry.id)) {
+      onSelectEntry(entry, { visible: visibleEntries });
+    }
+    const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
+    const favKey = entryBookmarkKey(entry.archive_path, entry.name64_hex);
+    const pinned = isFavorite(favKey);
+    const multiCount = selectedEntryIds.has(entry.id) ? selectedVisibleEntries.length : 1;
+    const canQuickReplace =
+      entry.asset_kind === "texture_dict" ||
+      entry.asset_kind === "texture_store" ||
+      entry.asset_kind === "audio_awc" ||
+      entry.asset_kind === "unknown";
+
+    const items: ContextMenuEntry[] = [
+      multiCount > 1
+        ? {
+            id: "batch-extract",
+            label: `${t("ctx.extractSelected")} (${multiCount})`,
+            icon: <Download size={13} />,
+            accent: true,
+            onClick: () => onBatchExtract(selectedVisibleEntries),
+          }
+        : {
+            id: "extract-one",
+            label: t("ctx.extractEntry"),
+            icon: <Download size={13} />,
+            accent: true,
+            onClick: onExtract,
+          },
+      ...(canQuickReplace
+        ? [
+            {
+              id: "replace-sandbox",
+              label: t("ctx.replaceSandbox"),
+              icon: <Upload size={13} />,
+              onClick: async () => {
+                if (entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store") {
+                  const chosen = await pickFileDialog("Select replacement texture (.dds / .png)", [
+                    { name: "Textures", extensions: ["dds", "png"] },
+                  ]);
+                  if (chosen) await onReplaceTexture(0, chosen, false);
+                } else if (entry.asset_kind === "audio_awc") {
+                  const chosen = await pickFileDialog("Select replacement WAV audio (.wav)", [
+                    { name: "WAV Audio", extensions: ["wav"] },
+                  ]);
+                  if (chosen) await onReplaceAudioWav(0, chosen);
+                } else {
+                  const chosen = await pickFileDialog("Select replacement binary file", [
+                    { name: "Binary Files", extensions: ["bin", "dat"] },
+                  ]);
+                  if (chosen) await onReplaceRawBin(chosen);
+                }
+              },
+            },
+          ]
+        : []),
+      ...(isStaged
+        ? [
+            {
+              id: "compare-diff",
+              label: t("ctx.compareStaged"),
+              icon: <GitCompareArrows size={13} />,
+              accent: true,
+              onClick: () =>
+                onOpenDiff({
+                  archivePath: entry.archive_path,
+                  entryPath: entry.display_name,
+                  entryName64Hex: entry.name64_hex,
+                  typeId: entry.type_id,
+                }),
+            },
+          ]
+        : []),
+      { id: "sep-1", separator: true },
+      {
+        id: "copy-name",
+        label: t("ctx.copyName"),
+        icon: <Copy size={13} />,
+        onClick: () => onCopyText(entry.display_name, "File name"),
+      },
+      {
+        id: "copy-vpath",
+        label: t("ctx.copyVirtualPath"),
+        icon: <Copy size={13} />,
+        onClick: () => onCopyText(`${entry.archive_path}::${entry.display_name}`, "Virtual path"),
+      },
+      {
+        id: "copy-murmur3",
+        label: t("ctx.copyMurmur3"),
+        icon: <Hash size={13} />,
+        onClick: () => onCopyText(entry.name64_hex, "Murmur3-64"),
+      },
+      ...(entry.joaat_hex
+        ? [
+            {
+              id: "copy-joaat",
+              label: t("ctx.copyJoaat"),
+              icon: <Hash size={13} />,
+              onClick: () => entry.joaat_hex && onCopyText(entry.joaat_hex, "JOAAT-32"),
+            },
+          ]
+        : []),
+      { id: "sep-2", separator: true },
+      {
+        id: "rename-label",
+        label: t("ctx.renameLabel"),
+        icon: <Edit2 size={13} />,
+        onClick: () => {
+          onSelectEntry(entry, { visible: visibleEntries });
+          setRenameSignal((n) => n + 1);
+        },
+      },
+      {
+        id: "pin-fav",
+        label: pinned ? t("ctx.unpinFavorite") : t("ctx.pinFavorite"),
+        icon: <Star size={13} color={pinned ? "var(--accent)" : undefined} />,
+        onClick: () =>
+          onToggleFavorite({
+            key: favKey,
+            kind: "entry",
+            label: entry.display_name,
+            archivePath: entry.archive_path,
+            entryName64Hex: entry.name64_hex,
+            typeId: entry.type_id,
+          }),
+      },
+      { id: "sep-3", separator: true },
+      ...(isStaged
+        ? [
+            {
+              id: "reveal-staged",
+              label: t("ctx.revealStaged"),
+              icon: <ExternalLink size={13} />,
+              onClick: () => onRevealInOs("staged", entry.archive_path, entry.name64_hex, entry.type_id),
+            },
+          ]
+        : []),
+      {
+        id: "reveal-archive",
+        label: t("ctx.revealArchive"),
+        icon: <ExternalLink size={13} />,
+        onClick: () => onRevealInOs("archive", entry.archive_path),
+      },
+    ];
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
   const renderTree = (nodes: ArchiveTreeNode[]): React.ReactNode =>
     nodes.map((node) => {
       const hasChildren = node.children.length > 0;
@@ -341,6 +573,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               } else if (hasChildren) {
                 setCollapsedDirs((p) => ({ ...p, [node.key]: !p[node.key] }));
               }
+            }}
+            onContextMenu={(e) => {
+              if (node.archive) openArchiveContextMenu(e, node.archive);
             }}
             title={node.archive?.error_message ?? node.key}
           >
@@ -421,7 +656,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           <div className="sandbox-banner-left">
             <ShieldCheck size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
             <span>
-              <strong style={{ color: "var(--accent)" }}>Edit Mode Active</strong> — Originals untouched. Mirrored writes go to{" "}
+              <strong style={{ color: "var(--accent)" }}>{t("explorer.editModeActive")}</strong> — {t("explorer.editBannerDesc")}{" "}
               <span
                 className="sandbox-banner-path"
                 style={{
@@ -443,7 +678,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               onClick={() => setDrawerOpen((v) => !v)}
               style={{ cursor: "pointer", padding: "3px 9px" }}
             >
-              {editState.changes.length} staged {editState.changes.length === 1 ? "change" : "changes"}
+              {editState.changes.length}{" "}
+              {editState.changes.length === 1 ? t("explorer.stagedChange") : t("explorer.stagedChanges")}
             </button>
             <button
               type="button"
@@ -452,7 +688,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               onClick={() => setExportOpen(true)}
             >
               <PackagePlus size={12} />
-              <span>Export mod.toml</span>
+              <span>{t("explorer.exportModToml")}</span>
             </button>
           </div>
         </div>
@@ -464,16 +700,16 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           <div className="pane-sidebar-scroll">
             <section className="sidebar-section">
               <div className="sidebar-section-header">
-                <span>Asset Filter</span>
+                <span>{t("explorer.assetFilter")}</span>
               </div>
               <div className="asset-filter-grid" role="group" aria-label="Asset kind filter">
                 {(
                   [
-                    ["all", "All"],
-                    ["textures", "Textures"],
-                    ["models", "Models"],
-                    ["audio", "Audio"],
-                    ["metadata", "Metadata"],
+                    ["all", t("explorer.filterAll")],
+                    ["textures", t("explorer.filterTextures")],
+                    ["models", t("explorer.filterModels")],
+                    ["audio", t("explorer.filterAudio")],
+                    ["metadata", t("explorer.filterMetadata")],
                   ] as const
                 ).map(([id, label]) => (
                   <button
@@ -490,23 +726,80 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   type="button"
                   className="asset-filter-btn"
                   onClick={onOpenModManager}
-                  title="Open Mod Manager"
+                  title={t("menu.modManager")}
                 >
-                  Mods
+                  {t("explorer.filterMods")}
                 </button>
               </div>
             </section>
 
+            {favorites.length > 0 && (
+              <section className="sidebar-section">
+                <div className="sidebar-section-header">
+                  <span>{t("explorer.favorites")}</span>
+                  <span className="mono tabular">{favorites.length}</span>
+                </div>
+                {favorites.map((fav) => (
+                  <div className="bookmark-row" key={fav.key}>
+                    <button
+                      type="button"
+                      className="sidebar-item"
+                      style={{ flex: 1, minWidth: 0 }}
+                      onClick={() => onOpenBookmark(fav)}
+                      title={fav.archivePath}
+                    >
+                      <span className="sidebar-item-main">
+                        <Star size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                        <span className="truncate">{fav.label}</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bookmark-remove-btn"
+                      onClick={() => onRemoveFavorite(fav.key)}
+                      title={t("ctx.unpinFavorite")}
+                      aria-label={t("ctx.unpinFavorite")}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {recents.length > 0 && (
+              <section className="sidebar-section">
+                <div className="sidebar-section-header">
+                  <span>{t("explorer.recent")}</span>
+                  <span className="mono tabular">{recents.length}</span>
+                </div>
+                {recents.slice(0, 4).map((rec) => (
+                  <button
+                    key={rec.key}
+                    type="button"
+                    className="sidebar-item"
+                    onClick={() => onOpenBookmark(rec)}
+                    title={rec.archivePath}
+                  >
+                    <span className="sidebar-item-main">
+                      <Clock size={12} color="var(--subtle)" style={{ flexShrink: 0 }} />
+                      <span className="truncate">{rec.label}</span>
+                    </span>
+                  </button>
+                ))}
+              </section>
+            )}
+
             <section className="sidebar-section">
               <div className="sidebar-section-header">
-                <span>VFS Archives</span>
+                <span>{t("explorer.vfsArchives")}</span>
                 <span className="mono tabular">{archives.length} RPF</span>
               </div>
               {tree.length > 0 ? (
                 renderTree(tree)
               ) : (
                 <div style={{ padding: "8px", fontSize: 12, color: "var(--subtle)" }}>
-                  No indexed archives yet.
+                  {t("explorer.noIndexedArchives")}
                 </div>
               )}
             </section>
@@ -515,14 +808,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           <div className="pane-sidebar-footer">
             <div className="sidebar-summary-card">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span style={{ color: "var(--muted)" }}>Archives Mounted</span>
+                <span style={{ color: "var(--muted)" }}>{t("explorer.archivesMounted")}</span>
                 <span className="mono tabular" style={{ color: "var(--text)", fontWeight: 600 }}>
                   {archives.length}
                 </span>
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{ color: "var(--muted)" }}>
-                  {editMode ? "Staged Changes" : "Indexed Entries"}
+                  {editMode ? t("explorer.stagedChangesLabel") : t("explorer.indexedEntries")}
                 </span>
                 <span className="mono tabular" style={{ color: "var(--accent)", fontWeight: 600 }}>
                   {editMode
@@ -539,14 +832,18 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           <div className="pane-center-header">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600, letterSpacing: "-0.01em" }} className="truncate">
-                {searchResult ? "Global Search Results" : activeArchive ? activeArchive.virtual_path.split("/").pop() : "Select an Archive"}
+                {searchResult
+                  ? t("explorer.globalSearchResults")
+                  : activeArchive
+                    ? activeArchive.virtual_path.split("/").pop()
+                    : t("explorer.selectArchive")}
               </h1>
               <span className="pill pill-neutral pill-mono">
                 {searchResult
                   ? `${visibleEntries.length} results`
                   : totalInArchive > entries.length
-                    ? `${visibleEntries.length} / ${totalInArchive} entries`
-                    : `${visibleEntries.length} ${visibleEntries.length === 1 ? "entry" : "entries"}`}
+                    ? `${visibleEntries.length} / ${totalInArchive}`
+                    : `${visibleEntries.length}`}
               </span>
               {activeArchive && !searchResult && (
                 <span
@@ -571,13 +868,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     {activeArchive.status !== "ok"
                       ? activeArchive.status
                       : editMode
-                        ? "Overlay Mounted"
-                        : "Mounted"}
+                        ? t("explorer.overlayMounted")
+                        : t("explorer.mounted")}
                   </span>
                 </span>
               )}
               {searchResult?.used_fuzzy_fallback && (
-                <span className="pill pill-amber">Fuzzy match</span>
+                <span className="pill pill-amber">Fuzzy</span>
               )}
             </div>
 
@@ -589,16 +886,18 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   onClick={() => onBatchExtract(selectedVisibleEntries)}
                 >
                   <Download size={12} />
-                  <span>Extract Selected ({selectedVisibleEntries.length})</span>
+                  <span>
+                    {t("explorer.extractSelected")} ({selectedVisibleEntries.length})
+                  </span>
                 </button>
               )}
               {searchResult && (
                 <button type="button" className="btn btn-secondary btn-sm" onClick={onClearSearch}>
-                  <X size={12} /> Clear
+                  <X size={12} /> {t("explorer.clear")}
                 </button>
               )}
               <button type="button" className="btn btn-secondary btn-sm" onClick={onReindex}>
-                <RefreshCw size={12} /> Reindex
+                <RefreshCw size={12} /> {t("explorer.reindex")}
               </button>
             </div>
           </div>
@@ -622,8 +921,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             {visibleEntries.length === 0 ? (
               <div className="empty-state" style={{ marginTop: 40 }}>
                 <Archive size={26} color="var(--subtle)" />
-                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>No entries match</span>
-                <span style={{ fontSize: 12 }}>Select another archive or clear your category/search filters.</span>
+                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>{t("explorer.noEntriesMatch")}</span>
+                <span style={{ fontSize: 12 }}>{t("explorer.noEntriesHint")}</span>
               </div>
             ) : viewMode === "list" ? (
               <>
@@ -639,12 +938,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           onChange={() => onToggleSelectAll(visibleEntries)}
                         />
                       </th>
-                      <th>{renderSortButton("name", "Name")}</th>
-                      <th>{renderSortButton("kind", "Kind")}</th>
-                      <th>{renderSortButton("coverage", "Coverage")}</th>
-                      <th>{renderSortButton("storage", "Storage")}</th>
-                      <th className="right">{renderSortButton("size", "Size")}</th>
-                      <th>Source</th>
+                      <th>{renderSortButton("name", t("explorer.colName"))}</th>
+                      <th>{renderSortButton("kind", t("explorer.colKind"))}</th>
+                      <th>{renderSortButton("coverage", t("explorer.colCoverage"))}</th>
+                      <th>{renderSortButton("storage", t("explorer.colStorage"))}</th>
+                      <th className="right">{renderSortButton("size", t("explorer.colSize"))}</th>
+                      <th>{t("explorer.colSource")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -677,6 +976,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                               visible: visibleEntries,
                             })
                           }
+                          onContextMenu={(e) => openEntryContextMenu(e, entry)}
                         >
                           <td
                             style={{ width: 28, paddingRight: 0 }}
@@ -747,8 +1047,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       onClick={onLoadMore}
                     >
                       {loadingMore
-                        ? "Loading more entries…"
-                        : `Load more entries (${entries.length} of ${totalInArchive})`}
+                        ? "…"
+                        : `${t("explorer.loadMore")} (${entries.length} / ${totalInArchive})`}
                     </button>
                   </div>
                 )}
@@ -769,6 +1069,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           visible: visibleEntries,
                         })
                       }
+                      onContextMenu={(e) => openEntryContextMenu(e, entry)}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
                         <EntryIcon kind={entry.asset_kind} />
@@ -795,9 +1096,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               <div className="staged-drawer-header">
                 <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                   <Layers size={14} color="var(--accent)" />
-                  <strong style={{ fontSize: 12.5 }}>Staged Changeset Drawer</strong>
+                  <strong style={{ fontSize: 12.5 }}>{t("explorer.stagedDrawer")}</strong>
                   <span className="pill pill-neutral pill-mono" style={{ color: "var(--accent)" }}>
-                    {editState.changes.length} {editState.changes.length === 1 ? "file" : "files"}
+                    {editState.changes.length}
                   </span>
                 </div>
 
@@ -808,7 +1109,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     disabled={editState.changes.length === 0}
                     onClick={onRevertAll}
                   >
-                    <Undo2 size={12} /> Revert All
+                    <Undo2 size={12} /> {t("explorer.revertAll")}
                   </button>
                   <button
                     type="button"
@@ -816,14 +1117,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     disabled={editState.changes.length === 0}
                     onClick={() => setExportOpen(true)}
                   >
-                    <PackagePlus size={12} /> Export Mod Package
+                    <PackagePlus size={12} /> {t("explorer.exportModPackage")}
                   </button>
                 </div>
               </div>
 
               {editState.changes.length === 0 ? (
                 <div style={{ padding: "14px 16px", fontSize: 12, color: "var(--muted)" }}>
-                  No staged edits yet. Replace a texture (PNG/DDS), audio stream (WAV), raw file (.bin), or XML/JSON/GXT entry in the Inspector.
+                  {t("explorer.noStagedChanges")}
                 </div>
               ) : (
                 <ul className="staged-list">
@@ -840,13 +1141,29 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           </span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-danger-ghost btn-sm"
-                        onClick={() => onRevertChange(ch.archive_rel_path, ch.id)}
-                      >
-                        <Undo2 size={12} /> Revert
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() =>
+                            onOpenDiff({
+                              archivePath: ch.archive_rel_path,
+                              entryPath: ch.entry_path,
+                              entryName64Hex: ch.entry_name64_hex,
+                              typeId: ch.type_id,
+                            })
+                          }
+                        >
+                          <GitCompareArrows size={12} /> {t("explorer.compare")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={() => onRevertChange(ch.archive_rel_path, ch.id)}
+                        >
+                          <Undo2 size={12} /> {t("explorer.revert")}
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -862,8 +1179,24 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             preview={preview}
             loading={previewLoading}
             editMode={editMode}
+            isStaged={
+              !!selectedEntry &&
+              stagedKeys.has(`${selectedEntry.archive_path}::${selectedEntry.name64_hex}`)
+            }
             dragActive={dragActive}
+            renameSignal={renameSignal}
             onExtract={onExtract}
+            onOpenDiff={
+              selectedEntry
+                ? () =>
+                    onOpenDiff({
+                      archivePath: selectedEntry.archive_path,
+                      entryPath: selectedEntry.display_name,
+                      entryName64Hex: selectedEntry.name64_hex,
+                      typeId: selectedEntry.type_id,
+                    })
+                : undefined
+            }
             onRenameLabel={onRenameLabel}
             onStageTextEdit={onStageTextEdit}
             onExportTextureDds={onExportTextureDds}
@@ -880,6 +1213,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           />
         )}
       </div>
+
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={ctxMenu.items}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
 
       {exportOpen && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Export staged changes as mod">
@@ -922,7 +1264,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       if (chosen) setModOutDir(chosen);
                     }}
                   >
-                    Browse
+                    {t("settings.browse")}
                   </button>
                 </div>
               </div>
@@ -932,9 +1274,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </label>
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn btn-secondary" onClick={() => setExportOpen(false)}>Cancel</button>
+              <button type="button" className="btn btn-secondary" onClick={() => setExportOpen(false)}>{t("settings.cancel")}</button>
               <button type="submit" className="btn btn-primary" disabled={exportBusy || !modName.trim()}>
-                <PackagePlus size={13} /> Export Package
+                <PackagePlus size={13} /> {t("explorer.exportModPackage")}
               </button>
             </div>
           </form>

@@ -457,7 +457,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> AssetResult<(Vec<u8>, u32, u32)> {
         ColorType::Rgba => slice.to_vec(),
         ColorType::Rgb => {
             let mut out = Vec::with_capacity(rgba_len);
-            for px in slice.chunks_exact(3) {
+            for px in slice.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
@@ -471,7 +471,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> AssetResult<(Vec<u8>, u32, u32)> {
         }
         ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(rgba_len);
-            for px in slice.chunks_exact(2) {
+            for px in slice.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
@@ -539,7 +539,7 @@ pub fn encode_png_channel(rgba: &[u8], w: u32, h: u32, view: ChannelView) -> Ass
         return encode_png_rgba(rgba, w, h);
     }
     let mut filtered = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let v = match view {
             ChannelView::R => px[0],
             ChannelView::G => px[1],
@@ -563,13 +563,13 @@ pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<
         27..=32 => Ok(rgba.to_vec()),
         87..=93 => {
             let mut out = Vec::with_capacity(npx * 4);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
             Ok(out)
         }
-        61 => Ok(rgba.chunks_exact(4).map(|p| p[0]).collect()),
-        65 => Ok(rgba.chunks_exact(4).map(|p| p[3]).collect()),
+        61 => Ok(rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect()),
+        65 => Ok(rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
         70..=72 => Ok(encode_bc1(rgba, w as usize, h as usize)),
         76..=78 => Ok(encode_bc3(rgba, w as usize, h as usize)),
         other => Err(AssetError::WriteRefused(format!(

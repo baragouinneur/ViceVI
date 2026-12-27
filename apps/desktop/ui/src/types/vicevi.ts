@@ -324,6 +324,16 @@ export type UpdateCheckStatus =
   | "not_found"
   | "error";
 
+export type InstallMode =
+  | "windows_nsis"
+  | "windows_msi"
+  | "windows_portable"
+  | "linux_app_image"
+  | "linux_deb"
+  | "linux_portable"
+  | "macos_app"
+  | "macos_portable";
+
 export interface UpdateCheckResult {
   current_version: string;
   latest_version: string | null;
@@ -339,6 +349,8 @@ export interface UpdateCheckResult {
   checksums_url: string | null;
   is_official_repo: boolean;
   checked_repo: string | null;
+  install_mode: InstallMode;
+  auto_apply_supported: boolean;
 }
 
 export interface VerifiedUpdateDownload {
@@ -346,6 +358,41 @@ export interface VerifiedUpdateDownload {
   file_name: string;
   sha256: string;
   bytes_written: number;
+}
+
+export interface PendingUpdate {
+  version: string;
+  current_version: string;
+  file_path: string;
+  file_name: string;
+  sha256: string;
+  bytes_written: number;
+  install_mode: InstallMode;
+  auto_apply_supported: boolean;
+  release_notes: string | null;
+  release_url: string | null;
+  downloaded_at: string;
+}
+
+export type AutoUpdateStatus =
+  | "ready"
+  | "up_to_date"
+  | "not_official_build"
+  | "no_asset"
+  | "busy"
+  | "error";
+
+export interface AutoUpdateOutcome {
+  status: AutoUpdateStatus;
+  message: string;
+  install_mode: InstallMode;
+  pending: PendingUpdate | null;
+}
+
+export interface ApplyUpdateResult {
+  restarting: boolean;
+  action: string;
+  message: string;
 }
 
 export type AppView = "onboarding" | "explorer" | "mods";

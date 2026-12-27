@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Download, Edit2, Check, X, Layers, Box } from "lucide-react";
+import { Download, Edit2, Check, X, Layers, Box, GitCompareArrows } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { AssetPreview, EntryRow, ExportedAudioStream } from "../types/vicevi";
 import {
   assetKindLabel,
@@ -20,8 +21,11 @@ interface InspectorPaneProps {
   preview: AssetPreview | null;
   loading: boolean;
   editMode: boolean;
+  isStaged?: boolean;
   dragActive?: boolean;
+  renameSignal?: number;
   onExtract: () => void;
+  onOpenDiff?: () => void;
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
   onExportTextureDds: (textureIndex: number) => Promise<void>;
@@ -46,8 +50,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   preview,
   loading,
   editMode,
+  isStaged = false,
   dragActive = false,
+  renameSignal = 0,
   onExtract,
+  onOpenDiff,
   onRenameLabel,
   onStageTextEdit,
   onExportTextureDds,
@@ -62,6 +69,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onOpenExpandedModel,
   onOpenModManager,
 }) => {
+  const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
 
@@ -70,14 +78,21 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
     setLabelDraft(entry?.display_name ?? "");
   }, [entry?.name64_hex, entry?.display_name]);
 
+  useEffect(() => {
+    if (renameSignal > 0 && entry) {
+      setLabelDraft(entry.display_name);
+      setRenaming(true);
+    }
+  }, [renameSignal, entry]);
+
   if (!entry) {
     return (
       <aside className="pane-right" aria-label="Asset Inspector">
         <div className="pane-right-scroll">
           <div className="empty-state" style={{ marginTop: 40 }}>
             <Box size={28} color="var(--subtle)" />
-            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>No Entry Selected</span>
-            <span style={{ fontSize: 12 }}>Select a file from the archive table to inspect its contents, hashes, or 3D/texture preview.</span>
+            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>{t("inspector.selectEntry")}</span>
+            <span style={{ fontSize: 12 }}>{t("inspector.selectHint")}</span>
           </div>
         </div>
       </aside>
@@ -133,7 +148,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                   type="button"
                   className="btn-icon btn-icon-bare"
                   style={{ width: 22, height: 22 }}
-                  title="Assign custom label"
+                  title={t("ctx.renameLabel")}
                   onClick={() => {
                     setLabelDraft(entry.display_name);
                     setRenaming(true);
@@ -151,6 +166,29 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
             {coverageLabel(entry.spec_coverage)}
           </span>
         </div>
+
+        {isStaged && onOpenDiff && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "7px 10px",
+              borderRadius: "var(--radius-md)",
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent-border)",
+            }}
+          >
+            <span className="mono" style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
+              Staged · mods/workspace/
+            </span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenDiff}>
+              <GitCompareArrows size={12} />
+              <span>{t("inspector.compareStaged")}</span>
+            </button>
+          </div>
+        )}
 
         {/* Dynamic Preview Payload */}
         {loading && (
@@ -268,7 +306,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
       <div className="pane-right-footer" style={{ flexDirection: "row", gap: 8 }}>
         <button type="button" className="btn btn-primary" style={{ flex: 1, height: 34 }} onClick={onExtract}>
           <Download size={13} />
-          <span>{preview?.payload.type === "raw" ? "Raw Extract" : "Extract File"}</span>
+          <span>{t("inspector.extractFile")}</span>
         </button>
 
         {preview?.payload.type === "model" ? (
