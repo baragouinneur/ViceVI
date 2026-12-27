@@ -30,6 +30,35 @@ use vicevi_names::ImportStats;
 use vicevi_rpf9::Archive;
 
 const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
+const SANDBOX_MARKER_FILE: &str = ".vicevi-sandbox";
+const MAX_INDEX_NESTED_DEPTH: usize = 16;
+const MAX_LIST_ENTRIES_LIMIT: usize = 5_000;
+const MAX_STAGED_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
+
+fn write_sandbox_marker(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::write(dir.join(SANDBOX_MARKER_FILE), b"vicevi-dev-sandbox\n")
+        .map_err(|e| format!("failed to write sandbox marker: {e}"))
+}
+
+fn safe_reset_sandbox_dir(
+    dir: &std::path::Path,
+    default_sandbox_dir: &std::path::Path,
+) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let has_marker = dir.join(SANDBOX_MARKER_FILE).is_file();
+    let is_default_sandbox = dir.canonicalize().ok() == default_sandbox_dir.canonicalize().ok()
+        || dir == default_sandbox_dir;
+    if !has_marker && !is_default_sandbox {
+        return Err(format!(
+            "Refusing to reset '{}' because it is not marked as a ViceVI dev sandbox (missing {SANDBOX_MARKER_FILE}).",
+            dir.display()
+        ));
+    }
+    std::fs::remove_dir_all(dir).map_err(|e| format!("failed to reset sandbox directory: {e}"))
+}
 
 struct TauriProgressSink {
     app: AppHandle,
@@ -147,6 +176,7 @@ pub fn create_demo_profile(
         PathBuf::from(target_dir.trim())
     };
     generate_synthetic_game_dir(&dir).map_err(|e| e.to_string())?;
+    write_sandbox_marker(&dir)?;
     let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
     let prof = store
         .add_profile(name, dir, Some(PlatformKind::SyntheticDemo))
@@ -162,11 +192,12 @@ pub async fn launch_dev_sandbox(
     reset: Option<bool>,
 ) -> Result<vicevi_index::GameProfile, String> {
     let do_reset = reset.unwrap_or(false);
-    let (dir, existing_id) = {
+    let (dir, default_sandbox_dir, existing_id) = {
         let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        let default_dir = store.root_dir().join("dev-sandbox");
         let resolved_dir = match target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => PathBuf::from(s),
-            None => store.root_dir().join("dev-sandbox"),
+            None => default_dir.clone(),
         };
         let existing = store
             .data
@@ -177,7 +208,7 @@ pub async fn launch_dev_sandbox(
                     || (p.platform == PlatformKind::SyntheticDemo && p.game_dir == resolved_dir)
             })
             .map(|p| p.id.clone());
-        (resolved_dir, existing)
+        (resolved_dir, default_dir, existing)
     };
 
     let needs_gen = do_reset
@@ -186,9 +217,10 @@ pub async fn launch_dev_sandbox(
 
     if needs_gen {
         if do_reset && dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
+            safe_reset_sandbox_dir(&dir, &default_sandbox_dir)?;
         }
         generate_synthetic_game_dir(&dir).map_err(|e| e.to_string())?;
+        write_sandbox_marker(&dir)?;
     }
 
     let (prof, pdir, db_path) = {
@@ -343,7 +375,7 @@ pub async fn start_index(
         names,
         IndexConfig {
             full_reindex,
-            max_nested_depth,
+            max_nested_depth: max_nested_depth.clamp(1, MAX_INDEX_NESTED_DEPTH),
             ..Default::default()
         },
         handle,
@@ -423,8 +455,12 @@ pub fn list_archive_entries(
 ) -> Result<Vec<EntryRow>, String> {
     let (_, _, db_path) = state.profile(&profile_id)?;
     let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
-    db.list_entries_in_archive(&archive_virtual_path, limit, offset)
-        .map_err(|e| e.to_string())
+    db.list_entries_in_archive(
+        &archive_virtual_path,
+        limit.min(MAX_LIST_ENTRIES_LIMIT),
+        offset,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -459,7 +495,8 @@ pub fn preview_entry(
         for seg in segs {
             ttpf_path.push(seg);
         }
-        let store = TtpfStore::open(&ttpf_path)
+        let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+        let store = TtpfStore::open(&contained)
             .map_err(|e| e.to_string())?;
         let texs = store.textures().map_err(|e| e.to_string())?;
         let items: Vec<TexturePreviewItem> = texs
@@ -719,6 +756,22 @@ fn safe_virtual_rel_path(rel: &str) -> Result<Vec<&str>, String> {
     Ok(segs)
 }
 
+fn ensure_within_dir(root: &std::path::Path, candidate: &std::path::Path) -> Result<PathBuf, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve root directory '{}': {e}", root.display()))?;
+    let cand_canon = candidate
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve path '{}': {e}", candidate.display()))?;
+    if !cand_canon.starts_with(&root_canon) {
+        return Err(format!(
+            "Refusing symlink/path escape outside game directory: '{}'",
+            candidate.display()
+        ));
+    }
+    Ok(cand_canon)
+}
+
 fn open_nested_chain(
     game_dir: &std::path::Path,
     virtual_path: &str,
@@ -734,7 +787,8 @@ fn open_nested_chain(
             break;
         }
     }
-    let mut arch = Archive::open_file(&candidate, keys).map_err(|e| e.to_string())?;
+    let contained = ensure_within_dir(game_dir, &candidate)?;
+    let mut arch = Archive::open_file(&contained, keys).map_err(|e| e.to_string())?;
     for seg in &parts[disk_idx..] {
         let h = if let Some(hx) = seg.strip_prefix("0x").or_else(|| seg.strip_prefix("0X")) {
             u64::from_str_radix(hx, 16).unwrap_or_else(|_| vicevi_rpf9::name64(seg))
@@ -826,6 +880,12 @@ pub fn stage_text_edit(
     type_id: u8,
     new_text: String,
 ) -> Result<StagedChange, String> {
+    if new_text.len() > MAX_STAGED_TEXT_BYTES {
+        return Err(format!(
+            "Staged text edit exceeds maximum allowed size ({} MiB).",
+            MAX_STAGED_TEXT_BYTES / (1024 * 1024)
+        ));
+    }
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
@@ -1270,6 +1330,7 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("ViceVI/{current_version}"))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
@@ -1352,7 +1413,62 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         });
     }
 
-    let release: GitHubLatestRelease = match resp.json().await {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_UPDATE_RESPONSE_BYTES as u64 {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: "Release metadata response exceeded safety size limit.".into(),
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: Some(owner_repo),
+            });
+        }
+    }
+
+    let body_bytes = match resp.bytes().await {
+        Ok(b) if b.len() <= MAX_UPDATE_RESPONSE_BYTES => b,
+        Ok(_) => {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: "Release metadata response exceeded safety size limit.".into(),
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: Some(owner_repo),
+            });
+        }
+        Err(e) => {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: format!("Network error reading GitHub release metadata: {e}"),
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: Some(owner_repo),
+            });
+        }
+    };
+
+    let release: GitHubLatestRelease = match serde_json::from_slice(&body_bytes) {
         Ok(r) => r,
         Err(e) => {
             return Ok(UpdateCheckResult {
@@ -1377,9 +1493,13 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
     let asset_pairs: Vec<(String, String)> = release
         .assets
         .iter()
+        .filter(|a| validate_release_url(&a.browser_download_url).is_ok())
         .map(|a| (a.name.clone(), a.browser_download_url.clone()))
         .collect();
     let picked = pick_platform_asset(&asset_pairs);
+    let safe_release_url = release
+        .html_url
+        .filter(|u| validate_release_url(u).is_ok());
     let message = if update_available {
         format!("Update available: v{latest_clean} (installed: v{current_version}).")
     } else {
@@ -1399,20 +1519,49 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         release_name: release.name,
         release_notes: release.body.map(|b| truncate_notes(&b, 600)),
         published_at: release.published_at,
-        release_url: release.html_url,
+        release_url: safe_release_url,
         download_name: picked.as_ref().map(|(n, _)| n.clone()),
         download_url: picked.map(|(_, u)| u),
         checked_repo: Some(owner_repo),
     })
 }
 
+fn validate_release_url(url: &str) -> Result<(), String> {
+    if url.len() > 512 {
+        return Err("Release URL exceeds maximum allowed length.".into());
+    }
+    let Some(rest) = url.strip_prefix("https://github.com/") else {
+        return Err("Only clean https://github.com/ release URLs can be opened.".into());
+    };
+    if url.contains('?')
+        || url.contains('#')
+        || url.contains('\\')
+        || url.contains('@')
+        || url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || !c.is_ascii()
+                || matches!(c, '"' | '\'' | ',' | '&' | ';' | '`' | '<' | '>' | '|' | '$' | '(' | ')')
+        })
+    {
+        return Err("Release URL contains disallowed characters.".into());
+    }
+    let segs: Vec<&str> = rest.split('/').collect();
+    // Require https://github.com/<owner>/<repo>/releases...
+    if segs.len() < 3 || segs[2] != "releases" {
+        return Err("Only GitHub /releases URLs can be opened.".into());
+    }
+    for seg in &segs {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err("Release URL contains invalid path segment.".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn open_release_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://github.com/")
-        || url.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("Only clean https://github.com/ release URLs can be opened.".into());
-    }
+    validate_release_url(&url)?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32")
@@ -1467,6 +1616,38 @@ mod dev_sandbox_tests {
             pf.conflicts
         );
     }
+
+    #[test]
+    fn safe_reset_sandbox_refuses_unmarked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_dir = tmp.path().join("important_user_data");
+        let default_sandbox = tmp.path().join("dev-sandbox");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("precious.txt"), b"keep me").unwrap();
+
+        let err = safe_reset_sandbox_dir(&user_dir, &default_sandbox).unwrap_err();
+        assert!(err.contains(SANDBOX_MARKER_FILE));
+        assert!(user_dir.join("precious.txt").is_file());
+
+        // Marked sandbox directory CAN be reset safely.
+        write_sandbox_marker(&user_dir).unwrap();
+        safe_reset_sandbox_dir(&user_dir, &default_sandbox).unwrap();
+        assert!(!user_dir.exists());
+    }
+
+    #[test]
+    fn ensure_within_dir_blocks_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        let outside = tmp.path().join("secret.txt");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(&outside, b"top-secret").unwrap();
+        let inside = game_dir.join("common.rpf");
+        std::fs::write(&inside, b"ok").unwrap();
+
+        assert!(ensure_within_dir(&game_dir, &inside).is_ok());
+        assert!(ensure_within_dir(&game_dir, &outside).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1485,6 +1666,18 @@ mod update_tests {
         assert!(validate_github_repo("a/b/c").is_err());
         assert!(validate_github_repo("../ViceVI").is_err());
         assert!(validate_github_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn validate_release_url_enforces_strict_github_releases() {
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/tag/v0.1.5").is_ok());
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/download/v0.1.5/ViceVI.exe").is_ok());
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI").is_err());
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/../../evil").is_err());
+        assert!(validate_release_url("https://github.com/o/r/releases/tag/v1?x=1&cmd=calc").is_err());
+        assert!(validate_release_url("https://github.com/o/r/releases/tag/v1\"calc").is_err());
+        assert!(validate_release_url("https://evil.example/baragouinneur/ViceVI/releases/tag/v1").is_err());
+        assert!(validate_release_url("file:///etc/passwd").is_err());
     }
 
     #[test]

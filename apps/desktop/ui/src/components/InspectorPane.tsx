@@ -70,7 +70,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
       ? "pill-green"
       : entry.spec_coverage === "partial"
         ? "pill-amber"
-        : "pill-amber";
+        : "pill-red";
 
   const handleSaveLabel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,7 +85,6 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         {/* Entry Header */}
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--muted)" }}>Inspector</span>
             {renaming ? (
               <form onSubmit={handleSaveLabel} style={{ display: "flex", gap: 4 }}>
                 <input
@@ -95,24 +94,24 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                   onChange={(e) => setLabelDraft(e.target.value)}
                   autoFocus
                 />
-                <button type="submit" className="btn-icon" title="Save custom label">
-                  <Check size={14} color="var(--green)" />
+                <button type="submit" className="btn-icon btn-icon-sm" title="Save custom label">
+                  <Check size={13} color="var(--green)" />
                 </button>
-                <button type="button" className="btn-icon" onClick={() => setRenaming(false)} title="Cancel">
-                  <X size={14} />
+                <button type="button" className="btn-icon btn-icon-sm" onClick={() => setRenaming(false)} title="Cancel">
+                  <X size={13} />
                 </button>
               </form>
             ) : (
               <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                 <h2
                   id="inspector-name"
-                  style={{ margin: 0, fontSize: 14.5, fontWeight: 600, letterSpacing: "-0.01em", wordBreak: "break-all" }}
+                  style={{ margin: 0, fontSize: 14, fontWeight: 600, letterSpacing: "-0.01em", wordBreak: "break-all" }}
                 >
                   {entry.display_name}
                 </h2>
                 <button
                   type="button"
-                  className="btn-icon"
+                  className="btn-icon btn-icon-bare"
                   style={{ width: 22, height: 22 }}
                   title="Assign custom label"
                   onClick={() => {
@@ -124,9 +123,12 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 </button>
               </div>
             )}
+            <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+              {badge} · {formatBytes(entry.decoded_size)}
+            </span>
           </div>
-          <span className="pill pill-neutral pill-mono" id="inspector-ext">
-            {badge}
+          <span className={`pill pill-mono ${coveragePill}`} id="inspector-ext">
+            {coverageLabel(entry.spec_coverage)}
           </span>
         </div>
 
@@ -224,21 +226,21 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
       </div>
 
       {/* Bottom Primary & Contextual Actions */}
-      <div className="pane-right-footer">
-        <button type="button" className="btn btn-primary btn-full" onClick={onExtract}>
-          <Download size={14} />
-          <span>Extract File</span>
+      <div className="pane-right-footer" style={{ flexDirection: "row", gap: 8 }}>
+        <button type="button" className="btn btn-primary" style={{ flex: 1, height: 34 }} onClick={onExtract}>
+          <Download size={13} />
+          <span>{preview?.payload.type === "raw" ? "Raw Extract" : "Extract File"}</span>
         </button>
 
         {preview?.payload.type === "model" ? (
-          <button type="button" className="btn btn-secondary btn-full" onClick={onOpenExpandedModel}>
-            <Box size={14} />
-            <span>Open in 3D Viewer</span>
+          <button type="button" className="btn btn-secondary" style={{ height: 34 }} onClick={onOpenExpandedModel}>
+            <Box size={13} />
+            <span>3D Viewer</span>
           </button>
         ) : (
-          <button type="button" className="btn btn-secondary btn-full" onClick={onOpenModManager}>
-            <Layers size={14} />
-            <span>Open Mod Manager</span>
+          <button type="button" className="btn btn-secondary" style={{ height: 34 }} onClick={onOpenModManager}>
+            <Layers size={13} />
+            <span>Mods</span>
           </button>
         )}
       </div>

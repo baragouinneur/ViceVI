@@ -57,6 +57,7 @@ export function App() {
   const [rightPaneOpen, setRightPaneOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [expandedModelOpen, setExpandedModelOpen] = useState(false);
+  const [installModSignal, setInstallModSignal] = useState(0);
   const [maxNestedDepth, setMaxNestedDepth] = useState(8);
 
   const [progress, setProgress] = useState<IndexProgress | null>(null);
@@ -455,9 +456,77 @@ export function App() {
 
   const activeEditShift = view !== "onboarding" && !!activeProfile && editState.edit_mode_enabled;
 
+  const effectiveView: AppView = view === "onboarding" || !activeProfile ? "onboarding" : view;
+
   return (
     <div className="app-shell" data-edit-mode={activeEditShift ? "true" : "false"}>
-      {view === "onboarding" || !activeProfile ? (
+      <TopToolbar
+        view={effectiveView}
+        onChangeView={(nextView) => {
+          if (nextView === "onboarding" && skipMode) {
+            setPreviewSandboxMode(false);
+            setSkipMode(false);
+            void loadProfilesAndDetect();
+          }
+          setView(nextView);
+        }}
+        profiles={profiles}
+        activeProfile={activeProfile}
+        onSelectProfile={handleOpenProfile}
+        breadcrumbs={breadcrumbs}
+        onNavigateBreadcrumb={(idx) => {
+          if (effectiveView === "explorer" && selectedArchivePath) {
+            const segs = selectedArchivePath.split("/");
+            const startIdx = Math.max(0, segs.length - breadcrumbs.length);
+            const target = segs.slice(0, startIdx + idx + 1).join("/");
+            const match = archives.find((a) => a.virtual_path === target);
+            if (match) navigateArchive(match.virtual_path);
+          }
+        }}
+        canBack={historyIndex > 0}
+        canForward={historyIndex < archiveHistory.length - 1}
+        canUp={!!selectedArchivePath?.includes("/")}
+        onBack={() => {
+          const ni = historyIndex - 1;
+          if (ni >= 0) {
+            setHistoryIndex(ni);
+            setSelectedArchivePath(archiveHistory[ni]);
+            setSearchResult(null);
+          }
+        }}
+        onForward={() => {
+          const ni = historyIndex + 1;
+          if (ni < archiveHistory.length) {
+            setHistoryIndex(ni);
+            setSelectedArchivePath(archiveHistory[ni]);
+            setSearchResult(null);
+          }
+        }}
+        onUp={() => {
+          if (!selectedArchivePath?.includes("/")) return;
+          const parent = selectedArchivePath.split("/").slice(0, -1).join("/");
+          const match = archives.find((a) => a.virtual_path === parent);
+          if (match) navigateArchive(match.virtual_path);
+        }}
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        searchText={searchText}
+        onSearchChange={(val) => {
+          setSearchText(val);
+          if (!val.trim()) setSearchResult(null);
+        }}
+        onSearchSubmit={handleSearchSubmit}
+        onExtract={handleExtract}
+        extractDisabled={effectiveView !== "explorer" || !selectedEntry}
+        onOpenInstallMod={() => setInstallModSignal((n) => n + 1)}
+        editMode={editState.edit_mode_enabled}
+        onToggleEditMode={handleToggleEditMode}
+        rightPaneOpen={rightPaneOpen}
+        onToggleRightPane={() => setRightPaneOpen((v) => !v)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {effectiveView === "onboarding" ? (
         <OnboardingView
           profiles={profiles}
           validations={validations}
@@ -471,170 +540,109 @@ export function App() {
           onSkip={handleSkipOnboarding}
           onRelinkProfile={handleRelinkProfile}
         />
-      ) : (
-        <>
-          <TopToolbar
-            view={view}
-            onChangeView={(nextView) => {
-              if (nextView === "onboarding" && skipMode) {
-                setPreviewSandboxMode(false);
-                setSkipMode(false);
-                void loadProfilesAndDetect();
-              }
-              setView(nextView);
-            }}
-            profiles={profiles}
-            activeProfile={activeProfile}
-            onSelectProfile={handleOpenProfile}
-            breadcrumbs={breadcrumbs}
-            onNavigateBreadcrumb={(idx) => {
-              if (view === "explorer" && selectedArchivePath) {
-                const segs = selectedArchivePath.split("/");
-                const startIdx = Math.max(0, segs.length - breadcrumbs.length);
-                const target = segs.slice(0, startIdx + idx + 1).join("/");
-                const match = archives.find((a) => a.virtual_path === target);
-                if (match) navigateArchive(match.virtual_path);
-              }
-            }}
-            canBack={historyIndex > 0}
-            canForward={historyIndex < archiveHistory.length - 1}
-            canUp={!!selectedArchivePath?.includes("/")}
-            onBack={() => {
-              const ni = historyIndex - 1;
-              if (ni >= 0) {
-                setHistoryIndex(ni);
-                setSelectedArchivePath(archiveHistory[ni]);
-                setSearchResult(null);
-              }
-            }}
-            onForward={() => {
-              const ni = historyIndex + 1;
-              if (ni < archiveHistory.length) {
-                setHistoryIndex(ni);
-                setSelectedArchivePath(archiveHistory[ni]);
-                setSearchResult(null);
-              }
-            }}
-            onUp={() => {
-              if (!selectedArchivePath?.includes("/")) return;
-              const parent = selectedArchivePath.split("/").slice(0, -1).join("/");
-              const match = archives.find((a) => a.virtual_path === parent);
-              if (match) navigateArchive(match.virtual_path);
-            }}
-            viewMode={viewMode}
-            onChangeViewMode={setViewMode}
-            searchText={searchText}
-            onSearchChange={(val) => {
-              setSearchText(val);
-              if (!val.trim()) setSearchResult(null);
-            }}
-            onSearchSubmit={handleSearchSubmit}
-            onExtract={handleExtract}
-            extractDisabled={view !== "explorer" || !selectedEntry}
-            editMode={editState.edit_mode_enabled}
-            onToggleEditMode={handleToggleEditMode}
-            rightPaneOpen={rightPaneOpen}
-            onToggleRightPane={() => setRightPaneOpen((v) => !v)}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
+      ) : effectiveView === "explorer" && activeProfile ? (
+        <ExplorerView
+          profile={activeProfile}
+          archives={archives}
+          selectedArchivePath={selectedArchivePath}
+          onSelectArchive={navigateArchive}
+          entries={entries}
+          searchResult={searchResult}
+          onClearSearch={() => {
+            setSearchText("");
+            setSearchResult(null);
+          }}
+          selectedEntry={selectedEntry}
+          onSelectEntry={setSelectedEntry}
+          preview={preview}
+          previewLoading={previewLoading}
+          viewMode={viewMode}
+          rightPaneOpen={rightPaneOpen}
+          editState={editState}
+          onExtract={handleExtract}
+          onRenameLabel={handleRenameLabel}
+          onStageTextEdit={handleStageTextEdit}
+          onRevertChange={handleRevertChange}
+          onRevertAll={handleRevertAll}
+          onExportAsMod={handleExportAsMod}
+          onPageHex={(offset) => loadPreview(selectedEntry, offset)}
+          onExportAudioStream={(idx) =>
+            viceviApi.exportAudioStream(
+              activeProfile.id,
+              selectedEntry!.archive_path,
+              selectedEntry!.name64_hex,
+              selectedEntry!.type_id,
+              idx
+            )
+          }
+          onOpenExpandedModel={() => setExpandedModelOpen(true)}
+          onOpenModManager={() => setView("mods")}
+          onReindex={() => handleStartIndex(true)}
+        />
+      ) : activeProfile ? (
+        <ModManagerView
+          profile={activeProfile}
+          mods={mods}
+          preflight={preflight}
+          receipts={receipts}
+          searchText={searchText}
+          rightPaneOpen={rightPaneOpen}
+          installSignal={installModSignal}
+          onToggleMod={async (modId, enabled) => {
+            await viceviApi.setModEnabled(activeProfile.id, modId, enabled);
+            setMods(await viceviApi.listMods(activeProfile.id));
+            setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+          }}
+          onReorderMods={async (orderedIds) => {
+            const updated = await viceviApi.reorderMods(activeProfile.id, orderedIds);
+            setMods(updated);
+            setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+          }}
+          onInstallModPackage={async (pkgPath) => {
+            const mod = await viceviApi.installModPackage(activeProfile.id, pkgPath);
+            setMods(await viceviApi.listMods(activeProfile.id));
+            setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+            pushToast("success", `Installed mod: ${mod.name}`);
+          }}
+          onRefreshPreflight={async () => {
+            const pf = await viceviApi.checkDeploy(activeProfile.id);
+            setPreflight(pf);
+            pushToast(pf.ok ? "success" : "warn", pf.ok ? "Pre-flight check passed" : "Pre-flight reported issues");
+          }}
+          onDeploy={async (targetDir, confirmMut) => {
+            const receipt = await viceviApi.deployMods(activeProfile.id, targetDir, confirmMut);
+            setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
+            pushToast("success", `Deployed ${receipt.mods_included.length} mod(s). Snapshot ${receipt.id} saved.`);
+          }}
+          onRollback={async (receiptId) => {
+            await viceviApi.rollbackDeploy(activeProfile.id, receiptId);
+            setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
+            pushToast("success", `Rolled back snapshot ${receiptId}`);
+          }}
+          onOpenExplorer={() => setView("explorer")}
+        />
+      ) : null}
 
-          {view === "explorer" ? (
-            <ExplorerView
-              profile={activeProfile}
-              archives={archives}
-              selectedArchivePath={selectedArchivePath}
-              onSelectArchive={navigateArchive}
-              entries={entries}
-              searchResult={searchResult}
-              onClearSearch={() => {
-                setSearchText("");
-                setSearchResult(null);
-              }}
-              selectedEntry={selectedEntry}
-              onSelectEntry={setSelectedEntry}
-              preview={preview}
-              previewLoading={previewLoading}
-              viewMode={viewMode}
-              rightPaneOpen={rightPaneOpen}
-              editState={editState}
-              onExtract={handleExtract}
-              onRenameLabel={handleRenameLabel}
-              onStageTextEdit={handleStageTextEdit}
-              onRevertChange={handleRevertChange}
-              onRevertAll={handleRevertAll}
-              onExportAsMod={handleExportAsMod}
-              onPageHex={(offset) => loadPreview(selectedEntry, offset)}
-              onExportAudioStream={(idx) =>
-                viceviApi.exportAudioStream(
-                  activeProfile.id,
-                  selectedEntry!.archive_path,
-                  selectedEntry!.name64_hex,
-                  selectedEntry!.type_id,
-                  idx
-                )
-              }
-              onOpenExpandedModel={() => setExpandedModelOpen(true)}
-              onOpenModManager={() => setView("mods")}
-              onReindex={() => handleStartIndex(true)}
-            />
-          ) : (
-            <ModManagerView
-              profile={activeProfile}
-              mods={mods}
-              preflight={preflight}
-              receipts={receipts}
-              searchText={searchText}
-              rightPaneOpen={rightPaneOpen}
-              onToggleMod={async (modId, enabled) => {
-                await viceviApi.setModEnabled(activeProfile.id, modId, enabled);
-                setMods(await viceviApi.listMods(activeProfile.id));
-                setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-              }}
-              onReorderMods={async (orderedIds) => {
-                const updated = await viceviApi.reorderMods(activeProfile.id, orderedIds);
-                setMods(updated);
-                setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-              }}
-              onInstallModPackage={async (pkgPath) => {
-                const mod = await viceviApi.installModPackage(activeProfile.id, pkgPath);
-                setMods(await viceviApi.listMods(activeProfile.id));
-                setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-                pushToast("success", `Installed mod: ${mod.name}`);
-              }}
-              onRefreshPreflight={async () => {
-                const pf = await viceviApi.checkDeploy(activeProfile.id);
-                setPreflight(pf);
-                pushToast(pf.ok ? "success" : "warn", pf.ok ? "Pre-flight check passed" : "Pre-flight reported issues");
-              }}
-              onDeploy={async (targetDir, confirmMut) => {
-                const receipt = await viceviApi.deployMods(activeProfile.id, targetDir, confirmMut);
-                setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
-                pushToast("success", `Deployed ${receipt.mods_included.length} mod(s). Snapshot ${receipt.id} saved.`);
-              }}
-              onRollback={async (receiptId) => {
-                await viceviApi.rollbackDeploy(activeProfile.id, receiptId);
-                setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
-                pushToast("success", `Rolled back snapshot ${receiptId}`);
-              }}
-              onOpenExplorer={() => setView("explorer")}
-            />
-          )}
-
-          <StatusBar
-            activeProfile={activeProfile}
-            progress={progress}
-            onPause={() => viceviApi.pauseIndex(activeProfile.id)}
-            onResume={() => viceviApi.resumeIndex(activeProfile.id)}
-            onCancel={() => viceviApi.cancelIndex(activeProfile.id)}
-            onReindex={() => handleStartIndex(true)}
-            selectedLabel={view === "explorer" ? selectedEntry?.display_name ?? null : `${mods.filter((m) => m.enabled).length} active mods`}
-            selectedSize={view === "explorer" ? selectedEntry?.decoded_size ?? null : null}
-            modeLabel={modeLabel}
-            editMode={editState.edit_mode_enabled}
-            isPreviewMode={previewMode}
-          />
-        </>
-      )}
+      <StatusBar
+        activeProfile={activeProfile}
+        archivesCount={archives.length}
+        progress={effectiveView === "onboarding" ? null : progress}
+        onPause={() => activeProfile && viceviApi.pauseIndex(activeProfile.id)}
+        onResume={() => activeProfile && viceviApi.resumeIndex(activeProfile.id)}
+        onCancel={() => activeProfile && viceviApi.cancelIndex(activeProfile.id)}
+        onReindex={() => activeProfile && handleStartIndex(true)}
+        selectedLabel={
+          effectiveView === "explorer"
+            ? selectedEntry?.display_name ?? null
+            : effectiveView === "mods"
+              ? `${mods.filter((m) => m.enabled).length} active mods`
+              : null
+        }
+        selectedSize={effectiveView === "explorer" ? selectedEntry?.decoded_size ?? null : null}
+        modeLabel={effectiveView === "onboarding" ? "Scan Status" : modeLabel}
+        editMode={activeEditShift}
+        isPreviewMode={previewMode}
+      />
 
       {settingsOpen && activeProfile && (
         <SettingsModal

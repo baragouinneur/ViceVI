@@ -2,14 +2,14 @@ import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
-  Box,
-  FastForward,
   FlaskConical,
   FolderOpen,
+  FolderPlus,
   Gamepad2,
   Monitor,
   Plus,
   RefreshCw,
+  Zap,
 } from "lucide-react";
 import type {
   DetectedInstallation,
@@ -119,89 +119,69 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
   return (
     <>
-      <header className="top-toolbar" style={{ padding: "0 24px" }}>
-        <div className="toolbar-left">
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span className="brand-mark">VI</span>
-            <span className="brand-name">ViceVI</span>
-            <span className="brand-version">v0.1</span>
-          </div>
-        </div>
-        <div className="toolbar-right">
-          <button type="button" className="btn btn-secondary" onClick={onRescan} disabled={busy}>
-            <RefreshCw size={13} color="var(--accent)" />
-            <span>Rescan Drives</span>
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={handleLaunchDevSandbox} disabled={busy}>
-            <FlaskConical size={13} color="var(--accent)" />
-            <span>Dev Sandbox</span>
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={handleSkip} disabled={busy}>
-            <FastForward size={13} />
-            <span>Skip</span>
-          </button>
-        </div>
-      </header>
-
       <main className="onboarding-body">
         <div className="onboarding-container">
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600, letterSpacing: "-0.02em" }}>
-              Select a Game Profile
-            </h1>
-            <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)" }}>
-              Choose a saved or auto-detected Grand Theft Auto VI installation, skip directly into UI Preview, or launch the pre-seeded Dev Sandbox (RPF9).
-            </p>
-          </div>
-
-          {missingProfile && (
-            <div className="alert-banner alert-amber" role="alert">
-              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                <AlertTriangle size={18} color="var(--amber)" style={{ flexShrink: 0 }} />
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "baseline", minWidth: 0 }}>
-                  <span style={{ fontWeight: 500 }}>Missing game folder:</span>
-                  <span className="mono" style={{ color: "var(--amber)", fontSize: 12, wordBreak: "break-all" }}>
-                    {missingProfile.game_dir}
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => {
-                  setRelinkTarget(missingProfile);
-                  setRelinkPath(missingProfile.game_dir);
-                }}
-              >
-                <FolderOpen size={13} color="var(--amber)" />
-                <span>Relink Folder</span>
-              </button>
-            </div>
-          )}
-
           <div className="onboarding-grid">
-            {/* Left: Profiles & Auto-Detected Installs */}
-            <section className="card" aria-labelledby="profiles-heading">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <h2 id="profiles-heading" style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
-                    Saved &amp; Auto-Detected Installs
-                  </h2>
-                  <span className="pill pill-neutral pill-mono">{profiles.length}</span>
+            {/* Left Column: Detected & Saved Installations (Screen 01) */}
+            <section style={{ display: "flex", flexDirection: "column", gap: 14 }} aria-labelledby="profiles-heading">
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <h1 id="profiles-heading" style={{ margin: 0, fontSize: 21, fontWeight: 700, letterSpacing: "-0.02em" }}>
+                    Detected &amp; Saved Installations
+                  </h1>
+                  <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
+                    Select a RAGE 9 game archive profile to mount into the virtual filesystem.
+                  </p>
                 </div>
-                <span style={{ fontSize: 12, color: "var(--muted)" }}>RPF9 Verified</span>
+                <button type="button" className="btn btn-secondary" onClick={onRescan} disabled={busy}>
+                  <RefreshCw size={13} />
+                  <span>Rescan</span>
+                </button>
               </div>
+
+              {missingProfile && (
+                <div className="alert-banner alert-amber" role="alert">
+                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                    <AlertTriangle size={16} color="var(--amber)" style={{ flexShrink: 0 }} />
+                    <span style={{ fontSize: 12, color: "var(--amber)" }} className="truncate">
+                      1 saved installation directory was moved or is unreachable:{" "}
+                      <span className="mono">{missingProfile.game_dir}</span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ borderColor: "var(--amber-border)", color: "var(--amber)", background: "rgba(255,214,10,0.08)" }}
+                    onClick={() => {
+                      setRelinkTarget(missingProfile);
+                      setRelinkPath(missingProfile.game_dir);
+                    }}
+                  >
+                    <FolderOpen size={12} />
+                    <span>Relink Folder</span>
+                  </button>
+                </div>
+              )}
 
               {profiles.length === 0 ? (
-                <div className="empty-state" style={{ padding: "28px 16px" }}>
-                  <p style={{ margin: 0 }}>No profiles yet. Add a folder on the right or launch the synthetic demo.</p>
+                <div className="card">
+                  <div className="empty-state" style={{ padding: "28px 16px" }}>
+                    <p style={{ margin: 0 }}>No profiles yet. Add a folder on the right or launch the Dev Sandbox.</p>
+                  </div>
                 </div>
               ) : (
                 <div role="radiogroup" aria-label="Game profiles" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {profiles.map((prof) => {
                     const v = validations[prof.id];
                     const isReady = !v || v.status === "valid";
+                    const isDemo = prof.platform === "synthetic_demo";
                     const isSelected = effectiveSelected?.id === prof.id;
+                    const keySource = prof.external_tables_path
+                      ? "keys.bin"
+                      : isDemo
+                        ? "built-in"
+                        : "runtime-exe";
+
                     return (
                       <button
                         key={prof.id}
@@ -212,30 +192,38 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                         onClick={() => setSelectedId(prof.id)}
                         onDoubleClick={() => onOpenProfile(prof.id)}
                       >
-                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
                             <span className="profile-icon-box">
                               <PlatformIcon platform={prof.platform} />
                             </span>
-                            <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text)" }}>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                              <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text)" }} className="truncate">
                                 {prof.name}
                               </span>
-                              <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                                {platformLabel(prof.platform)}
-                                {prof.external_tables_path ? " · External keys" : " · Runtime PE64 scanner"}
+                              <span className="mono truncate" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                {prof.game_dir}
                               </span>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                                <span className={`pill pill-mono ${isReady ? "pill-green" : "pill-amber"}`}>
+                                  <span className={`status-dot ${isReady ? "dot-green" : "dot-amber"}`} style={{ width: 6, height: 6 }} />
+                                  <span>
+                                    {isReady
+                                      ? `${isDemo ? "Demo" : "Valid"} · ${v ? v.rpf_count : 0} RPF9`
+                                      : v.status === "missing_executable"
+                                        ? "No Exe"
+                                        : "Moved / Missing"}
+                                  </span>
+                                </span>
+                                <span className={`pill pill-mono ${isDemo ? "pill-purple" : "pill-neutral"}`}>
+                                  {keySource}
+                                </span>
+                              </div>
                             </div>
                           </div>
-                          <span className={`pill ${isReady ? "pill-green" : "pill-amber"}`}>
-                            <span className={`status-dot ${isReady ? "dot-green" : "dot-amber"}`} />
-                            <span>{isReady ? "Ready" : v.status === "missing_executable" ? "No Exe" : "Moved"}</span>
-                          </span>
-                        </div>
-                        <div className="profile-card-footer">
-                          <span className="truncate">{prof.game_dir}</span>
-                          <span className="tabular" style={{ flexShrink: 0, color: isReady ? "var(--text)" : "var(--muted)" }}>
-                            {v ? `${v.rpf_count} RPF9` : "Pending"}
+
+                          <span className="profile-radio-ring" aria-hidden="true">
+                            {isSelected && <span className="profile-radio-dot" />}
                           </span>
                         </div>
                       </button>
@@ -245,7 +233,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               )}
 
               {detected.length > 0 && (
-                <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 4 }}>
                   <span style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 500 }}>
                     Newly Detected Locations ({detected.length})
                   </span>
@@ -257,10 +245,10 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                         alignItems: "center",
                         justifyContent: "space-between",
                         gap: 8,
-                        padding: "6px 10px",
-                        borderRadius: "var(--radius-md)",
-                        background: "var(--bg)",
-                        border: "1px solid var(--border-subtle)",
+                        padding: "7px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--surface)",
+                        border: "1px solid var(--border)",
                         fontSize: 11.5,
                       }}
                     >
@@ -277,32 +265,54 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                 </div>
               )}
 
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, paddingTop: 4 }}>
-                <span style={{ fontSize: 12, color: "var(--muted)" }} className="truncate">
-                  {effectiveSelected ? `Selected: ${effectiveSelected.name}` : "No profile selected"}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, paddingTop: 6 }}>
+                <span className="mono truncate" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {effectiveSelected ? `Active: ${effectiveSelected.name}` : "No profile selected"}
                 </span>
                 <button
                   type="button"
                   className="btn btn-primary"
+                  style={{ height: 34, padding: "0 16px" }}
                   disabled={!effectiveSelected || busy}
                   onClick={() => effectiveSelected && onOpenProfile(effectiveSelected.id)}
                 >
                   <span>Open Explorer</span>
-                  <ArrowRight size={15} />
+                  <ArrowRight size={14} />
                 </button>
               </div>
             </section>
 
-            {/* Right Stack: Add Manually + Synthetic Demo Workspace */}
+            {/* Right Stack: Add Custom Installation + Quick Start Without Game Files (Screen 01) */}
             <div className="onboarding-stack">
               <form className="card" onSubmit={handleManualAdd} aria-labelledby="manual-heading">
-                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  <h2 id="manual-heading" style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
-                    Add Folder Manually
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <h2 id="manual-heading" style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>
+                    Add Custom Installation
                   </h2>
-                  <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
-                    Select your target platform and locate the game directory.
-                  </p>
+                  <FolderPlus size={15} color="var(--muted)" />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="manual-profile-name">Profile Name</label>
+                  <input
+                    id="manual-profile-name"
+                    className="text-input"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    placeholder="e.g. GTA VI — Dev Build"
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="manual-folder-input">Game Directory</label>
+                  <input
+                    id="manual-folder-input"
+                    className="text-input mono"
+                    style={{ fontSize: 12 }}
+                    value={gameDir}
+                    onChange={(e) => setGameDir(e.target.value)}
+                    placeholder="D:\Games\Grand Theft Auto VI"
+                  />
                 </div>
 
                 <div className="form-field">
@@ -328,104 +338,55 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                   </div>
                 </div>
 
-                <div className="form-field">
-                  <label className="form-label" htmlFor="manual-profile-name">Profile Name</label>
-                  <input
-                    id="manual-profile-name"
-                    className="text-input"
-                    value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
-                    placeholder="My Xbox Series Dump"
-                  />
-                </div>
-
-                <div className="form-field">
-                  <label className="form-label" htmlFor="manual-folder-input">Installation Directory</label>
-                  <input
-                    id="manual-folder-input"
-                    className="text-input mono"
-                    style={{ fontSize: 12 }}
-                    value={gameDir}
-                    onChange={(e) => setGameDir(e.target.value)}
-                    placeholder="D:\Games\Grand Theft Auto VI"
-                  />
-                </div>
-
                 <button type="submit" className="btn btn-secondary btn-full" disabled={busy || !gameDir.trim()}>
                   <Plus size={14} />
-                  <span>Add Game Profile</span>
+                  <span>Add Profile</span>
                 </button>
               </form>
 
-              <section className="card card-sidebar" aria-labelledby="demo-heading">
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                  <span
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: "var(--radius-md)",
-                      background: "var(--elevated)",
-                      border: "1px solid var(--border)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <FlaskConical size={16} color="var(--accent)" />
-                  </span>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <h2 id="demo-heading" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
-                      Dev Sandbox &amp; Quick Start
-                    </h2>
-                    <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
-                      Launch a pre-indexed clean-room RPF9 environment or skip straight into the in-memory UI preview with zero disk files.
-                    </p>
-                  </div>
+              <section className="card" aria-labelledby="demo-heading">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <h2 id="demo-heading" style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>
+                    Quick Start Without Game Files
+                  </h2>
+                  <Zap size={15} color="var(--accent)" />
                 </div>
 
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
-                    5 signed RPF9 + nested RPF
-                  </span>
-                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
-                    Textures (.ztd/.ttpf) · 3D (.zdr) · Audio (.awc)
-                  </span>
-                  <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
-                    PSIN / RBF0 / GXT / Hex + 2 auto-merge mods
-                  </span>
-                </div>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)", lineHeight: 1.5 }}>
+                  Explore the ViceVI workbench, inspect sample RPF9 structures, and test texture, 3D, and audio viewers without local retail dumps.
+                </p>
 
                 <div className="form-field">
-                  <label className="form-label" htmlFor="demo-dir-input">Workspace Path (optional)</label>
+                  <label className="form-label" htmlFor="demo-dir-input">Sandbox Directory (optional)</label>
                   <input
                     id="demo-dir-input"
                     className="text-input mono"
-                    style={{ fontSize: 12 }}
+                    style={{ fontSize: 11.5 }}
                     value={demoDir}
                     onChange={(e) => setDemoDir(e.target.value)}
                     placeholder="Auto (AppData/dev-sandbox)"
                   />
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   <button
                     type="button"
-                    className="btn btn-primary btn-full"
+                    className="btn btn-secondary"
+                    style={{ flex: 1, height: 34 }}
                     disabled={busy}
                     onClick={handleLaunchDevSandbox}
                   >
-                    <Box size={14} />
+                    <FlaskConical size={13} color="var(--accent)" />
                     <span>Launch Dev Sandbox</span>
                   </button>
                   <button
                     type="button"
-                    className="btn btn-secondary btn-full"
+                    className="btn"
+                    style={{ color: "var(--muted)", padding: "0 8px" }}
                     disabled={busy}
                     onClick={handleSkip}
                   >
-                    <FastForward size={14} />
-                    <span>Skip — Explore UI Preview</span>
+                    <span>Skip to Preview Mode</span>
                   </button>
                 </div>
               </section>
@@ -433,17 +394,6 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           </div>
         </div>
       </main>
-
-      <footer className="status-bar">
-        <div className="status-left">
-          <span className="status-dot dot-green" />
-          <span>ViceVI v0.1 · Profile Manager</span>
-        </div>
-        <div className="status-right">
-          <span className="mono">RPF9 Keyset Ready</span>
-          <span>Read-Only</span>
-        </div>
-      </footer>
 
       {relinkTarget && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Relink game folder">

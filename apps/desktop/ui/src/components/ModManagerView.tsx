@@ -1,12 +1,16 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
-  FolderPlus,
   FolderGit2,
+  GitMerge,
+  GripVertical,
   History,
   Layers,
+  ListOrdered,
+  Package,
   RefreshCw,
   Rocket,
   X,
@@ -18,7 +22,7 @@ import type {
   InstalledMod,
 } from "../types/vicevi";
 
-type ModSubView = "load_order" | "snapshots";
+type ModSubView = "installed" | "load_order" | "receipts" | "conflicts";
 
 interface ModManagerViewProps {
   profile: GameProfile;
@@ -27,6 +31,7 @@ interface ModManagerViewProps {
   receipts: DeployReceipt[];
   searchText: string;
   rightPaneOpen: boolean;
+  installSignal?: number;
   onToggleMod: (modId: string, enabled: boolean) => Promise<void>;
   onReorderMods: (orderedIds: string[]) => Promise<void>;
   onInstallModPackage: (packagePath: string) => Promise<void>;
@@ -43,6 +48,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   receipts,
   searchText,
   rightPaneOpen,
+  installSignal = 0,
   onToggleMod,
   onReorderMods,
   onInstallModPackage,
@@ -51,7 +57,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   onRollback,
   onOpenExplorer,
 }) => {
-  const [subView, setSubView] = useState<ModSubView>("load_order");
+  const [subView, setSubView] = useState<ModSubView>("installed");
   const [archiveFilter, setArchiveFilter] = useState<string>("all");
   const [installOpen, setInstallOpen] = useState(false);
   const [installPath, setInstallPath] = useState("");
@@ -59,13 +65,23 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   const [confirmOriginal, setConfirmOriginal] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (installSignal > 0) {
+      setInstallOpen(true);
+    }
+  }, [installSignal]);
+
   const sortedMods = useMemo(
     () => [...mods].sort((a, b) => a.load_order - b.load_order),
     [mods]
   );
 
   const enabledCount = sortedMods.filter((m) => m.enabled).length;
-  const disabledCount = sortedMods.length - enabledCount;
+  const conflictsCount = preflight?.conflicts.length ?? 0;
+
+  const safeCount = (preflight?.archives ?? []).filter((a) => a.mode === "in_place_signed").length;
+  const rebuildCount = (preflight?.archives ?? []).filter((a) => a.mode === "full_rebuild").length;
+  const refusedCount = (preflight?.archives ?? []).filter((a) => a.mode === "refused").length;
 
   const visibleMods = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -79,9 +95,15 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
           return false;
         }
       }
+      if (subView === "conflicts") {
+        const hasConflict = preflight?.conflicts.some((c) =>
+          c.mods.some((name) => name.toLowerCase() === m.name.toLowerCase())
+        );
+        return !!hasConflict || m.description.toLowerCase().includes("blocked");
+      }
       return true;
     });
-  }, [sortedMods, searchText, archiveFilter]);
+  }, [sortedMods, searchText, archiveFilter, subView, preflight]);
 
   const moveMod = async (index: number, delta: -1 | 1) => {
     const nextIdx = index + delta;
@@ -122,19 +144,22 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
 
   const latestReceipt = receipts[0] ?? null;
 
-  const getModBadge = (mod: InstalledMod): { label: string; cls: string } => {
+  const getModBadge = (mod: InstalledMod): { label: string; cls: string; dot?: string } => {
     if (!mod.enabled && mod.description.toLowerCase().includes("blocked")) {
-      return { label: "Refused", cls: "pill-red" };
+      return { label: "Refused", cls: "pill-red", dot: "dot-red" };
+    }
+    if (!mod.enabled) {
+      return { label: "Disabled", cls: "pill-neutral" };
     }
     const matchingConflict = preflight?.conflicts.find((c) =>
       c.mods.some((name) => name.toLowerCase() === mod.name.toLowerCase())
     );
     if (matchingConflict) {
       return matchingConflict.resolution === "auto_merge_structural"
-        ? { label: "Auto-Merge", cls: "pill-green" }
-        : { label: "Last Mod Wins", cls: "pill-amber" };
+        ? { label: "Auto-Merge", cls: "pill-green", dot: "dot-green" }
+        : { label: "Conflict", cls: "pill-amber", dot: "dot-amber" };
     }
-    return { label: "No Conflict", cls: "pill-neutral" };
+    return { label: "Ready", cls: "pill-green", dot: "dot-green" };
   };
 
   const getArchiveForMod = (mod: InstalledMod): string => {
@@ -144,139 +169,179 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
     });
     if (hit) return hit.archive.split("/").pop() ?? hit.archive;
     const m = mod.description.match(/([a-z0-9_]+\.rpf)/i);
-    return m ? m[1] : "auto";
+    return m ? m[1] : "common.rpf";
   };
 
   return (
     <>
       <div className={`workbench mods-layout ${rightPaneOpen ? "" : "no-right"}`}>
-        {/* Left Sidebar */}
+        {/* Left Sidebar (Screen 07) */}
         <aside className="pane-sidebar" aria-label="Mod workspace navigation">
           <div className="pane-sidebar-scroll">
             <section className="sidebar-section">
               <div className="sidebar-section-header">
-                <span>Mod Manager</span>
-                <span className="mono tabular">{mods.length}</span>
+                <span>Mod Views</span>
               </div>
+              <button
+                type="button"
+                className={`sidebar-item ${subView === "installed" ? "active" : ""}`}
+                onClick={() => {
+                  setSubView("installed");
+                  setArchiveFilter("all");
+                }}
+              >
+                <span className="sidebar-item-main">
+                  <Package size={14} color={subView === "installed" ? "var(--accent)" : "var(--muted)"} />
+                  <span>Installed Mods</span>
+                </span>
+                <span className="mono tabular" style={{ fontSize: 11, color: subView === "installed" ? "var(--accent)" : "var(--subtle)" }}>
+                  {mods.length}
+                </span>
+              </button>
               <button
                 type="button"
                 className={`sidebar-item ${subView === "load_order" ? "active" : ""}`}
                 onClick={() => setSubView("load_order")}
               >
                 <span className="sidebar-item-main">
-                  <Layers size={14} color="var(--accent)" />
+                  <ListOrdered size={14} color={subView === "load_order" ? "var(--accent)" : "var(--muted)"} />
                   <span>Load Order</span>
                 </span>
-                <span className="mono tabular" style={{ fontSize: 11, color: "var(--accent)" }}>
+                <span className="mono tabular" style={{ fontSize: 11, color: "var(--subtle)" }}>
                   {enabledCount}
-                </span>
-              </button>
-              <button type="button" className="sidebar-item" onClick={onOpenExplorer}>
-                <span className="sidebar-item-main">
-                  <FolderGit2 size={14} color="var(--subtle)" />
-                  <span>mods/workspace/</span>
                 </span>
               </button>
               <button
                 type="button"
-                className={`sidebar-item ${subView === "snapshots" ? "active" : ""}`}
-                onClick={() => setSubView("snapshots")}
+                className={`sidebar-item ${subView === "receipts" ? "active" : ""}`}
+                onClick={() => setSubView("receipts")}
               >
                 <span className="sidebar-item-main">
-                  <History size={14} color="var(--subtle)" />
-                  <span>Rollback Snapshots</span>
+                  <History size={14} color={subView === "receipts" ? "var(--accent)" : "var(--muted)"} />
+                  <span>Deploy Receipts</span>
                 </span>
                 <span className="mono tabular" style={{ fontSize: 11, color: "var(--subtle)" }}>
                   {receipts.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`sidebar-item ${subView === "conflicts" ? "active" : ""}`}
+                onClick={() => setSubView("conflicts")}
+              >
+                <span className="sidebar-item-main">
+                  <AlertTriangle size={14} color={conflictsCount > 0 ? "var(--amber)" : "var(--muted)"} />
+                  <span>Conflicts</span>
+                </span>
+                {conflictsCount > 0 && (
+                  <span className="pill pill-amber pill-mono" style={{ padding: "0 5px", fontSize: 10 }}>
+                    {conflictsCount}
+                  </span>
+                )}
+              </button>
+              <button type="button" className="sidebar-item" onClick={onOpenExplorer}>
+                <span className="sidebar-item-main">
+                  <FolderGit2 size={14} color="var(--muted)" />
+                  <span>mods/workspace/</span>
                 </span>
               </button>
             </section>
 
             <section className="sidebar-section">
               <div className="sidebar-section-header">
-                <span>Target Archives</span>
-              </div>
-              <button
-                type="button"
-                className={`sidebar-item ${archiveFilter === "all" ? "active" : ""}`}
-                onClick={() => setArchiveFilter("all")}
-              >
-                <span className="sidebar-item-main">
-                  <span className="status-dot dot-accent" />
-                  <span>All Archives</span>
-                </span>
-                <span className="mono tabular" style={{ fontSize: 11 }}>
-                  {preflight?.archives.length ?? 0}
-                </span>
-              </button>
-              {(preflight?.archives ?? []).map((arch) => {
-                const dot =
-                  arch.mode === "in_place_signed"
-                    ? "dot-green"
-                    : arch.mode === "full_rebuild"
-                      ? "dot-amber"
-                      : "dot-red";
-                return (
+                <span>Archive Coverage</span>
+                {archiveFilter !== "all" && (
                   <button
-                    key={arch.archive}
                     type="button"
-                    className={`sidebar-item ${archiveFilter === arch.archive ? "active" : ""}`}
-                    onClick={() => setArchiveFilter(arch.archive)}
+                    style={{ fontSize: 10, color: "var(--accent)", textTransform: "none", letterSpacing: 0 }}
+                    onClick={() => setArchiveFilter("all")}
                   >
-                    <span className="sidebar-item-main">
-                      <span className={`status-dot ${dot}`} />
-                      <span className="truncate">{arch.archive.split("/").pop()}</span>
-                    </span>
-                    <span className="mono tabular" style={{ fontSize: 11, color: "var(--subtle)" }}>
-                      {arch.patch_count}
-                    </span>
+                    Reset
                   </button>
-                );
-              })}
+                )}
+              </div>
+              {(preflight?.archives ?? []).length === 0 ? (
+                <span style={{ fontSize: 11.5, color: "var(--subtle)", padding: "2px 4px" }}>No target archives</span>
+              ) : (
+                (preflight?.archives ?? []).map((arch) => {
+                  const statusColor =
+                    arch.mode === "in_place_signed"
+                      ? "var(--green)"
+                      : arch.mode === "full_rebuild"
+                        ? "var(--amber)"
+                        : "var(--red)";
+                  const suffix = arch.mode === "refused" ? "refused" : `${arch.patch_count} mods`;
+                  return (
+                    <button
+                      key={arch.archive}
+                      type="button"
+                      className={`sidebar-item ${archiveFilter === arch.archive ? "active" : ""}`}
+                      onClick={() => setArchiveFilter(archiveFilter === arch.archive ? "all" : arch.archive)}
+                    >
+                      <span className="mono truncate" style={{ fontSize: 11.5 }}>
+                        {arch.archive.split("/").pop()}
+                      </span>
+                      <span className="mono tabular" style={{ fontSize: 10.5, color: statusColor, flexShrink: 0 }}>
+                        {suffix}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
             </section>
           </div>
 
           <div className="pane-sidebar-footer">
             <div className="sidebar-summary-card">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
-                <span style={{ fontWeight: 500, color: "var(--text)" }}>Active Profile</span>
-                <span className="mono" style={{ color: "var(--accent)" }}>RPF9</span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <span style={{ fontWeight: 600, color: "var(--text)" }} className="truncate">
+                  Target: ViceVI Mods Mirror
+                </span>
+                <span className="status-dot dot-accent" style={{ width: 6, height: 6 }} />
               </div>
-              <span className="mono truncate" style={{ fontSize: 11, color: "var(--muted)" }}>
-                {profile.name}
+              <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                mods/workspace/{profile.platform}
               </span>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 10.5, marginTop: 2 }}>
+                <span className="mono truncate" style={{ color: "var(--subtle)" }}>{profile.name}</span>
+                <span className="mono" style={{ color: "var(--green)", fontWeight: 500, whiteSpace: "nowrap", flexShrink: 0 }}>Sandbox Safe</span>
+              </div>
             </div>
           </div>
         </aside>
 
-        {/* Center Pane */}
+        {/* Center Pane: Installed Mods Table (Screen 07) */}
         <main className="pane-center">
           <div className="pane-center-header">
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <h1 style={{ margin: 0, fontSize: 15.5, fontWeight: 600 }}>
-                {subView === "load_order" ? "Mod Load Order" : "Rollback Snapshots"}
+              <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
+                {subView === "receipts"
+                  ? `Deploy Receipts (${receipts.length})`
+                  : subView === "conflicts"
+                    ? `Conflicting Mods (${visibleMods.length})`
+                    : `Installed Mods (${mods.length})`}
               </h1>
-              {subView === "load_order" && (
+              {subView !== "receipts" && (
                 <span className="pill pill-neutral pill-mono">
-                  {enabledCount} enabled · {disabledCount} disabled
+                  {enabledCount} Active
                 </span>
               )}
             </div>
-            <button type="button" className="btn btn-primary" onClick={() => setInstallOpen(true)}>
-              <FolderPlus size={14} />
-              <span>Install Mod (Folder/Zip)</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onRefreshPreflight}>
+              <CheckSquare size={12} color="var(--accent)" />
+              <span>Check Pre-Flight</span>
             </button>
           </div>
 
           <div className="pane-center-scroll">
-            {subView === "load_order" ? (
+            {subView !== "receipts" ? (
               <>
                 <div className="mod-grid-row mod-grid-header">
                   <span>Order</span>
-                  <span>Mod Package</span>
-                  <span>Target Archive</span>
-                  <span>Resolution</span>
-                  <span style={{ textAlign: "right" }}>Active</span>
+                  <span>Mod Name &amp; Author</span>
+                  <span>Affected Archives</span>
+                  <span>Status</span>
+                  <span style={{ textAlign: "right" }}>Enabled</span>
                 </div>
 
                 {visibleMods.length === 0 ? (
@@ -288,49 +353,53 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                   visibleMods.map((mod) => {
                     const realIdx = sortedMods.findIndex((m) => m.id === mod.id);
                     const badge = getModBadge(mod);
+                    const archiveName = getArchiveForMod(mod);
+                    const isRefused = badge.label === "Refused";
+
                     return (
                       <div key={mod.id} className="mod-grid-row mod-row">
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                          <span className="mono tabular" style={{ width: 20, fontSize: 12, color: "var(--muted)" }}>
+                          <GripVertical size={13} color="var(--subtle)" />
+                          <span className="mono tabular" style={{ width: 18, fontSize: 11.5, color: "var(--muted)" }}>
                             {String(realIdx + 1).padStart(2, "0")}
                           </span>
                           <div style={{ display: "flex", flexDirection: "column" }}>
                             <button
                               type="button"
-                              className="btn-icon"
-                              style={{ width: 20, height: 15 }}
+                              className="btn-icon btn-icon-bare"
+                              style={{ width: 18, height: 14 }}
                               disabled={realIdx <= 0}
                               onClick={() => moveMod(realIdx, -1)}
                               aria-label="Move mod up"
                             >
-                              <ChevronUp size={13} />
+                              <ChevronUp size={12} />
                             </button>
                             <button
                               type="button"
-                              className="btn-icon"
-                              style={{ width: 20, height: 15 }}
+                              className="btn-icon btn-icon-bare"
+                              style={{ width: 18, height: 14 }}
                               disabled={realIdx >= sortedMods.length - 1}
                               onClick={() => moveMod(realIdx, 1)}
                               aria-label="Move mod down"
                             >
-                              <ChevronDown size={13} />
+                              <ChevronDown size={12} />
                             </button>
                           </div>
                         </div>
 
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                             <span
                               className="truncate"
                               style={{
                                 fontSize: 13,
-                                fontWeight: 500,
+                                fontWeight: 600,
                                 color: mod.enabled ? "var(--text)" : "var(--muted)",
                               }}
                             >
                               {mod.name}
                             </span>
-                            <span className="mono" style={{ fontSize: 11, color: "var(--subtle)", flexShrink: 0 }}>
+                            <span className="mono" style={{ fontSize: 10.5, color: "var(--subtle)", flexShrink: 0 }}>
                               v{mod.version}
                             </span>
                           </div>
@@ -340,13 +409,19 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                         </div>
 
                         <div style={{ minWidth: 0 }}>
-                          <span className="pill pill-neutral pill-mono truncate" style={{ maxWidth: "100%" }}>
-                            {getArchiveForMod(mod)}
+                          <span
+                            className={`pill pill-mono truncate ${isRefused ? "pill-red" : "pill-neutral"}`}
+                            style={{ maxWidth: "100%" }}
+                          >
+                            {archiveName}
                           </span>
                         </div>
 
                         <div>
-                          <span className={`pill ${badge.cls}`}>{badge.label}</span>
+                          <span className={`pill ${badge.cls}`}>
+                            {badge.dot && <span className={`status-dot ${badge.dot}`} style={{ width: 6, height: 6 }} />}
+                            <span>{badge.label}</span>
+                          </span>
                         </div>
 
                         <div style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -384,7 +459,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                           </div>
                         </div>
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => onRollback(r.id)}>
-                          <History size={12} /> Rollback
+                          <History size={12} /> 1-Click Rollback
                         </button>
                       </div>
                       <div className="mono" style={{ fontSize: 11, color: "var(--subtle)" }}>
@@ -405,28 +480,27 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
           </div>
         </main>
 
-        {/* Right Pre-Flight Check Panel */}
+        {/* Right Pre-Flight Diagnostics Panel (Screen 07) */}
         {rightPaneOpen && (
-          <aside className="pane-right" aria-label="Pre-Flight Check panel">
+          <aside className="pane-right" aria-label="Pre-Flight Diagnostics panel">
             <div className="pane-right-scroll">
-              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                <div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 500 }}>Deployment</div>
-                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Pre-Flight Check</h2>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Pre-Flight Diagnostics</h2>
                   <button
                     type="button"
-                    className="btn-icon"
+                    className="btn-icon btn-icon-bare"
+                    style={{ width: 24, height: 24 }}
                     title="Refresh pre-flight check"
                     onClick={onRefreshPreflight}
                   >
                     <RefreshCw size={13} />
                   </button>
-                  <span className={`pill ${preflight?.ok !== false ? "pill-green" : "pill-red"}`}>
-                    <span className={`status-dot ${preflight?.ok !== false ? "dot-green" : "dot-red"}`} />
-                    <span>{preflight?.ok !== false ? "Ready" : "Blocked"}</span>
-                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className="pill pill-green pill-mono">{safeCount} Safe</span>
+                  <span className="pill pill-amber pill-mono">{rebuildCount} Rebuild</span>
+                  <span className="pill pill-red pill-mono">{refusedCount} Refused</span>
                 </div>
               </div>
 
@@ -439,114 +513,110 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                 </div>
               )}
 
-              {/* Per-Archive Status */}
-              <section style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                  <span style={{ fontWeight: 600, color: "var(--muted)" }}>Per-Archive Status</span>
-                  <span className="mono tabular" style={{ color: "var(--subtle)" }}>
-                    {preflight?.archives.length ?? 0} archives
-                  </span>
-                </div>
-                <div className="kv-card">
-                  {(preflight?.archives ?? []).map((arch) => {
-                    const pill =
-                      arch.mode === "in_place_signed"
-                        ? { cls: "pill-green", label: "In-Place Signed" }
-                        : arch.mode === "full_rebuild"
-                          ? { cls: "pill-amber", label: "Full Rebuild" }
-                          : { cls: "pill-red", label: "Refused" };
-                    return (
-                      <div key={arch.archive} className="kv-row" title={arch.refusals.join("\n") || undefined}>
-                        <span className="mono truncate" style={{ fontSize: 11.5 }}>
+              {/* Archive Deploy Modes */}
+              <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <span className="sidebar-section-header" style={{ padding: 0 }}>Archive Deploy Modes</span>
+                {(preflight?.archives ?? []).map((arch) => {
+                  const pill =
+                    arch.mode === "in_place_signed"
+                      ? { cls: "pill-green", label: "in_place_signed", desc: "Direct sector patch with valid RAGE 9 signature." }
+                      : arch.mode === "full_rebuild"
+                        ? { cls: "pill-amber", label: "full_rebuild", desc: "TOC expansion required; staging full archive rebuild." }
+                        : { cls: "pill-red", label: "refused", desc: arch.refusals[0] || "Encrypted RPF9 header — write-protected by platform key." };
+
+                  return (
+                    <div
+                      key={arch.archive}
+                      className={`preflight-card ${arch.mode === "refused" ? "refused" : ""}`}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span className="mono truncate" style={{ fontSize: 12, fontWeight: 500 }}>
                           {arch.archive.split("/").pop()}
                         </span>
-                        <span className={`pill ${pill.cls}`} style={{ padding: "1px 7px", fontSize: 11 }}>
-                          {pill.label}
-                        </span>
+                        <span className={`pill pill-mono ${pill.cls}`}>{pill.label}</span>
                       </div>
-                    );
-                  })}
-                </div>
+                      <span style={{ fontSize: 11, color: arch.mode === "refused" ? "var(--red)" : "var(--muted)", lineHeight: 1.4 }}>
+                        {pill.desc}
+                      </span>
+                    </div>
+                  );
+                })}
               </section>
 
               {/* Conflict Resolution */}
-              <section style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-                  <span style={{ fontWeight: 600, color: "var(--muted)" }}>Conflict Resolution</span>
-                  <span className="mono tabular" style={{ color: "var(--subtle)" }}>
-                    {preflight?.conflicts.length ?? 0} entries
-                  </span>
-                </div>
-                <div className="kv-card">
-                  {(preflight?.conflicts ?? []).length === 0 ? (
-                    <div className="kv-row">
-                      <span style={{ color: "var(--muted)" }}>No entry conflicts detected.</span>
-                    </div>
-                  ) : (
-                    (preflight?.conflicts ?? []).map((c, idx) => (
-                      <div
-                        key={`${c.archive}-${c.entry_path}-${idx}`}
-                        style={{
-                          padding: "8px 12px",
-                          borderBottom: "1px solid var(--border-subtle)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 4,
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                          <span className="mono truncate" style={{ fontSize: 11.5 }}>{c.entry_path}</span>
+              <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <span className="sidebar-section-header" style={{ padding: 0 }}>Conflict Resolution</span>
+                {(preflight?.conflicts ?? []).length === 0 ? (
+                  <div className="preflight-card">
+                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>No entry conflicts detected.</span>
+                  </div>
+                ) : (
+                  (preflight?.conflicts ?? []).map((c, idx) => {
+                    const isAuto = c.resolution === "auto_merge_structural";
+                    return (
+                      <div key={`${c.archive}-${c.entry_path}-${idx}`} className="preflight-card">
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {isAuto ? (
+                            <GitMerge size={13} color="var(--green)" style={{ flexShrink: 0 }} />
+                          ) : (
+                            <Layers size={13} color="var(--amber)" style={{ flexShrink: 0 }} />
+                          )}
                           <span
-                            className={`pill ${c.resolution === "auto_merge_structural" ? "pill-green" : "pill-amber"}`}
-                            style={{ padding: "1px 6px", fontSize: 10.5 }}
+                            className="mono truncate"
+                            style={{ fontSize: 11, color: isAuto ? "var(--green)" : "var(--amber)", fontWeight: 500 }}
                           >
-                            {c.resolution === "auto_merge_structural" ? "Auto-Merge" : "Last Mod Wins"}
+                            {c.resolution} ({c.entry_path.split("/").pop()})
                           </span>
                         </div>
-                        <span style={{ fontSize: 11, color: "var(--muted)" }} className="truncate">
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>
                           {c.mods.join(" vs ")} · {c.archive.split("/").pop()}
                         </span>
                       </div>
-                    ))
-                  )}
-                </div>
+                    );
+                  })
+                )}
               </section>
+            </div>
 
-              <div className="form-field">
-                <label className="form-label" htmlFor="deploy-target-dir">Deploy Target Directory</label>
+            <div className="pane-right-footer">
+              <div className="form-field" style={{ gap: 4 }}>
+                <label className="form-label" htmlFor="deploy-target-dir">Deploy Target</label>
                 <input
                   id="deploy-target-dir"
                   className="text-input mono"
-                  style={{ fontSize: 11.5 }}
+                  style={{ fontSize: 11.5, padding: "6px 9px" }}
                   value={targetDir}
                   onChange={(e) => setTargetDir(e.target.value)}
                 />
               </div>
-            </div>
 
-            <div className="pane-right-footer">
               <button
                 type="button"
                 className="btn btn-primary btn-full"
                 disabled={busy || preflight?.ok === false || !targetDir.trim()}
                 onClick={handleDeployClick}
               >
-                <Rocket size={14} />
-                <span>Deploy</span>
+                <Rocket size={13} />
+                <span>Deploy Active Mods</span>
               </button>
 
-              <button
-                type="button"
-                className="btn btn-secondary btn-full"
-                disabled={busy || !latestReceipt}
-                onClick={() => latestReceipt && onRollback(latestReceipt.id)}
-              >
-                <History size={14} />
-                <span>1-Click Rollback</span>
-              </button>
-
-              <div className="mono" style={{ fontSize: 10.5, color: "var(--subtle)", textAlign: "center" }}>
-                Snapshot: {latestReceipt ? latestReceipt.id : "none yet"}
+              <div className="receipt-card">
+                <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--text)" }}>
+                    Last Deployment Receipt
+                  </span>
+                  <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--subtle)" }}>
+                    {latestReceipt ? `#${latestReceipt.id}` : "No snapshot yet"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={busy || !latestReceipt}
+                  onClick={() => latestReceipt && onRollback(latestReceipt.id)}
+                >
+                  1-Click Rollback
+                </button>
               </div>
             </div>
           </aside>
@@ -558,7 +628,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
           <form className="modal-card" onSubmit={handleInstallSubmit}>
             <div className="modal-header">
               <strong>Install Mod Package (Folder or .zip)</strong>
-              <button type="button" className="btn-icon" onClick={() => setInstallOpen(false)}>
+              <button type="button" className="btn-icon btn-icon-bare" onClick={() => setInstallOpen(false)}>
                 <X size={16} />
               </button>
             </div>
@@ -595,7 +665,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
           <div className="modal-card">
             <div className="modal-header">
               <strong style={{ color: "var(--amber)" }}>Confirm Mutating Original Directory</strong>
-              <button type="button" className="btn-icon" onClick={() => setConfirmOriginal(false)}>
+              <button type="button" className="btn-icon btn-icon-bare" onClick={() => setConfirmOriginal(false)}>
                 <X size={16} />
               </button>
             </div>

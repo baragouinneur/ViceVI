@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   FolderArchive,
+  FolderPlus,
   Grid,
   Layers,
   List,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Search,
   Settings,
+  User,
 } from "lucide-react";
 import type { AppView, GameProfile } from "../types/vicevi";
 
@@ -36,6 +38,7 @@ interface TopToolbarProps {
   onSearchSubmit: () => void;
   onExtract: () => void;
   extractDisabled?: boolean;
+  onOpenInstallMod?: () => void;
   editMode: boolean;
   onToggleEditMode: () => void;
   rightPaneOpen: boolean;
@@ -64,6 +67,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onSearchSubmit,
   onExtract,
   extractDisabled = false,
+  onOpenInstallMod,
   editMode,
   onToggleEditMode,
   rightPaneOpen,
@@ -84,6 +88,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const canOpenWorkspace = !!activeProfile;
+
   return (
     <header className="top-toolbar">
       <div className="toolbar-left">
@@ -95,17 +101,29 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <span className="brand-mark">VI</span>
           <span className="brand-name">ViceVI</span>
+          <span className="brand-version">v0.1.5</span>
         </button>
 
         <div className="toolbar-divider" />
 
-        <div className="segmented" role="tablist" aria-label="Workspace view">
+        <div className="segmented segmented-tabs" role="tablist" aria-label="Workspace view">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "onboarding"}
+            className={`segmented-btn ${view === "onboarding" ? "active" : ""}`}
+            onClick={() => onChangeView("onboarding")}
+          >
+            <User size={13} />
+            <span>Profiles</span>
+          </button>
           <button
             type="button"
             role="tab"
             aria-selected={view === "explorer"}
             className={`segmented-btn ${view === "explorer" ? "active" : ""}`}
-            onClick={() => onChangeView("explorer")}
+            disabled={!canOpenWorkspace}
+            onClick={() => canOpenWorkspace && onChangeView("explorer")}
           >
             <FolderArchive size={13} />
             <span>Explorer</span>
@@ -115,57 +133,61 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             role="tab"
             aria-selected={view === "mods"}
             className={`segmented-btn ${view === "mods" ? "active" : ""}`}
-            onClick={() => onChangeView("mods")}
+            disabled={!canOpenWorkspace}
+            onClick={() => canOpenWorkspace && onChangeView("mods")}
           >
             <Layers size={13} />
             <span>Mods</span>
           </button>
         </div>
 
-        {activeProfile && profiles.length > 0 && (
-          <select
-            className="select-compact"
-            aria-label="Active game profile"
-            value={activeProfile.id}
-            onChange={(e) => onSelectProfile(e.target.value)}
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+        {view === "mods" && activeProfile && profiles.length > 0 && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <span className="status-dot dot-green" />
+            <select
+              className="select-compact"
+              aria-label="Active game profile"
+              value={activeProfile.id}
+              onChange={(e) => onSelectProfile(e.target.value)}
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
         )}
 
         {view === "explorer" && (
           <>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
               <button
                 type="button"
-                className="btn-icon"
+                className="btn-icon btn-icon-sm"
                 aria-label="Navigate back"
                 disabled={!canBack}
                 onClick={onBack}
               >
-                <ChevronLeft size={16} />
+                <ChevronLeft size={14} />
               </button>
               <button
                 type="button"
-                className="btn-icon"
+                className="btn-icon btn-icon-sm"
                 aria-label="Navigate forward"
                 disabled={!canForward}
                 onClick={onForward}
               >
-                <ChevronRight size={16} />
+                <ChevronRight size={14} />
               </button>
               <button
                 type="button"
-                className="btn-icon"
+                className="btn-icon btn-icon-sm"
                 aria-label="Enclosing archive"
                 disabled={!canUp}
                 onClick={onUp}
               >
-                <ArrowUp size={15} />
+                <ArrowUp size={14} />
               </button>
             </div>
 
@@ -174,7 +196,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 <FolderArchive size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
                 {breadcrumbs.map((seg, idx) => (
                   <React.Fragment key={`${seg}-${idx}`}>
-                    {idx > 0 && <ChevronRight size={12} color="var(--subtle)" style={{ flexShrink: 0 }} />}
+                    {idx > 0 && <ChevronRight size={11} color="var(--subtle)" style={{ flexShrink: 0 }} />}
                     <button
                       type="button"
                       className={`breadcrumb-seg ${idx === breadcrumbs.length - 1 ? "current" : ""}`}
@@ -191,92 +213,119 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       <div className="toolbar-right">
-        {view === "explorer" && (
-          <div className="segmented" role="group" aria-label="View mode">
+        {view === "onboarding" ? (
+          <button
+            type="button"
+            className="btn-icon"
+            aria-label="Settings and hash dictionaries"
+            title="Settings & Hash Dictionaries"
+            disabled={!activeProfile}
+            onClick={onOpenSettings}
+          >
+            <Settings size={15} />
+          </button>
+        ) : (
+          <>
+            {view === "explorer" && (
+              <div className="segmented" role="group" aria-label="View mode">
+                <button
+                  type="button"
+                  className="segmented-btn"
+                  style={{ width: 24, padding: 0 }}
+                  aria-pressed={viewMode === "list"}
+                  onClick={() => onChangeViewMode("list")}
+                  title="List view"
+                >
+                  <List size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="segmented-btn"
+                  style={{ width: 24, padding: 0 }}
+                  aria-pressed={viewMode === "grid"}
+                  onClick={() => onChangeViewMode("grid")}
+                  title="Grid view"
+                >
+                  <Grid size={14} />
+                </button>
+              </div>
+            )}
+
+            <form
+              className="search-box"
+              role="search"
+              onSubmit={(e) => {
+                e.preventDefault();
+                onSearchSubmit();
+              }}
+            >
+              <Search size={13} color="var(--muted)" style={{ flexShrink: 0 }} />
+              <input
+                ref={searchRef}
+                type="search"
+                className="search-input"
+                aria-label="Global search"
+                placeholder={view === "mods" ? "Filter mods or hashes..." : "Search name, .ztd, 0x..."}
+                value={searchText}
+                onChange={(e) => onSearchChange(e.target.value)}
+              />
+              <span className="kbd">⌘K</span>
+            </form>
+
+            {view === "mods" ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onOpenInstallMod}
+              >
+                <FolderPlus size={13} />
+                <span>Install Mod</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={extractDisabled}
+                onClick={onExtract}
+              >
+                <Download size={13} />
+                <span>Extract</span>
+              </button>
+            )}
+
+            {/* Canonical Edit Mode button: OFF = solid yellow fill, ON = yellow outline only */}
             <button
               type="button"
-              className="segmented-btn"
-              aria-pressed={viewMode === "list"}
-              onClick={() => onChangeViewMode("list")}
-              title="List view"
+              id="btn-edit-mode"
+              aria-pressed={editMode}
+              className={`btn ${editMode ? "btn-outline-accent" : "btn-primary"}`}
+              onClick={onToggleEditMode}
             >
-              <List size={13} />
-              <span>List</span>
+              <Pencil size={13} />
+              <span>Edit Mode</span>
             </button>
+
             <button
               type="button"
-              className="segmented-btn"
-              aria-pressed={viewMode === "grid"}
-              onClick={() => onChangeViewMode("grid")}
-              title="Grid view"
+              className={`btn-icon ${rightPaneOpen ? "active" : ""}`}
+              aria-label="Toggle right pane"
+              title={rightPaneOpen ? "Hide Inspector / Pre-Flight" : "Show Inspector / Pre-Flight"}
+              onClick={onToggleRightPane}
             >
-              <Grid size={13} />
-              <span>Grid</span>
+              <PanelRight size={15} />
             </button>
-          </div>
+
+            <button
+              type="button"
+              className="btn-icon"
+              aria-label="Settings and hash dictionaries"
+              title="Settings & Hash Dictionaries"
+              onClick={onOpenSettings}
+            >
+              <Settings size={15} />
+            </button>
+          </>
         )}
-
-        <form
-          className="search-box"
-          role="search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            onSearchSubmit();
-          }}
-        >
-          <Search size={14} color="var(--muted)" style={{ flexShrink: 0 }} />
-          <input
-            ref={searchRef}
-            type="search"
-            className="search-input"
-            aria-label="Global search"
-            placeholder={view === "mods" ? "Search mods, .rpf..." : "Search name, .ztd, 0x..."}
-            value={searchText}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          <span className="kbd">⌘K</span>
-        </form>
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          disabled={extractDisabled}
-          onClick={onExtract}
-        >
-          <Download size={14} />
-          <span>Extract</span>
-        </button>
-
-        <button
-          type="button"
-          id="btn-edit-mode"
-          aria-pressed={editMode}
-          className={`btn ${editMode ? "btn-outline-accent" : "btn-primary"}`}
-          onClick={onToggleEditMode}
-        >
-          <Pencil size={13} />
-          <span>Edit Mode</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn-icon"
-          aria-label="Settings and hash dictionaries"
-          title="Settings & Hash Dictionaries"
-          onClick={onOpenSettings}
-        >
-          <Settings size={15} />
-        </button>
-
-        <button
-          type="button"
-          className={`btn-icon ${rightPaneOpen ? "active" : ""}`}
-          aria-label="Toggle right pane"
-          title={rightPaneOpen ? "Hide Inspector / Pre-Flight" : "Show Inspector / Pre-Flight"}
-          onClick={onToggleRightPane}
-        >
-          <PanelRight size={16} />
-        </button>
       </div>
     </header>
   );

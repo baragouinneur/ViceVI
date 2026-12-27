@@ -182,7 +182,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [modName, setModName] = useState("My ViceVI Edit Pack");
   const [modVersion, setModVersion] = useState("1.0.0");
   const [modDesc, setModDesc] = useState("");
-  const [modOutDir, setModOutDir] = useState("/tmp/vicevi-exported-mod");
+  const [modOutDir, setModOutDir] = useState(`${profile.game_dir}/mods/exported-mod`);
   const [autoInstall, setAutoInstall] = useState(true);
   const [exportBusy, setExportBusy] = useState(false);
 
@@ -267,10 +267,31 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               )}
               <span className="truncate">{node.label}</span>
             </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
               {node.archive?.toc_encrypted && <Lock size={11} color="var(--subtle)" />}
               {isBad && <AlertTriangle size={11} color="var(--red)" />}
-              {hasStaged && <span className="status-dot dot-accent" title="Contains staged edits" />}
+              {node.archive && node.archive.entry_count > 0 && (
+                <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--subtle)" }}>
+                  {node.archive.entry_count}
+                </span>
+              )}
+              {node.archive && (
+                <span
+                  className={`status-dot ${
+                    isSelected
+                      ? "dot-accent"
+                      : isBad
+                        ? "dot-red"
+                        : hasStaged
+                          ? "dot-accent"
+                          : node.archive.toc_encrypted
+                            ? "dot-amber"
+                            : "dot-green"
+                  }`}
+                  style={{ width: 6, height: 6 }}
+                  title={hasStaged ? "Contains staged edits" : node.archive.status}
+                />
+              )}
             </span>
           </button>
           {hasChildren && !isCollapsed && <div className="tree-children">{renderTree(node.children)}</div>}
@@ -296,35 +317,88 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       {editMode && (
         <div className="sandbox-banner" id="edit-mode-banner">
           <div className="sandbox-banner-left">
-            <span className="pill pill-accent-solid" style={{ padding: "2px 8px", fontSize: 11 }}>
-              <ShieldCheck size={12} />
-              <span>SAFE SANDBOX</span>
-            </span>
+            <ShieldCheck size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
             <span>
-              Writing changes to <span className="sandbox-banner-path">mods/workspace/</span> — base{" "}
-              <span className="mono" style={{ color: "var(--muted)" }}>.rpf</span> archives remain read-only.
+              <strong style={{ color: "var(--accent)" }}>Edit Mode Active</strong> — Originals untouched. Mirrored writes go to{" "}
+              <span
+                className="sandbox-banner-path"
+                style={{
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  padding: "1px 6px",
+                  borderRadius: 4,
+                }}
+              >
+                mods/workspace/
+              </span>
             </span>
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            aria-expanded={showDrawer}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            <Layers size={12} color="var(--accent)" />
-            <span>Staged Changes ({editState.changes.length})</span>
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="pill pill-accent pill-mono"
+              aria-expanded={showDrawer}
+              onClick={() => setDrawerOpen((v) => !v)}
+              style={{ cursor: "pointer", padding: "3px 9px" }}
+            >
+              {editState.changes.length} staged {editState.changes.length === 1 ? "change" : "changes"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={editState.changes.length === 0}
+              onClick={() => setExportOpen(true)}
+            >
+              <PackagePlus size={12} />
+              <span>Export mod.toml</span>
+            </button>
+          </div>
         </div>
       )}
 
       <div className={`workbench ${rightPaneOpen ? "" : "no-right"}`}>
-        {/* Left Sidebar */}
+        {/* Left Sidebar (Screens 02-06) */}
         <aside className="pane-sidebar" aria-label="Archives and categories">
           <div className="pane-sidebar-scroll">
             <section className="sidebar-section">
               <div className="sidebar-section-header">
-                <span>Archives</span>
-                <span className="mono tabular">{archives.length}</span>
+                <span>Asset Filter</span>
+              </div>
+              <div className="asset-filter-grid" role="group" aria-label="Asset kind filter">
+                {(
+                  [
+                    ["all", "All"],
+                    ["textures", "Textures"],
+                    ["models", "Models"],
+                    ["audio", "Audio"],
+                    ["metadata", "Metadata"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`asset-filter-btn ${category === id ? "active" : ""}`}
+                    onClick={() => setCategory(id)}
+                    title={`${label} (${counts[id]})`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="asset-filter-btn"
+                  onClick={onOpenModManager}
+                  title="Open Mod Manager"
+                >
+                  Mods
+                </button>
+              </div>
+            </section>
+
+            <section className="sidebar-section">
+              <div className="sidebar-section-header">
+                <span>VFS Archives</span>
+                <span className="mono tabular">{archives.length} RPF</span>
               </div>
               {tree.length > 0 ? (
                 renderTree(tree)
@@ -333,58 +407,27 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   No indexed archives yet.
                 </div>
               )}
-              <button type="button" className="sidebar-item" onClick={onOpenModManager} style={{ marginTop: 4 }}>
-                <span className="sidebar-item-main">
-                  <span style={{ width: 13 }} />
-                  <Layers size={14} color="var(--purple)" />
-                  <span className="truncate">mods/workspace/</span>
-                </span>
-              </button>
-            </section>
-
-            <section className="sidebar-section">
-              <div className="sidebar-section-header">
-                <span>Category</span>
-              </div>
-              {(
-                [
-                  ["all", "All Entries", counts.all, "var(--accent)"],
-                  ["textures", "Textures (.ztd/.ttpf)", counts.textures, "var(--purple)"],
-                  ["models", "Models (.zdr/.zdd)", counts.models, "var(--accent)"],
-                  ["audio", "Audio (.awc)", counts.audio, "var(--green)"],
-                  ["metadata", "Metadata & GXT", counts.metadata, "var(--green)"],
-                  ["raw", "Unverified (.bin)", counts.raw, "var(--amber)"],
-                ] as const
-              ).map(([id, label, count, dotColor]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`sidebar-item ${category === id ? "active" : ""}`}
-                  onClick={() => setCategory(id)}
-                >
-                  <span className="sidebar-item-main">
-                    <span className="status-dot" style={{ background: dotColor }} />
-                    <span className="truncate">{label}</span>
-                  </span>
-                  <span className="mono tabular" style={{ fontSize: 11, color: category === id ? "var(--text)" : "var(--subtle)" }}>
-                    {count}
-                  </span>
-                </button>
-              ))}
             </section>
           </div>
 
           <div className="pane-sidebar-footer">
             <div className="sidebar-summary-card">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
-                <span style={{ fontWeight: 500, color: "var(--text)" }}>
-                  {editMode ? "Sandbox Workspace" : "Active Profile"}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ color: "var(--muted)" }}>Archives Mounted</span>
+                <span className="mono tabular" style={{ color: "var(--text)", fontWeight: 600 }}>
+                  {archives.length}
                 </span>
-                <span className="mono" style={{ color: "var(--accent)" }}>RPF9</span>
               </div>
-              <span className="mono truncate" style={{ fontSize: 11, color: "var(--muted)" }}>
-                {editMode ? `${editState.changes.length} staged edit(s)` : profile.name}
-              </span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ color: "var(--muted)" }}>
+                  {editMode ? "Staged Changes" : "Indexed Entries"}
+                </span>
+                <span className="mono tabular" style={{ color: "var(--accent)", fontWeight: 600 }}>
+                  {editMode
+                    ? editState.changes.length
+                    : archives.reduce((acc, a) => acc + (a.entry_count || 0), 0) || baseEntries.length}
+                </span>
+              </div>
             </div>
           </div>
         </aside>
@@ -393,10 +436,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         <main className="pane-center">
           <div className="pane-center-header">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-              <h1 style={{ margin: 0, fontSize: 15.5, fontWeight: 600, letterSpacing: "-0.01em" }} className="truncate">
+              <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600, letterSpacing: "-0.01em" }} className="truncate">
                 {searchResult ? "Global Search Results" : activeArchive ? activeArchive.virtual_path.split("/").pop() : "Select an Archive"}
               </h1>
-              <span className="pill pill-neutral pill-mono">RPF9</span>
+              <span className="pill pill-neutral pill-mono">
+                {visibleEntries.length} {visibleEntries.length === 1 ? "entry" : "entries"}
+              </span>
               {activeArchive && !searchResult && (
                 <span
                   className={`pill ${
@@ -430,10 +475,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               )}
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-              <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                {visibleEntries.length} of {baseEntries.length} items
-              </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
               {searchResult && (
                 <button type="button" className="btn btn-secondary btn-sm" onClick={onClearSearch}>
                   <X size={12} /> Clear
@@ -468,11 +510,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 <thead>
                   <tr>
                     <th>Name</th>
-                    <th>Category</th>
-                    <th>Schema</th>
+                    <th>Kind</th>
+                    <th>Coverage</th>
                     <th>Storage</th>
-                    <th>Hash</th>
-                    <th className="right">Size</th>
+                    <th className="right">Stored / Decoded</th>
+                    <th>Name Source</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -480,7 +522,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     const isSelected = selectedEntry?.id === entry.id;
                     const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
                     const covClass =
-                      entry.spec_coverage === "verified" ? "pill-green" : "pill-amber";
+                      entry.spec_coverage === "verified"
+                        ? "pill-green"
+                        : entry.spec_coverage === "partial"
+                          ? "pill-amber"
+                          : "pill-red";
 
                     return (
                       <tr
@@ -514,11 +560,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                         <td className="row-muted" style={{ fontSize: 11.5 }}>
                           {storageFormLabel(entry.storage_form)}
                         </td>
-                        <td className="mono tabular row-muted" style={{ fontSize: 11 }}>
-                          {entry.joaat_hex ?? `${entry.name64_hex.slice(0, 10)}…`}
+                        <td className="mono tabular right" style={{ fontSize: 11 }}>
+                          {formatBytes(entry.stored_size)} / {formatBytes(entry.decoded_size)}
                         </td>
-                        <td className="mono tabular right" style={{ fontSize: 11.5 }}>
-                          {formatBytes(entry.decoded_size)}
+                        <td className="mono row-muted" style={{ fontSize: 11 }}>
+                          {entry.name_source}
                         </td>
                       </tr>
                     );
@@ -560,13 +606,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             <section className="staged-drawer" id="staged-drawer" aria-label="Staged Changes">
               <div className="staged-drawer-header">
                 <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                  <Layers size={15} color="var(--accent)" />
-                  <strong style={{ fontSize: 12.5 }}>Staged Changes</strong>
+                  <Layers size={14} color="var(--accent)" />
+                  <strong style={{ fontSize: 12.5 }}>Staged Changeset Drawer</strong>
                   <span className="pill pill-neutral pill-mono" style={{ color: "var(--accent)" }}>
                     {editState.changes.length} {editState.changes.length === 1 ? "file" : "files"}
-                  </span>
-                  <span className="mono truncate" style={{ fontSize: 11, color: "var(--muted)" }}>
-                    mods/workspace/
                   </span>
                 </div>
 
@@ -585,7 +628,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     disabled={editState.changes.length === 0}
                     onClick={() => setExportOpen(true)}
                   >
-                    <PackagePlus size={12} /> Export as Mod
+                    <PackagePlus size={12} /> Export Mod Package
                   </button>
                 </div>
               </div>
@@ -600,18 +643,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <li key={`${ch.archive_rel_path}-${ch.id}`} className="staged-item">
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                         <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-                          MOD
+                          Modified
                         </span>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span style={{ fontWeight: 500, fontSize: 12.5 }}>{ch.entry_path}</span>
-                            <span className="mono tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {formatBytes(ch.new_size)}
-                            </span>
-                          </div>
-                          <div className="mono truncate" style={{ fontSize: 11, color: "var(--subtle)" }}>
-                            {ch.archive_rel_path} → {ch.staged_file}
-                          </div>
+                        <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+                          <span style={{ fontWeight: 500, fontSize: 12 }}>{ch.entry_path}</span>
+                          <span className="mono truncate" style={{ fontSize: 11, color: "var(--subtle)" }}>
+                            {ch.archive_rel_path} · {formatBytes(ch.new_size)}
+                          </span>
                         </div>
                       </div>
                       <button

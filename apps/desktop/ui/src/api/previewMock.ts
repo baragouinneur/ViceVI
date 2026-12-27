@@ -1591,13 +1591,13 @@ export const previewMock = {
   }),
 
   checkForUpdates: async (repo?: string): Promise<UpdateCheckResult> => ({
-    current_version: "0.1.0",
-    latest_version: "0.1.0",
+    current_version: "0.1.5",
+    latest_version: "0.1.5",
     update_available: false,
     status: "up_to_date",
     message: repo?.trim()
-      ? `ViceVI v0.1.0 is up to date (UI Preview — ${repo.trim()}).`
-      : "ViceVI v0.1.0 is up to date (UI Preview).",
+      ? `ViceVI v0.1.5 is up to date (UI Preview — ${repo.trim()}).`
+      : "ViceVI v0.1.5 is up to date (UI Preview).",
     release_name: null,
     release_notes: null,
     published_at: null,
@@ -1608,6 +1608,9 @@ export const previewMock = {
   }),
 
   openReleaseUrl: async (url: string): Promise<void> => {
+    if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/[^\s"'<>`\\]+$/.test(url)) {
+      throw new Error("Only clean https://github.com/ release URLs can be opened.");
+    }
     window.open(url, "_blank", "noopener,noreferrer");
   },
 };

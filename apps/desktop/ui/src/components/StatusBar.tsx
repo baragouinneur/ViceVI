@@ -5,6 +5,7 @@ import { formatBytes } from "../utils/format";
 
 interface StatusBarProps {
   activeProfile: GameProfile | null;
+  archivesCount: number;
   progress: IndexProgress | null;
   onPause: () => void;
   onResume: () => void;
@@ -19,6 +20,7 @@ interface StatusBarProps {
 
 export const StatusBar: React.FC<StatusBarProps> = ({
   activeProfile,
+  archivesCount,
   progress,
   onPause,
   onResume,
@@ -49,16 +51,18 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           ? "dot-accent"
           : "dot-green";
 
+  const indexedArchives = progress?.archives_done || archivesCount;
+
   return (
-    <footer className="status-bar">
+    <footer className="status-bar mono" style={{ fontSize: 11 }}>
       <div className="status-left">
         <span className={`status-dot ${dotClass}`} role="status" aria-label="Workspace status" />
         <span className="truncate">
-          ViceVI v0.1{activeProfile ? ` · ${activeProfile.name}` : " · Profile Manager"}
+          RAGE 9 Engine Ready · {indexedArchives} {indexedArchives === 1 ? "Archive" : "Archives"} Indexed
         </span>
         {isPreviewMode ? (
           <span className="pill pill-neutral pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-            Skip / UI Preview
+            UI Preview
           </span>
         ) : activeProfile?.platform === "synthetic_demo" ? (
           <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
@@ -70,53 +74,59 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       <div className="status-center">
         {progress && progress.state !== "idle" && (
           <div className="index-strip">
-            <span
-              className={`pill pill-mono ${
-                isRunning
-                  ? "pill-accent"
-                  : isPaused
-                    ? "pill-amber"
-                    : progress.state === "failed"
-                      ? "pill-red"
-                      : "pill-green"
-              }`}
-              style={{ padding: "1px 6px", fontSize: 10.5 }}
-            >
-              {progress.state}
-            </span>
-
             {isActive && (
-              <div className="progress-track" aria-label={`Indexing ${pct}%`}>
-                <div className="progress-fill" style={{ width: `${pct}%` }} />
-              </div>
+              <>
+                <span className="truncate" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                  Indexing {progress.current_archive ? progress.current_archive.split("/").pop() : "archives"} (
+                  {progress.archives_done}/{progress.archives_total})
+                </span>
+                <div className="progress-track" aria-label={`Indexing ${pct}%`}>
+                  <div className="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+              </>
             )}
 
-            <span className="mono tabular truncate" style={{ fontSize: 11, color: "var(--muted)" }}>
-              {progress.archives_done}/{progress.archives_total} archives · {progress.entries_indexed} entries
-              {isActive && progress.current_archive ? ` · ${progress.current_archive}` : ""}
-              {isActive && progress.eta_seconds !== null ? ` · ETA ${progress.eta_seconds.toFixed(1)}s` : ""}
-              {progress.archives_skipped_unchanged > 0
-                ? ` (${progress.archives_skipped_unchanged} cached)`
-                : ""}
-            </span>
-
             {isRunning && (
-              <button type="button" className="btn-icon" style={{ width: 22, height: 22 }} onClick={onPause} title="Pause indexing">
-                <Pause size={12} />
+              <button
+                type="button"
+                className="btn-icon btn-icon-bare"
+                style={{ width: 20, height: 20 }}
+                onClick={onPause}
+                title="Pause indexing"
+              >
+                <Pause size={11} />
               </button>
             )}
             {isPaused && (
-              <button type="button" className="btn-icon" style={{ width: 22, height: 22 }} onClick={onResume} title="Resume indexing">
-                <Play size={12} />
+              <button
+                type="button"
+                className="btn-icon btn-icon-bare"
+                style={{ width: 20, height: 20 }}
+                onClick={onResume}
+                title="Resume indexing"
+              >
+                <Play size={11} />
               </button>
             )}
             {isActive && (
-              <button type="button" className="btn-icon" style={{ width: 22, height: 22 }} onClick={onCancel} title="Cancel indexing">
-                <Square size={11} />
+              <button
+                type="button"
+                className="btn-icon btn-icon-bare"
+                style={{ width: 20, height: 20 }}
+                onClick={onCancel}
+                title="Cancel indexing"
+              >
+                <Square size={10} />
               </button>
             )}
             {!isActive && activeProfile && (
-              <button type="button" className="btn-icon" style={{ width: 22, height: 22 }} onClick={onReindex} title="Full reindex">
+              <button
+                type="button"
+                className="btn-icon btn-icon-bare"
+                style={{ width: 20, height: 20 }}
+                onClick={onReindex}
+                title="Full reindex"
+              >
                 <RefreshCw size={11} />
               </button>
             )}
@@ -125,11 +135,13 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               <button
                 type="button"
                 className="pill pill-amber pill-mono"
-                style={{ padding: "1px 6px", fontSize: 10.5 }}
+                style={{ padding: "1px 6px", fontSize: 10 }}
                 onClick={() => setShowWarnings((v) => !v)}
               >
-                <AlertTriangle size={11} />
-                {progress.warnings.length}
+                <AlertTriangle size={10} />
+                <span>
+                  {progress.warnings.length} {progress.warnings.length === 1 ? "warning" : "warnings"}
+                </span>
               </button>
             )}
           </div>
@@ -138,14 +150,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
       <div className="status-right">
         {selectedLabel && (
-          <span className="mono tabular truncate" style={{ maxWidth: 260 }}>
+          <span className="tabular truncate" style={{ maxWidth: 210, color: "var(--subtle)" }}>
             {selectedLabel}
             {selectedSize !== null ? ` · ${formatBytes(selectedSize)}` : ""}
           </span>
         )}
-        <span style={{ fontWeight: 500, color: editMode ? "var(--accent)" : "var(--muted)" }}>
-          {modeLabel}
-        </span>
+        <span style={{ color: "var(--accent)", fontWeight: 500 }}>Engine Status</span>
+        <span style={{ color: "var(--border)" }}>|</span>
+        <span style={{ color: editMode ? "var(--accent)" : "var(--muted)" }}>{modeLabel}</span>
       </div>
 
       {showWarnings && progress && progress.warnings.length > 0 && (

@@ -61,7 +61,10 @@ impl TextTable {
             let size = rd32(data, o + 4)? as usize;
             let ptr = rd64(data, o + 8)?;
             let r_start = voff(ptr, data.len())?;
-            if r_start + size > data.len() {
+            let r_end = r_start
+                .checked_add(size)
+                .ok_or_else(|| AssetError::InvalidFormat("0DRP region size overflow".into()))?;
+            if r_end > data.len() {
                 return Err(AssetError::InvalidFormat("0DRP region out of bounds".into()));
             }
             regions.push((kind, r_start, size));

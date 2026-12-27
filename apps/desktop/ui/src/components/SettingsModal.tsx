@@ -1,5 +1,15 @@
 import React, { useState } from "react";
-import { BookOpen, DownloadCloud, ExternalLink, FolderSync, RefreshCw, X } from "lucide-react";
+import {
+  BookOpen,
+  DownloadCloud,
+  ExternalLink,
+  FolderSync,
+  Minus,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import type {
   GameProfile,
   ImportNameDictionaryStats,
@@ -93,73 +103,126 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     updateResult?.status === "update_available"
       ? "Update Available"
       : updateResult?.status === "up_to_date"
-        ? "Up to Date"
+        ? "Up to date"
         : updateResult?.status === "not_configured"
           ? "Not Configured"
           : "Unavailable";
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings and Hash Dictionaries">
-      <div className="modal-card">
+      <div className="modal-card modal-settings">
         <div className="modal-header">
-          <strong>Settings &amp; Hash Dictionaries</strong>
-          <button type="button" className="btn-icon" onClick={onClose} aria-label="Close settings">
-            <X size={16} />
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <SlidersHorizontal size={15} color="var(--accent)" />
+            <strong style={{ fontSize: 14 }}>Settings &amp; Hash Dictionaries</strong>
+          </div>
+          <button type="button" className="btn-icon btn-icon-sm" onClick={onClose} aria-label="Close settings">
+            <X size={14} />
           </button>
         </div>
 
-        <div className="modal-body">
-          <div className="kv-card">
-            <div className="kv-row">
-              <span className="kv-key">Active Profile</span>
-              <span className="kv-val">{profile.name}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Platform</span>
-              <span className="kv-val">{platformLabel(profile.platform)}</span>
-            </div>
-            <div className="kv-row">
-              <span className="kv-key">Key Source</span>
-              <span className={`pill pill-mono ${keySource === "none" ? "pill-amber" : "pill-green"}`}>
-                {keySource}
+        <div className="modal-body" style={{ gap: 14 }}>
+          {/* Section 1: Active Profile & Key Source (Screen 08) */}
+          <section className="settings-section">
+            <div className="settings-section-head">
+              <strong style={{ fontSize: 13 }}>Active Profile &amp; Key Source</strong>
+              <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+                Profile: {profile.name} · {platformLabel(profile.platform)}
               </span>
             </div>
-            <div className="kv-row">
-              <span className="kv-key">Executable</span>
-              <span className="kv-val mono" style={{ fontSize: 11 }}>{profile.exe_path ?? "Not set"}</span>
-            </div>
-          </div>
 
-          <div className="form-field">
-            <label className="form-label" htmlFor="settings-relink-input">Game Directory (Relink)</label>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                id="settings-relink-input"
-                className="text-input mono"
-                style={{ flex: 1, fontSize: 12 }}
-                value={relinkDir}
-                onChange={(e) => setRelinkDir(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busy || !relinkDir.trim() || relinkDir === profile.game_dir}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onRelink(relinkDir.trim());
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <FolderSync size={13} /> Relink
-              </button>
+            <div className="form-field">
+              <label className="form-label" htmlFor="settings-relink-input">Game Directory</label>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  id="settings-relink-input"
+                  className="text-input mono"
+                  style={{ flex: 1, fontSize: 12 }}
+                  value={relinkDir}
+                  onChange={(e) => setRelinkDir(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busy || !relinkDir.trim() || relinkDir === profile.game_dir}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      await onRelink(relinkDir.trim());
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <FolderSync size={13} />
+                  <span>Change</span>
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="form-field">
-            <label className="form-label" htmlFor="settings-dict-input">Import Hash Dictionary (.txt)</label>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>Key Source</span>
+              <span className={`pill pill-mono ${keySource === "none" ? "pill-amber" : "pill-green"}`}>
+                <span className={`status-dot ${keySource === "none" ? "dot-amber" : "dot-green"}`} style={{ width: 6, height: 6 }} />
+                <span>{keySource === "none" ? "none" : `${keySource} · Verified`}</span>
+              </span>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="form-field">
+                <span className="form-label">External tables.bin (Optional)</span>
+                <div className="text-input mono truncate" style={{ fontSize: 11, color: "var(--subtle)" }}>
+                  {profile.external_tables_path ?? "Auto-detected from runtime"}
+                </div>
+              </div>
+              <div className="form-field">
+                <span className="form-label">External keys.bin (Optional)</span>
+                <div className="text-input mono truncate" style={{ fontSize: 11, color: "var(--subtle)" }}>
+                  {profile.external_keys_path ?? "Auto-detected from runtime"}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, paddingTop: 2 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>Max Nested RPF Depth</span>
+                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  Limits recursive archive mounting depth
+                </span>
+              </div>
+              <div className="depth-stepper" role="group" aria-label="Max nested RPF depth">
+                <button
+                  type="button"
+                  aria-label="Decrease max nested depth"
+                  disabled={maxNestedDepth <= 1}
+                  onClick={() => onChangeMaxNestedDepth(Math.max(1, maxNestedDepth - 1))}
+                >
+                  <Minus size={12} />
+                </button>
+                <span>{maxNestedDepth}</span>
+                <button
+                  type="button"
+                  aria-label="Increase max nested depth"
+                  disabled={maxNestedDepth >= 16}
+                  onClick={() => onChangeMaxNestedDepth(Math.min(16, maxNestedDepth + 1))}
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 2: Hash Dictionaries & Custom Labels (Screen 08) */}
+          <section className="settings-section">
+            <div className="settings-section-head">
+              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <strong style={{ fontSize: 13 }}>Hash Dictionaries &amp; Custom Labels</strong>
+                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  Import community Murmur3 / JOAAT hash lists (.txt / .csv)
+                </span>
+              </div>
+            </div>
+
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 id="settings-dict-input"
@@ -175,7 +238,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 disabled={busy || !dictPath.trim()}
                 onClick={handleImport}
               >
-                <BookOpen size={13} /> Import
+                <BookOpen size={13} />
+                <span>Import Dictionary</span>
               </button>
             </div>
             {dictStats && (
@@ -183,40 +247,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Read {dictStats.lines_read} lines · +{dictStats.entries_added} added · {dictStats.mismatched_hashes} mismatches
               </span>
             )}
-          </div>
+          </section>
 
-          <div className="form-field">
-            <label className="form-label" htmlFor="settings-depth-input">
-              Max Nested RPF9 Indexing Depth: <span className="mono">{maxNestedDepth}</span>
-            </label>
-            <input
-              id="settings-depth-input"
-              type="range"
-              min={1}
-              max={16}
-              value={maxNestedDepth}
-              onChange={(e) => onChangeMaxNestedDepth(Number(e.target.value))}
-            />
-          </div>
-
-          <div className="form-field" style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <label className="form-label" htmlFor="settings-update-repo-input" style={{ margin: 0 }}>
-                Application Updates
-              </label>
-              <span className="pill pill-neutral pill-mono" style={{ fontSize: 10.5 }}>
-                v{updateResult?.current_version ?? "0.1.0"}
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                id="settings-update-repo-input"
-                className="text-input mono"
-                style={{ flex: 1, fontSize: 12 }}
-                value={updateRepo}
-                onChange={(e) => handleRepoChange(e.target.value)}
-                placeholder="owner/ViceVI"
-              />
+          {/* Section 3: Application Updates (Screen 08) */}
+          <section className="settings-section">
+            <div className="settings-section-head">
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <strong style={{ fontSize: 13 }}>Application Updates</strong>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    ViceVI v{updateResult?.current_version ?? "0.1.5"} (GitHub Releases)
+                  </span>
+                  {updateResult && (
+                    <span className={`pill pill-mono ${statusPillClass}`} style={{ fontSize: 10.5 }}>
+                      {statusPillLabel}
+                    </span>
+                  )}
+                </div>
+              </div>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -227,14 +275,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>{checkingUpdates ? "Checking…" : "Check for Updates"}</span>
               </button>
             </div>
+
+            <div className="form-field">
+              <label className="form-label" htmlFor="settings-update-repo-input">GitHub Repository (Optional Override)</label>
+              <input
+                id="settings-update-repo-input"
+                className="text-input mono"
+                style={{ fontSize: 11.5 }}
+                value={updateRepo}
+                onChange={(e) => handleRepoChange(e.target.value)}
+                placeholder="baragouinneur/ViceVI"
+              />
+            </div>
+
             {updateResult && (
-              <div className="kv-card" style={{ gap: 8, padding: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <span className={`pill pill-mono ${statusPillClass}`} style={{ fontSize: 10.5 }}>
-                    {statusPillLabel}
-                  </span>
-                  <span style={{ fontSize: 12, color: "var(--text)" }}>{updateResult.message}</span>
-                </div>
+              <div className="kv-card" style={{ gap: 8, padding: 10, display: "flex", flexDirection: "column" }}>
+                <span style={{ fontSize: 12, color: "var(--text)" }}>{updateResult.message}</span>
                 {updateResult.update_available && (
                   <>
                     {(updateResult.release_name || updateResult.published_at) && (
@@ -287,7 +343,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
             )}
-          </div>
+          </section>
         </div>
 
         <div className="modal-footer" style={{ justifyContent: "space-between" }}>
@@ -299,11 +355,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClose();
             }}
           >
-            <RefreshCw size={13} /> Full Reindex
+            <RefreshCw size={13} />
+            <span>Full Reindex</span>
           </button>
-          <button type="button" className="btn btn-primary" onClick={onClose}>
-            Done
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              Save Settings
+            </button>
+          </div>
         </div>
       </div>
     </div>

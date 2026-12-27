@@ -176,15 +176,19 @@ impl Archive {
                 Ok(payload_bytes[..want].to_vec())
             }
             StorageForm::RawDeflate => {
-                let mut dec = DeflateDecoder::new(&payload_bytes[..]);
-                let mut out = Vec::new();
-                dec.read_to_end(&mut out)
-                    .map_err(|e| RpfError::Decompress(format!("raw deflate failed: {e}")))?;
-                Ok(out)
+                let cap = if entry.location.decoded_size > 0 {
+                    entry.location.decoded_size.min(MAX_DECOMPRESSED_ENTRY_BYTES)
+                } else {
+                    MAX_DECOMPRESSED_ENTRY_BYTES
+                };
+                let dec = DeflateDecoder::new(&payload_bytes[..]);
+                read_bounded(dec, cap, "raw deflate")
             }
             StorageForm::Resource | StorageForm::ChunkedFile => {
                 let mut out = Vec::with_capacity(
-                    usize::try_from(entry.location.decoded_size).unwrap_or(0).min(64 * 1024 * 1024),
+                    usize::try_from(entry.location.decoded_size)
+                        .unwrap_or(0)
+                        .min(64 * 1024 * 1024),
                 );
                 let mut cursor = 0usize;
                 for (i, ch) in entry.chunks.iter().enumerate() {
@@ -198,16 +202,26 @@ impl Archive {
                             payload_bytes.len()
                         ))
                     })?;
+                    let remaining = MAX_DECOMPRESSED_ENTRY_BYTES.saturating_sub(out.len() as u64);
                     match ch.codec {
                         CHUNK_CODEC_STORED => {
+                            if (slice.len() as u64) > remaining {
+                                return Err(RpfError::Decompress(format!(
+                                    "chunk {i} exceeds maximum entry size of {MAX_DECOMPRESSED_ENTRY_BYTES} bytes"
+                                )));
+                            }
                             out.extend_from_slice(slice);
                         }
                         CHUNK_CODEC_ZLIB => {
-                            let mut dec = ZlibDecoder::new(slice);
-                            let mut chunk_out = Vec::new();
-                            dec.read_to_end(&mut chunk_out).map_err(|e| {
-                                RpfError::Decompress(format!("chunk {i} zlib failed: {e}"))
-                            })?;
+                            let expected = ch.decoded_size as u64;
+                            if expected > remaining {
+                                return Err(RpfError::Decompress(format!(
+                                    "chunk {i} declared size {expected} exceeds remaining entry budget {remaining}"
+                                )));
+                            }
+                            let dec = ZlibDecoder::new(slice);
+                            let chunk_out =
+                                read_bounded(dec, expected, &format!("chunk {i} zlib"))?;
                             if chunk_out.len() != ch.decoded_size as usize {
                                 return Err(RpfError::Decompress(format!(
                                     "chunk {i} decoded size mismatch: got {}, expected {}",
@@ -230,5 +244,44 @@ impl Archive {
                 Ok(out)
             }
         }
+    }
+}
+
+/// Hard upper bound on any single decompressed RPF9 entry (512 MiB) to stop zip/zlib bombs.
+pub const MAX_DECOMPRESSED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, max_bytes: u64, context: &str) -> RpfResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| RpfError::Decompress(format!("{context} failed: {e}")))?;
+    if (out.len() as u64) > max_bytes {
+        return Err(RpfError::Decompress(format!(
+            "{context} exceeded maximum allowed decoded size of {max_bytes} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn read_bounded_rejects_decompression_bomb() {
+        // Compress 256 KiB of zeros (~300 bytes compressed) and enforce a 4 KiB cap.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < 1024);
+
+        let dec = ZlibDecoder::new(&compressed[..]);
+        let err = read_bounded(dec, 4096, "test bomb").unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum allowed decoded size"));
     }
 }

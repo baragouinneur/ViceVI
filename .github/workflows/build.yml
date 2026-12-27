@@ -64,17 +64,20 @@ jobs:
 
       - name: Build React UI
         run: |
-          pnpm --dir apps/desktop/ui install --no-frozen-lockfile
+          pnpm --dir apps/desktop/ui install --frozen-lockfile
           pnpm --dir apps/desktop/ui run build
 
       - name: Build Tauri 2 desktop executable
         working-directory: apps/desktop/src-tauri
+        env:
+          VICEVI_UPDATE_REPO: ${{ github.repository }}
         run: cargo build --release -p vicevi-desktop
 
       - name: Build Tauri 2 installers (best-effort)
         working-directory: apps/desktop/src-tauri
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          VICEVI_UPDATE_REPO: ${{ github.repository }}
         run: npx --yes @tauri-apps/cli@^2 build || echo "Bundle step partial/skipped"
 
       - name: Stage release assets
@@ -122,8 +125,11 @@ jobs:
           path: all-assets
           merge-multiple: true
 
-      - name: List downloaded assets
-        run: ls -lh all-assets/
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd all-assets && sha256sum * > SHA256SUMS.txt)
+          cat all-assets/SHA256SUMS.txt
+          ls -lh all-assets/
 
       - name: Create or update GitHub Release
         env:
@@ -136,5 +142,5 @@ jobs:
             gh release create "$TAG" all-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "ViceVI $TAG" \
-              --notes "Cross-platform desktop release of ViceVI (Windows x86_64, macOS, Linux x86_64). Includes portable desktop executables and platform installers when produced."
+              --notes "Cross-platform desktop release of ViceVI (Windows x86_64, macOS, Linux x86_64). Includes portable desktop executables, platform installers, and SHA256SUMS.txt integrity checksums."
           fi
