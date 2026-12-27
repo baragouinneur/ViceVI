@@ -18,6 +18,7 @@ import type {
   SearchQuery,
   SearchResultPage,
   StagedChange,
+  UpdateCheckResult,
 } from "../types/vicevi";
 import { bytesToBase64 } from "../utils/format";
 
@@ -1588,4 +1589,25 @@ export const previewMock = {
     mime: "audio/wav",
     data_base64: state.getWav(),
   }),
+
+  checkForUpdates: async (repo?: string): Promise<UpdateCheckResult> => ({
+    current_version: "0.1.0",
+    latest_version: "0.1.0",
+    update_available: false,
+    status: "up_to_date",
+    message: repo?.trim()
+      ? `ViceVI v0.1.0 is up to date (UI Preview — ${repo.trim()}).`
+      : "ViceVI v0.1.0 is up to date (UI Preview).",
+    release_name: null,
+    release_notes: null,
+    published_at: null,
+    release_url: null,
+    download_url: null,
+    download_name: null,
+    checked_repo: repo?.trim() || null,
+  }),
+
+  openReleaseUrl: async (url: string): Promise<void> => {
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
 };

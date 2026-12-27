@@ -1094,6 +1094,349 @@ pub fn export_audio_stream(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub status: String, // "up_to_date" | "update_available" | "not_configured" | "not_found" | "error"
+    pub message: String,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub release_url: Option<String>,
+    pub download_url: Option<String>,
+    pub download_name: Option<String>,
+    pub checked_repo: Option<String>,
+}
+
+fn validate_github_repo(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("https://github.com/") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("http://github.com/") {
+        s = rest;
+    }
+    s = s.trim_end_matches('/');
+    if let Some(rest) = s.strip_suffix(".git") {
+        s = rest;
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 {
+        return Err("Invalid repository format. Use 'owner/repo'.".into());
+    }
+    for part in &parts {
+        if part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err("Invalid repository name. Use 'owner/repo'.".into());
+        }
+    }
+    Ok(format!("{}/{}", parts[0], parts[1]))
+}
+
+fn parse_semver(s: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let (core, is_prerelease) = match trimmed.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (trimmed, false),
+    };
+    let core = core.split_once('+').map(|(c, _)| c).unwrap_or(core);
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, is_prerelease))
+}
+
+fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let (Some((cm, cn, cp, cpre)), Some((lm, ln, lp, lpre))) =
+        (parse_semver(current), parse_semver(latest))
+    else {
+        return false;
+    };
+    match (lm, ln, lp).cmp(&(cm, cn, cp)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => cpre && !lpre,
+    }
+}
+
+fn pick_platform_asset(assets: &[(String, String)]) -> Option<(String, String)> {
+    let priorities: &[&str] = if cfg!(target_os = "windows") {
+        &["-setup.exe", ".msi", "windows"]
+    } else if cfg!(target_os = "macos") {
+        &[".dmg", "macos"]
+    } else {
+        &[".appimage", ".deb", "linux"]
+    };
+    for token in priorities {
+        if let Some((name, url)) = assets.iter().find(|(n, _)| {
+            let low = n.to_ascii_lowercase();
+            if *token == "windows" {
+                low.contains("windows") && low.ends_with(".exe")
+            } else {
+                low.ends_with(token) || low.contains(token)
+            }
+        }) {
+            return Some((name.clone(), url.clone()));
+        }
+    }
+    None
+}
+
+fn truncate_notes(notes: &str, max_chars: usize) -> String {
+    let trimmed = notes.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+#[derive(serde::Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[tauri::command]
+pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let raw_repo = repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(option_env!("VICEVI_UPDATE_REPO"));
+
+    let Some(raw) = raw_repo else {
+        return Ok(UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            status: "not_configured".into(),
+            message: "Enter a public GitHub release repository (owner/repo) to check for updates.".into(),
+            release_name: None,
+            release_notes: None,
+            published_at: None,
+            release_url: None,
+            download_url: None,
+            download_name: None,
+            checked_repo: None,
+        });
+    };
+
+    let owner_repo = match validate_github_repo(raw) {
+        Ok(r) => r,
+        Err(msg) => {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: msg,
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: None,
+            });
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(format!("ViceVI/{current_version}"))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let api_url = format!("https://api.github.com/repos/{owner_repo}/releases/latest");
+    let resp = match client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: format!("Network error while checking updates: {e}"),
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: Some(owner_repo),
+            });
+        }
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            status: "not_found".into(),
+            message: format!(
+                "No public release found for '{owner_repo}' (the repository may be private or have no releases yet)."
+            ),
+            release_name: None,
+            release_notes: None,
+            published_at: None,
+            release_url: None,
+            download_url: None,
+            download_name: None,
+            checked_repo: Some(owner_repo),
+        });
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            status: "error".into(),
+            message: "GitHub API rate limit reached. Please try again later.".into(),
+            release_name: None,
+            release_notes: None,
+            published_at: None,
+            release_url: None,
+            download_url: None,
+            download_name: None,
+            checked_repo: Some(owner_repo),
+        });
+    }
+    if !status.is_success() {
+        return Ok(UpdateCheckResult {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            status: "error".into(),
+            message: format!("GitHub returned HTTP {}.", status.as_u16()),
+            release_name: None,
+            release_notes: None,
+            published_at: None,
+            release_url: None,
+            download_url: None,
+            download_name: None,
+            checked_repo: Some(owner_repo),
+        });
+    }
+
+    let release: GitHubLatestRelease = match resp.json().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(UpdateCheckResult {
+                current_version,
+                latest_version: None,
+                update_available: false,
+                status: "error".into(),
+                message: format!("Invalid release metadata returned by GitHub: {e}"),
+                release_name: None,
+                release_notes: None,
+                published_at: None,
+                release_url: None,
+                download_url: None,
+                download_name: None,
+                checked_repo: Some(owner_repo),
+            });
+        }
+    };
+
+    let latest_clean = release.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_semver(&current_version, &release.tag_name);
+    let asset_pairs: Vec<(String, String)> = release
+        .assets
+        .iter()
+        .map(|a| (a.name.clone(), a.browser_download_url.clone()))
+        .collect();
+    let picked = pick_platform_asset(&asset_pairs);
+    let message = if update_available {
+        format!("Update available: v{latest_clean} (installed: v{current_version}).")
+    } else {
+        format!("ViceVI v{current_version} is up to date (latest: v{latest_clean}).")
+    };
+
+    Ok(UpdateCheckResult {
+        current_version,
+        latest_version: Some(latest_clean),
+        update_available,
+        status: if update_available {
+            "update_available".into()
+        } else {
+            "up_to_date".into()
+        },
+        message,
+        release_name: release.name,
+        release_notes: release.body.map(|b| truncate_notes(&b, 600)),
+        published_at: release.published_at,
+        release_url: release.html_url,
+        download_name: picked.as_ref().map(|(n, _)| n.clone()),
+        download_url: picked.map(|(_, u)| u),
+        checked_repo: Some(owner_repo),
+    })
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/")
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Only clean https://github.com/ release URLs can be opened.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod dev_sandbox_tests {
     use super::*;
@@ -1123,5 +1466,47 @@ mod dev_sandbox_tests {
             "expected auto_merge_structural on data/handling.meta, got {:?}",
             pf.conflicts
         );
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn validate_github_repo_accepts_clean_and_rejects_bad() {
+        assert_eq!(validate_github_repo("example-org/ViceVI").unwrap(), "example-org/ViceVI");
+        assert_eq!(
+            validate_github_repo("https://github.com/example-org/ViceVI.git").unwrap(),
+            "example-org/ViceVI"
+        );
+        assert!(validate_github_repo("").is_err());
+        assert!(validate_github_repo("only-one-part").is_err());
+        assert!(validate_github_repo("a/b/c").is_err());
+        assert!(validate_github_repo("../ViceVI").is_err());
+        assert!(validate_github_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn is_newer_semver_compares_correctly() {
+        assert!(is_newer_semver("0.1.0", "v0.1.1"));
+        assert!(is_newer_semver("0.1.0", "0.2.0"));
+        assert!(is_newer_semver("0.1.0", "1.0.0"));
+        assert!(is_newer_semver("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer_semver("0.1.0", "v0.1.0"));
+        assert!(!is_newer_semver("0.2.0", "v0.1.9"));
+        assert!(!is_newer_semver("0.2.0", "0.2.0-beta.1"));
+        assert!(!is_newer_semver("0.1.0", "invalid"));
+    }
+
+    #[test]
+    fn pick_platform_asset_matches_current_os() {
+        let assets = vec![
+            ("ViceVI_0.2.0_x64-setup.exe".into(), "https://github.com/o/r/releases/download/v0.2.0/setup.exe".into()),
+            ("ViceVI_0.2.0_aarch64.dmg".into(), "https://github.com/o/r/releases/download/v0.2.0/app.dmg".into()),
+            ("ViceVI_0.2.0_amd64.AppImage".into(), "https://github.com/o/r/releases/download/v0.2.0/app.AppImage".into()),
+        ];
+        let picked = pick_platform_asset(&assets).expect("should match current OS");
+        assert!(picked.1.starts_with("https://github.com/"));
     }
 }

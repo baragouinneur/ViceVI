@@ -20,6 +20,7 @@ import type {
   SearchQuery,
   SearchResultPage,
   StagedChange,
+  UpdateCheckResult,
 } from "../types/vicevi";
 import { previewMock } from "./previewMock";
 
@@ -301,4 +302,15 @@ export const viceviApi = {
     !isUsingPreviewSandbox()
       ? invoke<boolean>("rollback_deploy", { profileId, receiptId })
       : previewMock.rollbackDeploy(profileId, receiptId),
+
+  // Updates (always uses real Tauri backend inside desktop shell)
+  checkForUpdates: (repo?: string) =>
+    isTauriRuntime()
+      ? invoke<UpdateCheckResult>("check_for_updates", { repo: repo ?? null })
+      : previewMock.checkForUpdates(repo),
+
+  openReleaseUrl: (url: string) =>
+    isTauriRuntime()
+      ? invoke<void>("open_release_url", { url })
+      : previewMock.openReleaseUrl(url),
 };

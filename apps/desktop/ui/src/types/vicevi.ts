@@ -271,5 +271,27 @@ export interface ImportNameDictionaryStats {
   mismatched_hashes: number;
 }
 
+export type UpdateCheckStatus =
+  | "up_to_date"
+  | "update_available"
+  | "not_configured"
+  | "not_found"
+  | "error";
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  status: UpdateCheckStatus;
+  message: string;
+  release_name: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  release_url: string | null;
+  download_url: string | null;
+  download_name: string | null;
+  checked_repo: string | null;
+}
+
 export type AppView = "onboarding" | "explorer" | "mods";
 

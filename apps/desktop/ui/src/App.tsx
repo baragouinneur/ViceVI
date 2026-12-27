@@ -645,6 +645,19 @@ export function App() {
           onRelink={(newDir) => handleRelinkProfile(activeProfile.id, newDir)}
           onImportDictionary={(path) => viceviApi.importNameDictionary(activeProfile.id, path)}
           onFullReindex={() => handleStartIndex(true)}
+          onCheckForUpdates={async (repo) => {
+            const res = await viceviApi.checkForUpdates(repo);
+            pushToast(
+              res.status === "update_available"
+                ? "warn"
+                : res.status === "up_to_date"
+                  ? "success"
+                  : "error",
+              res.message
+            );
+            return res;
+          }}
+          onOpenReleaseUrl={(url) => viceviApi.openReleaseUrl(url)}
         />
       )}
 
