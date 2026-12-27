@@ -1,7 +1,7 @@
 //! Global search across indexed archives: FTS5 prefix/token matching, exact hash lookup,
 //! extension/kind/coverage filters, and fuzzy subsequence re-ranking.
 
-use crate::db::{map_entry_row, EntryRow, IndexDb};
+use crate::db::{map_entry_row, EntryRow, EntrySortField, IndexDb, SortDir};
 use crate::IndexResult;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
@@ -15,6 +15,10 @@ pub struct SearchQuery {
     pub spec_coverage: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    #[serde(default)]
+    pub sort_by: Option<EntrySortField>,
+    #[serde(default)]
+    pub sort_dir: Option<SortDir>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +32,10 @@ pub struct SearchResultPage {
 pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResultPage> {
     let limit = if q.limit == 0 { 100 } else { q.limit.min(500) };
     let text = q.text.trim();
+    let order_clause = q
+        .sort_by
+        .unwrap_or(EntrySortField::Name)
+        .sql_order_clause(q.sort_dir.unwrap_or(SortDir::Asc));
 
     // Direct hex hash shortcut (`0x...`).
     if text.starts_with("0x") || text.starts_with("0X") {
@@ -43,7 +51,9 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
         );
         let mut bind: Vec<Value> = vec![Value::Text(pattern.clone()), Value::Text(pattern)];
         append_filters(&mut sql, &mut bind, q);
-        sql.push_str(" ORDER BY e.display_name LIMIT ? OFFSET ?");
+        sql.push(' ');
+        sql.push_str(order_clause);
+        sql.push_str(" LIMIT ? OFFSET ?");
         bind.push(Value::Integer(limit as i64));
         bind.push(Value::Integer(q.offset as i64));
         let mut stmt = db.conn.prepare(&sql)?;
@@ -69,7 +79,9 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
         );
         let mut bind: Vec<Value> = Vec::new();
         append_filters(&mut sql, &mut bind, q);
-        sql.push_str(" ORDER BY e.virtual_path LIMIT ? OFFSET ?");
+        sql.push(' ');
+        sql.push_str(order_clause);
+        sql.push_str(" LIMIT ? OFFSET ?");
         bind.push(Value::Integer(limit as i64));
         bind.push(Value::Integer(q.offset as i64));
         let mut stmt = db.conn.prepare(&sql)?;

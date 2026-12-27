@@ -3,12 +3,18 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ArchiveRow,
   AssetPreview,
+  BatchExtractItem,
+  BatchExtractProgress,
+  BatchExtractResult,
   ChangeSetState,
   DeployPreflight,
   DeployReceipt,
   DetectedInstallation,
+  EntryListPage,
   EntryRow,
+  EntrySortField,
   ExportedAudioStream,
+  ExportedBinary,
   ExtractResult,
   GameProfile,
   ImportNameDictionaryStats,
@@ -19,8 +25,11 @@ import type {
   ProfileValidation,
   SearchQuery,
   SearchResultPage,
+  SortDir,
   StagedChange,
+  StageReplaceResult,
   UpdateCheckResult,
+  VerifiedUpdateDownload,
 } from "../types/vicevi";
 import { previewMock } from "./previewMock";
 
@@ -313,4 +322,130 @@ export const viceviApi = {
     isTauriRuntime()
       ? invoke<void>("open_release_url", { url })
       : previewMock.openReleaseUrl(url),
+
+  downloadAndVerifyUpdate: (downloadUrl: string, assetName: string, checksumsUrl: string) =>
+    isTauriRuntime()
+      ? invoke<VerifiedUpdateDownload>("download_and_verify_update", {
+          downloadUrl,
+          assetName,
+          checksumsUrl,
+        })
+      : previewMock.downloadAndVerifyUpdate(assetName),
+
+  launchVerifiedInstaller: (filePath: string, expectedSha256: string) =>
+    isTauriRuntime()
+      ? invoke<void>("launch_verified_installer", { filePath, expectedSha256 })
+      : previewMock.launchVerifiedInstaller(),
+
+  // v0.2.0 Paged/Sorted Explorer, Batch Extract, Asset Replacement & App Exit
+  listArchiveEntriesPaged: (
+    profileId: string,
+    archiveVirtualPath: string,
+    limit = 500,
+    offset = 0,
+    sortBy: EntrySortField = "name",
+    sortDir: SortDir = "asc"
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<EntryListPage>("list_archive_entries_paged", {
+          profileId,
+          archiveVirtualPath,
+          limit,
+          offset,
+          sortBy,
+          sortDir,
+        })
+      : previewMock.listArchiveEntriesPaged(profileId, archiveVirtualPath, limit, offset, sortBy, sortDir),
+
+  exportTextureDds: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    textureIndex: number
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ExportedBinary>("export_texture_dds", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          textureIndex,
+        })
+      : previewMock.exportTextureDds(),
+
+  stageTextureReplace: (
+    profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    textureIndex: number,
+    sourceFilePath: string,
+    allowAutoResize: boolean
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<StageReplaceResult>("stage_texture_replace", {
+          profileId,
+          archiveRelPath,
+          entryPath,
+          entryName64Hex,
+          typeId,
+          textureIndex,
+          sourceFilePath,
+          allowAutoResize,
+        })
+      : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "texture"),
+
+  stageAudioReplace: (
+    profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    streamIndex: number,
+    wavFilePath: string
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<StageReplaceResult>("stage_audio_replace", {
+          profileId,
+          archiveRelPath,
+          entryPath,
+          entryName64Hex,
+          typeId,
+          streamIndex,
+          wavFilePath,
+        })
+      : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "audio"),
+
+  stageRawReplace: (
+    profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    binFilePath: string
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<StageReplaceResult>("stage_raw_replace", {
+          profileId,
+          archiveRelPath,
+          entryPath,
+          entryName64Hex,
+          typeId,
+          binFilePath,
+        })
+      : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "raw"),
+
+  batchExtractEntries: (profileId: string, items: BatchExtractItem[], destDir: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<BatchExtractResult>("batch_extract_entries", { profileId, items, destDir })
+      : previewMock.batchExtractEntries(items, destDir),
+
+  onBatchExtractProgress: (handler: (progress: BatchExtractProgress) => void): Promise<UnlistenFn> =>
+    !isUsingPreviewSandbox()
+      ? listen<BatchExtractProgress>("vicevi://batch-extract-progress", (e) => handler(e.payload))
+      : Promise.resolve(() => {}),
+
+  exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

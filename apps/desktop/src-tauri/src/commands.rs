@@ -1,15 +1,18 @@
 use crate::state::AppState;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::rbf0_to_xml;
 use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
 use vicevi_assets::raw::inspect_raw;
-use vicevi_assets::texture::codec::{dxgi_format_name, encode_png_rgba};
-use vicevi_assets::texture::ttpf::TtpfStore;
+use vicevi_assets::texture::codec::{
+    decode_png_rgba, dxgi_format_name, encode_png_rgba, resize_rgba_bilinear,
+};
+use vicevi_assets::texture::ttpf::{TtpfStore, TtpfTextureReplacement};
 use vicevi_assets::texture::ztd::ZtdDictionary;
 use vicevi_assets::{
     base64_encode, classify_asset, AssetKind, AssetPreview, PreviewPayload, SpecCoverage,
@@ -19,8 +22,9 @@ use vicevi_crypto::{PlatformKind, PlatformProfile};
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
     auto_detect_installations, run_index, search_entries as run_search, ArchiveRow,
-    DetectedInstallation, EntryRow, IndexConfig, IndexDb, IndexHandle, IndexProgress,
-    ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery, SearchResultPage,
+    DetectedInstallation, EntryListPage, EntryRow, EntrySortField, IndexConfig, IndexDb,
+    IndexHandle, IndexProgress, ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery,
+    SearchResultPage, SortDir,
 };
 use vicevi_mods::{
     ChangeSetState, DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager,
@@ -34,7 +38,10 @@ const SANDBOX_MARKER_FILE: &str = ".vicevi-sandbox";
 const MAX_INDEX_NESTED_DEPTH: usize = 16;
 const MAX_LIST_ENTRIES_LIMIT: usize = 5_000;
 const MAX_STAGED_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXTURE_REPLACE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 fn write_sandbox_marker(dir: &std::path::Path) -> Result<(), String> {
     std::fs::write(dir.join(SANDBOX_MARKER_FILE), b"vicevi-dev-sandbox\n")
@@ -464,6 +471,28 @@ pub fn list_archive_entries(
 }
 
 #[tauri::command]
+pub fn list_archive_entries_paged(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    limit: usize,
+    offset: usize,
+    sort_by: Option<EntrySortField>,
+    sort_dir: Option<SortDir>,
+) -> Result<EntryListPage, String> {
+    let (_, _, db_path) = state.profile(&profile_id)?;
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    db.list_entries_in_archive_paged(
+        &archive_virtual_path,
+        limit.min(MAX_LIST_ENTRIES_LIMIT),
+        offset,
+        sort_by.unwrap_or_default(),
+        sort_dir.unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn search_entries(
     state: State<'_, AppState>,
     profile_id: String,
@@ -472,6 +501,22 @@ pub fn search_entries(
     let (_, _, db_path) = state.profile(&profile_id)?;
     let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
     run_search(&db, &query).map_err(|e| e.to_string())
+}
+
+fn load_staged_payload(
+    pdir: &std::path::Path,
+    archive_virtual_path: &str,
+    entry_name64: u64,
+    type_id: u8,
+) -> Option<Vec<u8>> {
+    let ws = EditWorkspace::open(pdir).ok()?;
+    let id = format!("0x{entry_name64:016x}_t{type_id}");
+    let ch = ws
+        .state
+        .changes
+        .iter()
+        .find(|c| c.archive_rel_path == archive_virtual_path && c.id == id)?;
+    std::fs::read(&ch.staged_file).ok()
 }
 
 #[tauri::command]
@@ -488,17 +533,21 @@ pub fn preview_entry(
     let names = state.names_for(&prof, &pdir.join("names.json"));
     let plat = PlatformProfile::for_kind(prof.platform);
 
-    // Handle loose `.ttpf` stores directly.
+    // Handle loose `.ttpf` stores directly (preferring staged sandbox rebuild if present).
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
-        let segs = safe_virtual_rel_path(&archive_virtual_path)?;
-        let mut ttpf_path = prof.game_dir.clone();
-        for seg in segs {
-            ttpf_path.push(seg);
-        }
-        let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
-        let store = TtpfStore::open(&contained)
-            .map_err(|e| e.to_string())?;
+        let store = if let Some(staged_bytes) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
+            TtpfStore::from_bytes(staged_bytes).map_err(|e| e.to_string())?
+        } else {
+            let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+            let mut ttpf_path = prof.game_dir.clone();
+            for seg in segs {
+                ttpf_path.push(seg);
+            }
+            let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+            TtpfStore::open(&contained).map_err(|e| e.to_string())?
+        };
         let texs = store.textures().map_err(|e| e.to_string())?;
+        let editable_ttpf = !store.has_bcpack_chunks() && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
         let items: Vec<TexturePreviewItem> = texs
             .iter()
             .take(64)
@@ -525,9 +574,11 @@ pub fn preview_entry(
         return Ok(AssetPreview {
             kind: AssetKind::TextureStore,
             coverage: SpecCoverage::Verified,
-            editable: true,
+            editable: editable_ttpf,
             summary: format!("RDS5/ETPF store ({} texture(s))", texs.len()),
-            warnings: None,
+            warnings: (!editable_ttpf).then(|| {
+                vec!["Loose .ttpf store is BCPack-compressed or > 256 MiB (read-only).".into()]
+            }),
             payload: PreviewPayload::Textures { textures: items },
         });
     }
@@ -546,7 +597,13 @@ pub fn preview_entry(
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
 
-    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let data = if let Some(staged) =
+        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+    {
+        staged
+    } else {
+        archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+    };
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, coverage) = classify_asset(entry.location.type_id, ext, Some(&data));
 
@@ -869,6 +926,38 @@ pub fn set_edit_mode(
     Ok(ws.state)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StageReplaceResult {
+    pub change: StagedChange,
+    pub auto_enabled_edit_mode: bool,
+    pub warning: Option<String>,
+}
+
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File '{}' ({:.1} MiB) exceeds safety limit ({} MiB).",
+            path.display(),
+            meta.len() as f64 / (1024.0 * 1024.0),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+}
+
+fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
+    if !ws.state.edit_mode_enabled {
+        ws.set_edit_mode(true).map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn stage_text_edit(
@@ -892,20 +981,301 @@ pub fn stage_text_edit(
     let h64 = u64::from_str_radix(entry_name64_hex.trim_start_matches("0x"), 16)
         .map_err(|e| format!("invalid hash64: {e}"))?;
     let entry = archive
-        .find_entry_by_name64(h64)
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found"))?;
     let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let _ = ensure_edit_mode_enabled(&mut ws)?;
     ws.stage_replacement(
         &archive_rel_path,
         &entry_path,
         h64,
-        type_id,
+        entry.location.type_id,
         "text",
         &orig,
         new_text.as_bytes(),
     )
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_texture_replace(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    texture_index: usize,
+    source_file_path: String,
+    allow_auto_resize: bool,
+) -> Result<StageReplaceResult, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let src_path = PathBuf::from(source_file_path.trim());
+    let src_bytes = read_bounded_file(&src_path, MAX_TEXTURE_REPLACE_BYTES)?;
+    let is_dds = src_bytes.starts_with(b"DDS ")
+        || src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dds"));
+    let is_png = src_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_dds && !is_png {
+        return Err("Unsupported texture file. Please choose a .dds (DX10) or .png image.".into());
+    }
+
+    let mut warning: Option<String> = None;
+
+    // Case A: Loose `.ttpf` store (sandbox rebuild in mods/workspace/ if non-BCPack & <= 256 MiB).
+    if archive_rel_path.to_ascii_lowercase().ends_with(".ttpf") {
+        let segs = safe_virtual_rel_path(&archive_rel_path)?;
+        let mut ttpf_path = prof.game_dir.clone();
+        for seg in segs {
+            ttpf_path.push(seg);
+        }
+        let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+        let orig_bytes = read_bounded_file(&contained, TtpfStore::MAX_EDITABLE_TTPF_BYTES)?;
+        let base_store = if let Some(staged) = load_staged_payload(&pdir, &archive_rel_path, 0, 0) {
+            TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
+        } else {
+            TtpfStore::from_bytes(orig_bytes.clone()).map_err(|e| e.to_string())?
+        };
+        let texs = base_store.textures().map_err(|e| e.to_string())?;
+        let tex = texs
+            .get(texture_index)
+            .ok_or_else(|| "texture index out of range".to_string())?;
+
+        let rebuilt = if is_dds {
+            base_store
+                .rebuild_with_replaced_texture(texture_index, TtpfTextureReplacement::Dds(&src_bytes))
+                .map_err(|e| e.to_string())?
+        } else {
+            let (mut rgba, mut w, mut h) = decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
+            if w != tex.width || h != tex.height {
+                if allow_auto_resize {
+                    warning = Some(format!(
+                        "PNG auto-resized from {w}x{h} to {}x{} (bilinear resampling may soften fine details).",
+                        tex.width, tex.height
+                    ));
+                    rgba = resize_rgba_bilinear(&rgba, w, h, tex.width, tex.height);
+                    w = tex.width;
+                    h = tex.height;
+                } else {
+                    return Err(format!(
+                        "PNG dimensions ({w}x{h}) do not match target texture ({}x{}, DXGI {} / {}). Resize your PNG or enable Auto-resize.",
+                        tex.width,
+                        tex.height,
+                        tex.dxgi,
+                        dxgi_format_name(tex.dxgi)
+                    ));
+                }
+            }
+            base_store
+                .rebuild_with_replaced_texture(
+                    texture_index,
+                    TtpfTextureReplacement::Rgba { rgba: &rgba, w, h },
+                )
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+        let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+        let change = ws
+            .stage_replacement(&archive_rel_path, &entry_path, 0, 0, "texture", &orig_bytes, &rebuilt)
+            .map_err(|e| e.to_string())?;
+        return Ok(StageReplaceResult {
+            change,
+            auto_enabled_edit_mode: auto_enabled,
+            warning,
+        });
+    }
+
+    // Case B: `.ztd` texture dictionary inside RPF9 archive.
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
+    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let mut working = load_staged_payload(&pdir, &archive_rel_path, h64, entry.location.type_id)
+        .unwrap_or_else(|| orig.clone());
+
+    let v_sz = entry
+        .location
+        .virtual_word
+        .map(|w| (w & 0x7FFF_FFF0) as usize)
+        .unwrap_or(0);
+    let dict = ZtdDictionary::parse(&working, v_sz).map_err(|e| e.to_string())?;
+    let tex = dict
+        .textures
+        .get(texture_index)
+        .ok_or_else(|| "texture index out of range".to_string())?;
+
+    if is_dds {
+        dict.replace_from_dds(&mut working, texture_index, &src_bytes)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let (mut rgba, mut w, mut h) = decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
+        if w != tex.width as u32 || h != tex.height as u32 {
+            if allow_auto_resize {
+                warning = Some(format!(
+                    "PNG auto-resized from {w}x{h} to {}x{} (bilinear resampling may soften fine details).",
+                    tex.width, tex.height
+                ));
+                rgba = resize_rgba_bilinear(&rgba, w, h, tex.width as u32, tex.height as u32);
+                w = tex.width as u32;
+                h = tex.height as u32;
+            } else {
+                return Err(format!(
+                    "PNG dimensions ({w}x{h}) do not match target texture ({}x{}, DXGI {} / {}). Resize your PNG or enable Auto-resize.",
+                    tex.width,
+                    tex.height,
+                    tex.dxgi,
+                    dxgi_format_name(tex.dxgi as u32)
+                ));
+            }
+        }
+        dict.replace_from_rgba(&mut working, texture_index, &rgba, w, h)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+    let change = ws
+        .stage_replacement(
+            &archive_rel_path,
+            &entry_path,
+            h64,
+            entry.location.type_id,
+            "texture",
+            &orig,
+            &working,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(StageReplaceResult {
+        change,
+        auto_enabled_edit_mode: auto_enabled,
+        warning,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_audio_replace(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    stream_index: usize,
+    wav_file_path: String,
+) -> Result<StageReplaceResult, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let wav_bytes = read_bounded_file(&PathBuf::from(wav_file_path.trim()), MAX_BINARY_REPLACE_BYTES)?;
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
+    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let working = load_staged_payload(&pdir, &archive_rel_path, h64, entry.location.type_id)
+        .unwrap_or_else(|| orig.clone());
+
+    let awc = AwcContainer::parse(working).map_err(|e| e.to_string())?;
+    let rebuilt = awc
+        .replace_stream_with_wav(stream_index, &wav_bytes)
+        .map_err(|e| e.to_string())?;
+
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+    let change = ws
+        .stage_replacement(
+            &archive_rel_path,
+            &entry_path,
+            h64,
+            entry.location.type_id,
+            "audio",
+            &orig,
+            &rebuilt,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(StageReplaceResult {
+        change,
+        auto_enabled_edit_mode: auto_enabled,
+        warning: None,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_raw_replace(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    bin_file_path: String,
+) -> Result<StageReplaceResult, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let new_bytes = read_bounded_file(&PathBuf::from(bin_file_path.trim()), MAX_BINARY_REPLACE_BYTES)?;
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
+    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+    let change = ws
+        .stage_replacement(
+            &archive_rel_path,
+            &entry_path,
+            h64,
+            entry.location.type_id,
+            "raw",
+            &orig,
+            &new_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(StageReplaceResult {
+        change,
+        auto_enabled_edit_mode: auto_enabled,
+        warning: None,
+    })
 }
 
 #[tauri::command]
@@ -1116,16 +1486,205 @@ pub fn extract_entry_to_file(
     })
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BatchExtractItem {
+    pub archive_virtual_path: String,
+    pub entry_name64_hex: String,
+    pub type_id: u8,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchExtractProgress {
+    pub done: usize,
+    pub total: usize,
+    pub current_name: String,
+    pub bytes_written: u64,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchExtractResult {
+    pub extracted: usize,
+    pub bytes_written: u64,
+    pub dest_dir: String,
+    pub errors: Vec<String>,
+}
+
+fn sanitize_batch_rel_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let mut rel = PathBuf::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') || seg.contains(':') {
+            continue;
+        }
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty() {
+        return Err("empty relative extraction path".into());
+    }
+    Ok(rel)
+}
+
 #[tauri::command]
-pub fn export_audio_stream(
+pub async fn batch_extract_entries(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    items: Vec<BatchExtractItem>,
+    dest_dir: String,
+) -> Result<BatchExtractResult, String> {
+    if items.is_empty() {
+        return Ok(BatchExtractResult {
+            extracted: 0,
+            bytes_written: 0,
+            dest_dir,
+            errors: Vec::new(),
+        });
+    }
+    if items.len() > MAX_LIST_ENTRIES_LIMIT {
+        return Err(format!(
+            "Batch extract capped at {MAX_LIST_ENTRIES_LIMIT} entries per operation."
+        ));
+    }
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let root_dest = PathBuf::from(dest_dir.trim());
+    std::fs::create_dir_all(&root_dest).map_err(|e| format!("failed to create destination folder: {e}"))?;
+    let root_canon = root_dest
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve destination folder: {e}"))?;
+
+    tokio::task::spawn_blocking(move || {
+        let total = items.len();
+        let mut extracted = 0usize;
+        let mut bytes_written = 0u64;
+        let mut errors = Vec::new();
+        let mut archive_cache: std::collections::HashMap<String, Archive> =
+            std::collections::HashMap::new();
+
+        for (idx, item) in items.into_iter().enumerate() {
+            let label = item.relative_path.clone();
+            let step: Result<u64, String> = (|| {
+                let arch_rel = sanitize_batch_rel_path(&item.archive_virtual_path)?;
+                let entry_rel = sanitize_batch_rel_path(&item.relative_path)?;
+                let out_path = root_canon.join(&arch_rel).join(&entry_rel);
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    let parent_canon = parent.canonicalize().map_err(|e| e.to_string())?;
+                    if !parent_canon.starts_with(&root_canon) {
+                        return Err("Refusing path escape outside destination folder".into());
+                    }
+                }
+                let hash64 = u64::from_str_radix(
+                    item.entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+                    16,
+                )
+                .map_err(|e| format!("invalid hash64: {e}"))?;
+
+                let data = if let Some(staged) =
+                    load_staged_payload(&pdir, &item.archive_virtual_path, hash64, item.type_id)
+                {
+                    staged
+                } else {
+                    if !archive_cache.contains_key(&item.archive_virtual_path) {
+                        let arch = open_nested_chain(
+                            &prof.game_dir,
+                            &item.archive_virtual_path,
+                            keys.as_ref(),
+                        )?;
+                        archive_cache.insert(item.archive_virtual_path.clone(), arch);
+                    }
+                    let arch = archive_cache.get(&item.archive_virtual_path).unwrap();
+                    let entry = arch
+                        .entries()
+                        .iter()
+                        .find(|e| e.name64 == hash64 && e.location.type_id == item.type_id)
+                        .or_else(|| arch.find_entry_by_name64(hash64))
+                        .ok_or_else(|| format!("entry {} not found", item.entry_name64_hex))?;
+                    arch.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+                };
+                std::fs::write(&out_path, &data).map_err(|e| e.to_string())?;
+                Ok(data.len() as u64)
+            })();
+
+            match step {
+                Ok(n) => {
+                    extracted += 1;
+                    bytes_written += n;
+                }
+                Err(err) => {
+                    errors.push(format!("{label}: {err}"));
+                }
+            }
+
+            let _ = app.emit(
+                "vicevi://batch-extract-progress",
+                BatchExtractProgress {
+                    done: idx + 1,
+                    total,
+                    current_name: label,
+                    bytes_written,
+                    errors: errors.clone(),
+                },
+            );
+        }
+
+        Ok(BatchExtractResult {
+            extracted,
+            bytes_written,
+            dest_dir: root_canon.display().to_string(),
+            errors,
+        })
+    })
+    .await
+    .map_err(|e| format!("batch extract task panicked: {e}"))?
+}
+
+#[derive(serde::Serialize)]
+pub struct ExportedBinary {
+    pub filename: String,
+    pub ext: String,
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[tauri::command]
+pub fn export_texture_dds(
     state: State<'_, AppState>,
     profile_id: String,
     archive_virtual_path: String,
     entry_name64_hex: String,
     type_id: u8,
-    stream_index: usize,
-) -> Result<ExportedAudioStream, String> {
-    let (prof, _, _) = state.profile(&profile_id)?;
+    texture_index: usize,
+) -> Result<ExportedBinary, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+
+    if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+        let store = if let Some(staged) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
+            TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
+        } else {
+            let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+            let mut ttpf_path = prof.game_dir.clone();
+            for seg in segs {
+                ttpf_path.push(seg);
+            }
+            let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+            TtpfStore::open(&contained).map_err(|e| e.to_string())?
+        };
+        let texs = store.textures().map_err(|e| e.to_string())?;
+        let tex = texs
+            .get(texture_index)
+            .ok_or_else(|| "texture index out of range".to_string())?;
+        let dds = store.export_texture_dds(tex, None).map_err(|e| e.to_string())?;
+        return Ok(ExportedBinary {
+            filename: format!("0x{:016x}.dds", tex.hash),
+            ext: "dds".into(),
+            mime: "image/vnd-ms.dds".into(),
+            data_base64: base64_encode(&dds),
+        });
+    }
+
     let keys = state.keys_for(&prof);
     let hash64 = u64::from_str_radix(
         entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
@@ -1139,7 +1698,57 @@ pub fn export_audio_stream(
         .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
-    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let data = load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+        .unwrap_or_else(|| archive.read_entry(entry, keys.as_ref()).unwrap_or_default());
+    let v_sz = entry
+        .location
+        .virtual_word
+        .map(|w| (w & 0x7FFF_FFF0) as usize)
+        .unwrap_or(0);
+    let dict = ZtdDictionary::parse(&data, v_sz).map_err(|e| e.to_string())?;
+    let tex = dict
+        .textures
+        .get(texture_index)
+        .ok_or_else(|| "texture index out of range".to_string())?;
+    let dds = dict.export_dds(&data, texture_index).map_err(|e| e.to_string())?;
+    Ok(ExportedBinary {
+        filename: format!("{}.dds", tex.name),
+        ext: "dds".into(),
+        mime: "image/vnd-ms.dds".into(),
+        data_base64: base64_encode(&dds),
+    })
+}
+
+#[tauri::command]
+pub fn export_audio_stream(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    stream_index: usize,
+) -> Result<ExportedAudioStream, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+    let data = if let Some(staged) =
+        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+    {
+        staged
+    } else {
+        archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+    };
     let awc = AwcContainer::parse(data).map_err(|e| e.to_string())?;
     let (bytes, ext) = awc.export_stream(stream_index).map_err(|e| e.to_string())?;
     let mime = match ext {
@@ -1152,6 +1761,11 @@ pub fn export_audio_stream(
         mime: mime.to_string(),
         data_base64: base64_encode(&bytes),
     })
+}
+
+#[tauri::command]
+pub fn exit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1167,6 +1781,8 @@ pub struct UpdateCheckResult {
     pub release_url: Option<String>,
     pub download_url: Option<String>,
     pub download_name: Option<String>,
+    pub checksums_url: Option<String>,
+    pub is_official_repo: bool,
     pub checked_repo: Option<String>,
 }
 
@@ -1282,9 +1898,40 @@ struct GitHubLatestRelease {
     assets: Vec<GitHubReleaseAsset>,
 }
 
+fn official_update_repo() -> Option<String> {
+    option_env!("VICEVI_UPDATE_REPO")
+        .and_then(|raw| validate_github_repo(raw).ok())
+}
+
+fn empty_update_result(
+    current_version: String,
+    status: &str,
+    message: String,
+    checked_repo: Option<String>,
+    is_official_repo: bool,
+) -> UpdateCheckResult {
+    UpdateCheckResult {
+        current_version,
+        latest_version: None,
+        update_available: false,
+        status: status.into(),
+        message,
+        release_name: None,
+        release_notes: None,
+        published_at: None,
+        release_url: None,
+        download_url: None,
+        download_name: None,
+        checksums_url: None,
+        is_official_repo,
+        checked_repo,
+    }
+}
+
 #[tauri::command]
 pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let official = official_update_repo();
     let raw_repo = repo
         .as_deref()
         .map(str::trim)
@@ -1292,41 +1939,30 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         .or(option_env!("VICEVI_UPDATE_REPO"));
 
     let Some(raw) = raw_repo else {
-        return Ok(UpdateCheckResult {
+        return Ok(empty_update_result(
             current_version,
-            latest_version: None,
-            update_available: false,
-            status: "not_configured".into(),
-            message: "Enter a public GitHub release repository (owner/repo) to check for updates.".into(),
-            release_name: None,
-            release_notes: None,
-            published_at: None,
-            release_url: None,
-            download_url: None,
-            download_name: None,
-            checked_repo: None,
-        });
+            "not_configured",
+            "Enter a public GitHub release repository (owner/repo) to check for updates.".into(),
+            None,
+            false,
+        ));
     };
 
     let owner_repo = match validate_github_repo(raw) {
         Ok(r) => r,
         Err(msg) => {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: msg,
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: None,
-            });
+                "error",
+                msg,
+                None,
+                false,
+            ));
         }
     };
+    let is_official = official
+        .as_deref()
+        .is_some_and(|off| off.eq_ignore_ascii_case(&owner_repo));
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -1344,147 +1980,91 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
     {
         Ok(r) => r,
         Err(e) => {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: format!("Network error while checking updates: {e}"),
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: Some(owner_repo),
-            });
+                "error",
+                format!("Network error while checking updates: {e}"),
+                Some(owner_repo),
+                is_official,
+            ));
         }
     };
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(UpdateCheckResult {
+        return Ok(empty_update_result(
             current_version,
-            latest_version: None,
-            update_available: false,
-            status: "not_found".into(),
-            message: format!(
+            "not_found",
+            format!(
                 "No public release found for '{owner_repo}' (the repository may be private or have no releases yet)."
             ),
-            release_name: None,
-            release_notes: None,
-            published_at: None,
-            release_url: None,
-            download_url: None,
-            download_name: None,
-            checked_repo: Some(owner_repo),
-        });
+            Some(owner_repo),
+            is_official,
+        ));
     }
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Ok(UpdateCheckResult {
+        return Ok(empty_update_result(
             current_version,
-            latest_version: None,
-            update_available: false,
-            status: "error".into(),
-            message: "GitHub API rate limit reached. Please try again later.".into(),
-            release_name: None,
-            release_notes: None,
-            published_at: None,
-            release_url: None,
-            download_url: None,
-            download_name: None,
-            checked_repo: Some(owner_repo),
-        });
+            "error",
+            "GitHub API rate limit reached. Please try again later.".into(),
+            Some(owner_repo),
+            is_official,
+        ));
     }
     if !status.is_success() {
-        return Ok(UpdateCheckResult {
+        return Ok(empty_update_result(
             current_version,
-            latest_version: None,
-            update_available: false,
-            status: "error".into(),
-            message: format!("GitHub returned HTTP {}.", status.as_u16()),
-            release_name: None,
-            release_notes: None,
-            published_at: None,
-            release_url: None,
-            download_url: None,
-            download_name: None,
-            checked_repo: Some(owner_repo),
-        });
+            "error",
+            format!("GitHub returned HTTP {}.", status.as_u16()),
+            Some(owner_repo),
+            is_official,
+        ));
     }
 
     if let Some(len) = resp.content_length() {
         if len > MAX_UPDATE_RESPONSE_BYTES as u64 {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: "Release metadata response exceeded safety size limit.".into(),
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: Some(owner_repo),
-            });
+                "error",
+                "Release metadata response exceeded safety size limit.".into(),
+                Some(owner_repo),
+                is_official,
+            ));
         }
     }
 
     let body_bytes = match resp.bytes().await {
         Ok(b) if b.len() <= MAX_UPDATE_RESPONSE_BYTES => b,
         Ok(_) => {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: "Release metadata response exceeded safety size limit.".into(),
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: Some(owner_repo),
-            });
+                "error",
+                "Release metadata response exceeded safety size limit.".into(),
+                Some(owner_repo),
+                is_official,
+            ));
         }
         Err(e) => {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: format!("Network error reading GitHub release metadata: {e}"),
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: Some(owner_repo),
-            });
+                "error",
+                format!("Network error reading GitHub release metadata: {e}"),
+                Some(owner_repo),
+                is_official,
+            ));
         }
     };
 
     let release: GitHubLatestRelease = match serde_json::from_slice(&body_bytes) {
         Ok(r) => r,
         Err(e) => {
-            return Ok(UpdateCheckResult {
+            return Ok(empty_update_result(
                 current_version,
-                latest_version: None,
-                update_available: false,
-                status: "error".into(),
-                message: format!("Invalid release metadata returned by GitHub: {e}"),
-                release_name: None,
-                release_notes: None,
-                published_at: None,
-                release_url: None,
-                download_url: None,
-                download_name: None,
-                checked_repo: Some(owner_repo),
-            });
+                "error",
+                format!("Invalid release metadata returned by GitHub: {e}"),
+                Some(owner_repo),
+                is_official,
+            ));
         }
     };
 
@@ -1497,6 +2077,10 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         .map(|a| (a.name.clone(), a.browser_download_url.clone()))
         .collect();
     let picked = pick_platform_asset(&asset_pairs);
+    let checksums_url = asset_pairs
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|(_, u)| u.clone());
     let safe_release_url = release
         .html_url
         .filter(|u| validate_release_url(u).is_ok());
@@ -1522,6 +2106,8 @@ pub async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult
         release_url: safe_release_url,
         download_name: picked.as_ref().map(|(n, _)| n.clone()),
         download_url: picked.map(|(_, u)| u),
+        checksums_url,
+        is_official_repo: is_official,
         checked_repo: Some(owner_repo),
     })
 }
@@ -1555,6 +2141,269 @@ fn validate_release_url(url: &str) -> Result<(), String> {
         if seg.is_empty() || *seg == "." || *seg == ".." {
             return Err("Release URL contains invalid path segment.".into());
         }
+    }
+    Ok(())
+}
+
+fn validate_official_download_url(url: &str, official_repo: &str) -> Result<(), String> {
+    validate_release_url(url)?;
+    let expected_prefix = format!("https://github.com/{official_repo}/releases/download/");
+    if !url
+        .to_ascii_lowercase()
+        .starts_with(&expected_prefix.to_ascii_lowercase())
+    {
+        return Err(format!(
+            "Refusing in-app update download: URL does not belong to official release repository '{official_repo}'."
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_asset_filename(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!("Invalid release asset filename '{trimmed}'."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_sha256sums(contents: &str, target_filename: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let clean_name = raw_name.trim_start_matches('*').trim_start_matches("./");
+        if clean_name == target_filename {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn github_cdn_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading release asset.");
+        }
+        let url = attempt.url();
+        let is_https = url.scheme() == "https";
+        let allowed_host = matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        );
+        if is_https && allowed_host {
+            attempt.follow()
+        } else {
+            attempt.error("Refused redirect outside official HTTPS GitHub release CDN hosts.")
+        }
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifiedUpdateDownload {
+    pub file_path: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub bytes_written: u64,
+}
+
+fn updates_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("failed to resolve app cache dir: {e}"))?;
+    let dir = base.join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create updates cache dir: {e}"))?;
+    Ok(dir)
+}
+
+#[tauri::command]
+pub async fn download_and_verify_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    checksums_url: String,
+) -> Result<VerifiedUpdateDownload, String> {
+    let official_repo = official_update_repo().ok_or_else(|| {
+        "In-app verified downloads are enabled only in official release builds (VICEVI_UPDATE_REPO unset).".to_string()
+    })?;
+    validate_official_download_url(&download_url, &official_repo)?;
+    validate_official_download_url(&checksums_url, &official_repo)?;
+    let safe_name = sanitize_asset_filename(&asset_name)?;
+
+    let current_version = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(github_cdn_redirect_policy())
+        .user_agent(format!("ViceVI/{current_version}"))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    // 1. Download and parse mandatory SHA256SUMS.txt first.
+    let sums_resp = client
+        .get(&checksums_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {e}"))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "Failed to fetch SHA256SUMS.txt (HTTP {}). Refusing unverified update.",
+            sums_resp.status().as_u16()
+        ));
+    }
+    let sums_bytes = sums_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+    if sums_bytes.len() > MAX_UPDATE_RESPONSE_BYTES {
+        return Err("SHA256SUMS.txt exceeded safety size limit.".into());
+    }
+    let sums_text = String::from_utf8(sums_bytes.to_vec())
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
+    let expected_sha256 = parse_sha256sums(&sums_text, &safe_name).ok_or_else(|| {
+        format!("SHA256SUMS.txt does not contain a valid SHA-256 entry for '{safe_name}'. Refusing download.")
+    })?;
+
+    // 2. Download installer into <app_cache_dir>/updates/<safe_name> while hashing.
+    let cache_dir = updates_cache_dir(&app)?;
+    let target_path = cache_dir.join(&safe_name);
+    let _ = std::fs::remove_file(&target_path);
+
+    let mut asset_resp = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update installer: {e}"))?;
+    if !asset_resp.status().is_success() {
+        return Err(format!(
+            "Update download failed with HTTP {}.",
+            asset_resp.status().as_u16()
+        ));
+    }
+    if let Some(cl) = asset_resp.content_length() {
+        if cl > MAX_UPDATE_DOWNLOAD_BYTES {
+            return Err("Update installer exceeds 256 MiB safety cap.".into());
+        }
+    }
+
+    let mut file = std::fs::File::create(&target_path)
+        .map_err(|e| format!("Failed to create update file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total_written = 0u64;
+    use std::io::Write;
+
+    while let Some(chunk) = asset_resp
+        .chunk()
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&target_path);
+            format!("Network error while downloading update: {e}")
+        })?
+    {
+        total_written = total_written.saturating_add(chunk.len() as u64);
+        if total_written > MAX_UPDATE_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&target_path);
+            return Err("Update installer exceeded 256 MiB safety cap; deleted.".into());
+        }
+        hasher.update(&chunk);
+        if let Err(e) = file.write_all(&chunk) {
+            drop(file);
+            let _ = std::fs::remove_file(&target_path);
+            return Err(format!("Failed writing update file: {e}"));
+        }
+    }
+    file.flush().map_err(|e| format!("Failed flushing update file: {e}"))?;
+    drop(file);
+
+    // 3. Enforce exact SHA-256 integrity match — delete immediately on mismatch.
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = std::fs::remove_file(&target_path);
+        return Err(format!(
+            "SHA-256 mismatch for '{safe_name}'! Expected {expected_sha256}, got {actual_sha256}. File deleted."
+        ));
+    }
+
+    Ok(VerifiedUpdateDownload {
+        file_path: target_path.display().to_string(),
+        file_name: safe_name,
+        sha256: actual_sha256,
+        bytes_written: total_written,
+    })
+}
+
+#[tauri::command]
+pub fn launch_verified_installer(
+    app: AppHandle,
+    file_path: String,
+    expected_sha256: String,
+) -> Result<(), String> {
+    let _official_repo = official_update_repo().ok_or_else(|| {
+        "Installer launch is restricted to official release builds (VICEVI_UPDATE_REPO unset).".to_string()
+    })?;
+    let cache_dir = updates_cache_dir(&app)?;
+    let contained = ensure_within_dir(&cache_dir, &PathBuf::from(file_path.trim()))?;
+
+    // Re-hash right before launch to prevent TOCTOU tampering.
+    let bytes = read_bounded_file(&contained, MAX_UPDATE_DOWNLOAD_BYTES)?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected_sha256.trim().to_ascii_lowercase() {
+        let _ = std::fs::remove_file(&contained);
+        return Err("Installer integrity check failed prior to launch; file deleted.".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let is_msi = contained
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+        if is_msi {
+            std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(&contained)
+                .spawn()
+                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+        } else {
+            std::process::Command::new(&contained)
+                .spawn()
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&contained)
+            .spawn()
+            .map_err(|e| format!("Failed to open installer: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&contained)
+            .spawn()
+            .map_err(|e| format!("Failed to open update package: {e}"))?;
     }
     Ok(())
 }
@@ -1648,6 +2497,13 @@ mod dev_sandbox_tests {
         assert!(ensure_within_dir(&game_dir, &inside).is_ok());
         assert!(ensure_within_dir(&game_dir, &outside).is_err());
     }
+
+    #[test]
+    fn sanitize_batch_rel_path_strips_traversal() {
+        let p = sanitize_batch_rel_path("../common.rpf\\..\\data/handling.meta").unwrap();
+        assert_eq!(p, PathBuf::from("common.rpf/data/handling.meta"));
+        assert!(sanitize_batch_rel_path("../../..").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1670,14 +2526,52 @@ mod update_tests {
 
     #[test]
     fn validate_release_url_enforces_strict_github_releases() {
-        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/tag/v0.1.5").is_ok());
-        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/download/v0.1.5/ViceVI.exe").is_ok());
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/tag/v0.2.0").is_ok());
+        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0/ViceVI.exe").is_ok());
         assert!(validate_release_url("https://github.com/baragouinneur/ViceVI").is_err());
         assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/../../evil").is_err());
         assert!(validate_release_url("https://github.com/o/r/releases/tag/v1?x=1&cmd=calc").is_err());
         assert!(validate_release_url("https://github.com/o/r/releases/tag/v1\"calc").is_err());
         assert!(validate_release_url("https://evil.example/baragouinneur/ViceVI/releases/tag/v1").is_err());
         assert!(validate_release_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn validate_official_download_url_locks_repository() {
+        assert!(validate_official_download_url(
+            "https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0/ViceVI-setup.exe",
+            "baragouinneur/ViceVI"
+        )
+        .is_ok());
+        assert!(validate_official_download_url(
+            "https://github.com/attacker/ViceVI/releases/download/v0.2.0/ViceVI-setup.exe",
+            "baragouinneur/ViceVI"
+        )
+        .is_err());
+        assert!(validate_official_download_url(
+            "https://github.com/baragouinneur/ViceVI/releases/tag/v0.2.0",
+            "baragouinneur/ViceVI"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_sha256sums_matches_standard_and_binary_star_formats() {
+        let sums = "\
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ViceVI_0.2.0_x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *ViceVI-linux-x86_64
+not_a_hash  ViceVI_bad.exe
+";
+        assert_eq!(
+            parse_sha256sums(sums, "ViceVI_0.2.0_x64-setup.exe").as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "ViceVI-linux-x86_64").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_sha256sums(sums, "ViceVI_bad.exe").is_none());
+        assert!(parse_sha256sums(sums, "missing.exe").is_none());
     }
 
     #[test]

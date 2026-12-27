@@ -32,8 +32,8 @@
   --purple: #da8fff;
   --purple-bg: rgba(218, 143, 255, 0.12);
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -44,6 +44,7 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.44);
   --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.6);
 
+  --menubar-h: 28px;
   --toolbar-h: 48px;
   --statusbar-h: 30px;
   --sidebar-w: 242px;

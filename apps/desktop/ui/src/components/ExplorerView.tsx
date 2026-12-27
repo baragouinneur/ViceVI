@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
+  ArrowUp,
   Box,
   ChevronDown,
   ChevronRight,
   Code2,
+  Download,
   FileQuestion,
   FolderOpen,
   Image as ImageIcon,
@@ -18,15 +21,18 @@ import {
   Volume2,
   X,
 } from "lucide-react";
+import { pickFolderDialog } from "../api/dialogs";
 import type {
   ArchiveRow,
   AssetKind,
   AssetPreview,
   ChangeSetState,
   EntryRow,
+  EntrySortField,
   ExportedAudioStream,
   GameProfile,
   SearchResultPage,
+  SortDir,
 } from "../types/vicevi";
 import {
   assetKindShort,
@@ -38,24 +44,50 @@ import { InspectorPane } from "./InspectorPane";
 
 export type CategoryFilter = "all" | "textures" | "models" | "audio" | "metadata" | "raw";
 
+const ROW_HEIGHT = 34;
+const OVERSCAN = 12;
+
 interface ExplorerViewProps {
   profile: GameProfile;
   archives: ArchiveRow[];
   selectedArchivePath: string | null;
   onSelectArchive: (virtualPath: string) => void;
   entries: EntryRow[];
+  totalInArchive: number;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+  sortBy: EntrySortField;
+  sortDir: SortDir;
+  onChangeSort: (field: EntrySortField) => void;
   searchResult: SearchResultPage | null;
   onClearSearch: () => void;
   selectedEntry: EntryRow | null;
-  onSelectEntry: (entry: EntryRow) => void;
+  selectedEntryIds: Set<number>;
+  onSelectEntry: (entry: EntryRow, opts?: { ctrl?: boolean; shift?: boolean; visible?: EntryRow[] }) => void;
+  onToggleSelectAll: (visible: EntryRow[]) => void;
+  onBatchExtract: (entriesToExtract: EntryRow[]) => void;
   preview: AssetPreview | null;
   previewLoading: boolean;
   viewMode: "list" | "grid";
   rightPaneOpen: boolean;
   editState: ChangeSetState;
+  dragActive?: boolean;
+  exportSignal?: number;
   onExtract: () => void;
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
+  onExportTextureDds: (textureIndex: number) => Promise<void>;
+  onReplaceTexture: (
+    textureIndex: number,
+    sourceFilePath: string,
+    allowAutoResize: boolean
+  ) => Promise<void>;
+  onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
+  onReplaceRawBin: (binFilePath: string) => Promise<void>;
+  onActiveTextureIndexChange?: (idx: number) => void;
+  onTextureAutoResizeChange?: (enabled: boolean) => void;
+  onActiveAudioStreamChange?: (streamIndex: number) => void;
   onRevertChange: (archiveRelPath: string, changeId: string) => Promise<void>;
   onRevertAll: () => Promise<void>;
   onExportAsMod: (
@@ -154,18 +186,37 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   selectedArchivePath,
   onSelectArchive,
   entries,
+  totalInArchive,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+  sortBy,
+  sortDir,
+  onChangeSort,
   searchResult,
   onClearSearch,
   selectedEntry,
+  selectedEntryIds,
   onSelectEntry,
+  onToggleSelectAll,
+  onBatchExtract,
   preview,
   previewLoading,
   viewMode,
   rightPaneOpen,
   editState,
+  dragActive = false,
+  exportSignal = 0,
   onExtract,
   onRenameLabel,
   onStageTextEdit,
+  onExportTextureDds,
+  onReplaceTexture,
+  onReplaceAudioWav,
+  onReplaceRawBin,
+  onActiveTextureIndexChange,
+  onTextureAutoResizeChange,
+  onActiveAudioStreamChange,
   onRevertChange,
   onRevertAll,
   onExportAsMod,
@@ -185,6 +236,27 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [modOutDir, setModOutDir] = useState(`${profile.game_dir}/mods/exported-mod`);
   const [autoInstall, setAutoInstall] = useState(true);
   const [exportBusy, setExportBusy] = useState(false);
+
+  // Virtualizer scroll metrics
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(640);
+
+  useEffect(() => {
+    if (exportSignal > 0 && editState.changes.length > 0) {
+      setExportOpen(true);
+    }
+  }, [exportSignal, editState.changes.length]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateHeight = () => setViewportH(el.clientHeight || 640);
+    updateHeight();
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const editMode = editState.edit_mode_enabled;
   const stagedByArchive = useMemo(() => {
@@ -219,6 +291,36 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
   const tree = useMemo(() => buildArchiveTree(archives), [archives]);
   const activeArchive = archives.find((a) => a.virtual_path === selectedArchivePath) ?? null;
+
+  const selectedVisibleEntries = useMemo(
+    () => visibleEntries.filter((e) => selectedEntryIds.has(e.id)),
+    [visibleEntries, selectedEntryIds]
+  );
+  const allVisibleSelected =
+    visibleEntries.length > 0 && selectedVisibleEntries.length === visibleEntries.length;
+
+  // Lightweight virtualized row window (activates cleanly for any list length)
+  const useVirtual = visibleEntries.length > 120;
+  const startIdx = useVirtual ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN) : 0;
+  const visibleCount = useVirtual ? Math.ceil(viewportH / ROW_HEIGHT) + OVERSCAN * 2 : visibleEntries.length;
+  const endIdx = Math.min(visibleEntries.length, startIdx + visibleCount);
+  const windowRows = useVirtual ? visibleEntries.slice(startIdx, endIdx) : visibleEntries;
+  const topSpacerH = useVirtual ? startIdx * ROW_HEIGHT : 0;
+  const bottomSpacerH = useVirtual ? Math.max(0, (visibleEntries.length - endIdx) * ROW_HEIGHT) : 0;
+
+  const renderSortButton = (field: EntrySortField, label: string) => {
+    const active = sortBy === field;
+    return (
+      <button
+        type="button"
+        className={`sort-th-btn ${active ? "active" : ""}`}
+        onClick={() => onChangeSort(field)}
+      >
+        <span>{label}</span>
+        {active && (sortDir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+      </button>
+    );
+  };
 
   const renderTree = (nodes: ArchiveTreeNode[]): React.ReactNode =>
     nodes.map((node) => {
@@ -357,7 +459,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       )}
 
       <div className={`workbench ${rightPaneOpen ? "" : "no-right"}`}>
-        {/* Left Sidebar (Screens 02-06) */}
+        {/* Left Sidebar */}
         <aside className="pane-sidebar" aria-label="Archives and categories">
           <div className="pane-sidebar-scroll">
             <section className="sidebar-section">
@@ -432,7 +534,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           </div>
         </aside>
 
-        {/* Center Pane: File List / Grid + Staged Drawer */}
+        {/* Center Pane: Virtualized Sortable Table / Grid + Staged Drawer */}
         <main className="pane-center">
           <div className="pane-center-header">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -440,7 +542,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 {searchResult ? "Global Search Results" : activeArchive ? activeArchive.virtual_path.split("/").pop() : "Select an Archive"}
               </h1>
               <span className="pill pill-neutral pill-mono">
-                {visibleEntries.length} {visibleEntries.length === 1 ? "entry" : "entries"}
+                {searchResult
+                  ? `${visibleEntries.length} results`
+                  : totalInArchive > entries.length
+                    ? `${visibleEntries.length} / ${totalInArchive} entries`
+                    : `${visibleEntries.length} ${visibleEntries.length === 1 ? "entry" : "entries"}`}
               </span>
               {activeArchive && !searchResult && (
                 <span
@@ -476,6 +582,16 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              {selectedVisibleEntries.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onBatchExtract(selectedVisibleEntries)}
+                >
+                  <Download size={12} />
+                  <span>Extract Selected ({selectedVisibleEntries.length})</span>
+                </button>
+              )}
               {searchResult && (
                 <button type="button" className="btn btn-secondary btn-sm" onClick={onClearSearch}>
                   <X size={12} /> Clear
@@ -487,7 +603,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             </div>
           </div>
 
-          <div className="pane-center-scroll">
+          <div
+            className="pane-center-scroll"
+            ref={scrollRef}
+            onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          >
             {activeArchive?.status !== "ok" && activeArchive?.error_message && !searchResult && (
               <div className="alert-banner alert-red" style={{ margin: 16 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -506,71 +626,133 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 <span style={{ fontSize: 12 }}>Select another archive or clear your category/search filters.</span>
               </div>
             ) : viewMode === "list" ? (
-              <table className="entry-table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Kind</th>
-                    <th>Coverage</th>
-                    <th>Storage</th>
-                    <th className="right">Stored / Decoded</th>
-                    <th>Name Source</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleEntries.map((entry) => {
-                    const isSelected = selectedEntry?.id === entry.id;
-                    const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
-                    const covClass =
-                      entry.spec_coverage === "verified"
-                        ? "pill-green"
-                        : entry.spec_coverage === "partial"
-                          ? "pill-amber"
-                          : "pill-red";
-
-                    return (
-                      <tr
-                        key={`${entry.archive_path}-${entry.id}`}
-                        className={isSelected ? "selected" : ""}
-                        aria-selected={isSelected}
-                        onClick={() => onSelectEntry(entry)}
-                      >
-                        <td>
-                          <div className="entry-name-cell">
-                            <EntryIcon kind={entry.asset_kind} className="row-icon" />
-                            <span className="truncate" style={{ fontWeight: isSelected ? 600 : 400 }}>
-                              {entry.display_name}
-                            </span>
-                            {isStaged && (
-                              <span className="pill pill-accent pill-mono pill-row-override" style={{ padding: "0 5px", fontSize: 10 }}>
-                                M
-                              </span>
-                            )}
-                            {entry.is_encrypted && <Lock size={11} className="row-muted" />}
-                          </div>
-                        </td>
-                        <td className="mono row-muted" style={{ fontSize: 11.5 }}>
-                          {assetKindShort(entry.asset_kind, entry.extension)}
-                        </td>
-                        <td>
-                          <span className={`pill ${covClass} pill-row-override`} style={{ padding: "1px 6px", fontSize: 10.5 }}>
-                            {coverageLabel(entry.spec_coverage)}
-                          </span>
-                        </td>
-                        <td className="row-muted" style={{ fontSize: 11.5 }}>
-                          {storageFormLabel(entry.storage_form)}
-                        </td>
-                        <td className="mono tabular right" style={{ fontSize: 11 }}>
-                          {formatBytes(entry.stored_size)} / {formatBytes(entry.decoded_size)}
-                        </td>
-                        <td className="mono row-muted" style={{ fontSize: 11 }}>
-                          {entry.name_source}
-                        </td>
+              <>
+                <table className="entry-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 28, paddingRight: 0 }}>
+                        <input
+                          type="checkbox"
+                          className="entry-checkbox"
+                          aria-label="Select all visible entries"
+                          checked={allVisibleSelected}
+                          onChange={() => onToggleSelectAll(visibleEntries)}
+                        />
+                      </th>
+                      <th>{renderSortButton("name", "Name")}</th>
+                      <th>{renderSortButton("kind", "Kind")}</th>
+                      <th>{renderSortButton("coverage", "Coverage")}</th>
+                      <th>{renderSortButton("storage", "Storage")}</th>
+                      <th className="right">{renderSortButton("size", "Size")}</th>
+                      <th>Source</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topSpacerH > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={7} style={{ height: topSpacerH, padding: 0, border: 0 }} />
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    )}
+                    {windowRows.map((entry) => {
+                      const isPrimarySelected = selectedEntry?.id === entry.id;
+                      const isMultiChecked = selectedEntryIds.has(entry.id);
+                      const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
+                      const covClass =
+                        entry.spec_coverage === "verified"
+                          ? "pill-green"
+                          : entry.spec_coverage === "partial"
+                            ? "pill-amber"
+                            : "pill-red";
+
+                      return (
+                        <tr
+                          key={`${entry.archive_path}-${entry.id}`}
+                          className={isPrimarySelected ? "selected" : isMultiChecked ? "multi-selected" : ""}
+                          style={{ height: ROW_HEIGHT }}
+                          aria-selected={isPrimarySelected || isMultiChecked}
+                          onClick={(e) =>
+                            onSelectEntry(entry, {
+                              ctrl: e.ctrlKey || e.metaKey,
+                              shift: e.shiftKey,
+                              visible: visibleEntries,
+                            })
+                          }
+                        >
+                          <td
+                            style={{ width: 28, paddingRight: 0 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectEntry(entry, { ctrl: true, visible: visibleEntries });
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              className="entry-checkbox"
+                              checked={isMultiChecked}
+                              onChange={() => {}}
+                              aria-label={`Select ${entry.display_name}`}
+                            />
+                          </td>
+                          <td>
+                            <div className="entry-name-cell">
+                              <EntryIcon kind={entry.asset_kind} className="row-icon" />
+                              <span className="truncate" style={{ fontWeight: isPrimarySelected ? 600 : 400 }}>
+                                {entry.display_name}
+                              </span>
+                              {isStaged && (
+                                <span className="pill pill-accent pill-mono pill-row-override" style={{ padding: "0 5px", fontSize: 10 }}>
+                                  M
+                                </span>
+                              )}
+                              {entry.is_encrypted && <Lock size={11} className="row-muted" />}
+                            </div>
+                          </td>
+                          <td className="mono row-muted" style={{ fontSize: 11.5 }}>
+                            {assetKindShort(entry.asset_kind, entry.extension)}
+                          </td>
+                          <td>
+                            <span className={`pill ${covClass} pill-row-override`} style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                              {coverageLabel(entry.spec_coverage)}
+                            </span>
+                          </td>
+                          <td className="row-muted" style={{ fontSize: 11.5 }}>
+                            {storageFormLabel(entry.storage_form)}
+                          </td>
+                          <td
+                            className="mono tabular right"
+                            style={{ fontSize: 11 }}
+                            title={`Stored: ${formatBytes(entry.stored_size)} / Decoded: ${formatBytes(entry.decoded_size)}`}
+                          >
+                            {formatBytes(entry.decoded_size)}
+                          </td>
+                          <td className="mono row-muted" style={{ fontSize: 11 }}>
+                            {entry.name_source}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {bottomSpacerH > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={7} style={{ height: bottomSpacerH, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+                {hasMore && !searchResult && (
+                  <div style={{ padding: "12px 16px", display: "flex", justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={loadingMore}
+                      onClick={onLoadMore}
+                    >
+                      {loadingMore
+                        ? "Loading more entries…"
+                        : `Load more entries (${entries.length} of ${totalInArchive})`}
+                    </button>
+                  </div>
+                )}
+              </>
             ) : (
               <div className="entry-grid">
                 {visibleEntries.map((entry) => {
@@ -580,7 +762,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       key={`${entry.archive_path}-${entry.id}`}
                       type="button"
                       className={`entry-card ${isSelected ? "selected" : ""}`}
-                      onClick={() => onSelectEntry(entry)}
+                      onClick={(e) =>
+                        onSelectEntry(entry, {
+                          ctrl: e.ctrlKey || e.metaKey,
+                          shift: e.shiftKey,
+                          visible: visibleEntries,
+                        })
+                      }
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
                         <EntryIcon kind={entry.asset_kind} />
@@ -635,7 +823,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
               {editState.changes.length === 0 ? (
                 <div style={{ padding: "14px 16px", fontSize: 12, color: "var(--muted)" }}>
-                  No staged edits yet. Open an editable XML/JSON/GXT entry and click <strong>Edit in Sandbox</strong>.
+                  No staged edits yet. Replace a texture (PNG/DDS), audio stream (WAV), raw file (.bin), or XML/JSON/GXT entry in the Inspector.
                 </div>
               ) : (
                 <ul className="staged-list">
@@ -643,7 +831,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <li key={`${ch.archive_rel_path}-${ch.id}`} className="staged-item">
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                         <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-                          Modified
+                          {ch.kind === "text" ? "Edited" : "Replaced"}
                         </span>
                         <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
                           <span style={{ fontWeight: 500, fontSize: 12 }}>{ch.entry_path}</span>
@@ -674,9 +862,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             preview={preview}
             loading={previewLoading}
             editMode={editMode}
+            dragActive={dragActive}
             onExtract={onExtract}
             onRenameLabel={onRenameLabel}
             onStageTextEdit={onStageTextEdit}
+            onExportTextureDds={onExportTextureDds}
+            onReplaceTexture={onReplaceTexture}
+            onReplaceAudioWav={onReplaceAudioWav}
+            onReplaceRawBin={onReplaceRawBin}
+            onActiveTextureIndexChange={onActiveTextureIndexChange}
+            onTextureAutoResizeChange={onTextureAutoResizeChange}
+            onActiveAudioStreamChange={onActiveAudioStreamChange}
             onPageHex={onPageHex}
             onExportAudioStream={onExportAudioStream}
             onOpenExpandedModel={onOpenExpandedModel}
@@ -709,7 +905,26 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </div>
               <div className="form-field">
                 <label className="form-label" htmlFor="exp-mod-dir">Output Folder</label>
-                <input id="exp-mod-dir" className="text-input mono" value={modOutDir} onChange={(e) => setModOutDir(e.target.value)} required />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    id="exp-mod-dir"
+                    className="text-input mono"
+                    style={{ flex: 1 }}
+                    value={modOutDir}
+                    onChange={(e) => setModOutDir(e.target.value)}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const chosen = await pickFolderDialog("Choose Mod Export Folder", modOutDir);
+                      if (chosen) setModOutDir(chosen);
+                    }}
+                  >
+                    Browse
+                  </button>
+                </div>
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
                 <input type="checkbox" checked={autoInstall} onChange={(e) => setAutoInstall(e.target.checked)} />

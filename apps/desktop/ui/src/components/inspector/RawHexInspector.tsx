@@ -1,15 +1,22 @@
 import React, { useState } from "react";
-import { AlertTriangle, ChevronLeft, ChevronRight, Copy, Check } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Copy, Check, Upload } from "lucide-react";
+import { pickFileDialog } from "../../api/dialogs";
 import type { RawInspection } from "../../types/vicevi";
 import { formatBytes } from "../../utils/format";
 
 interface RawHexInspectorProps {
   info: RawInspection;
   onPageHex: (newOffset: number) => void;
+  onReplaceRawBin?: (binFilePath: string) => Promise<void>;
 }
 
-export const RawHexInspector: React.FC<RawHexInspectorProps> = ({ info, onPageHex }) => {
+export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
+  info,
+  onPageHex,
+  onReplaceRawBin,
+}) => {
   const [copied, setCopied] = useState(false);
+  const [replacing, setReplacing] = useState(false);
 
   const entropyPct = Math.min(100, Math.max(0, (info.entropy_bits_per_byte / 8) * 100));
   const entropyColor =
@@ -20,10 +27,27 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({ info, onPageHe
         : "var(--green)";
 
   const copySha = () => {
-    navigator.clipboard?.writeText(info.sha256).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
-    }).catch(() => {});
+    navigator.clipboard
+      ?.writeText(info.sha256)
+      .then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1200);
+      })
+      .catch(() => {});
+  };
+
+  const handleReplace = async () => {
+    if (!onReplaceRawBin) return;
+    const file = await pickFileDialog("Replace Raw Binary Payload (.bin)", [
+      { name: "Binary / Raw Files", extensions: ["bin", "dat", "raw", "*"] },
+    ]);
+    if (!file) return;
+    setReplacing(true);
+    try {
+      await onReplaceRawBin(file);
+    } finally {
+      setReplacing(false);
+    }
   };
 
   return (
@@ -70,7 +94,6 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({ info, onPageHe
 
       <div className="code-box" style={{ maxHeight: 244, padding: "6px 0" }}>
         {info.hex_lines.flatMap((line, i) => {
-          // Format 16-byte line "ADDR  b0..b7  b8..b15  |ascii16|" into two 8-byte rows for sidebar clarity
           const m = line.match(/^([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{2}\s*){8})\s+((?:[0-9a-fA-F]{2}\s*){1,8})\s+\|(.+)\|$/);
           if (!m) {
             return [<div key={`${i}-0`} className="hex-line">{line}</div>];
@@ -111,6 +134,23 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({ info, onPageHe
           Next <ChevronRight size={12} />
         </button>
       </div>
+
+      {onReplaceRawBin && (
+        <div className="dropzone-hint">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Stage raw binary replacement</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={replacing}
+              onClick={handleReplace}
+            >
+              <Upload size={12} />
+              <span>{replacing ? "Staging…" : "Replace .bin"}</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

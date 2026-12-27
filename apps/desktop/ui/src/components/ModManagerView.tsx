@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   FolderGit2,
+  FolderOpen,
   GitMerge,
   GripVertical,
   History,
@@ -15,6 +16,7 @@ import {
   Rocket,
   X,
 } from "lucide-react";
+import { pickFileDialog, pickFolderDialog } from "../api/dialogs";
 import type {
   DeployPreflight,
   DeployReceipt,
@@ -581,13 +583,26 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
             <div className="pane-right-footer">
               <div className="form-field" style={{ gap: 4 }}>
                 <label className="form-label" htmlFor="deploy-target-dir">Deploy Target</label>
-                <input
-                  id="deploy-target-dir"
-                  className="text-input mono"
-                  style={{ fontSize: 11.5, padding: "6px 9px" }}
-                  value={targetDir}
-                  onChange={(e) => setTargetDir(e.target.value)}
-                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    id="deploy-target-dir"
+                    className="text-input mono"
+                    style={{ flex: 1, fontSize: 11.5, padding: "6px 9px" }}
+                    value={targetDir}
+                    onChange={(e) => setTargetDir(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const chosen = await pickFolderDialog("Choose Mod Deploy Target Folder", targetDir);
+                      if (chosen) setTargetDir(chosen);
+                    }}
+                    title="Browse deploy folder"
+                  >
+                    <FolderOpen size={12} />
+                  </button>
+                </div>
               </div>
 
               <button
@@ -634,18 +649,45 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
             </div>
             <div className="modal-body">
               <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
-                Enter the path to a mod folder containing <span className="mono">mod.toml</span> or a packaged <span className="mono">.zip</span> archive.
+                Select a <span className="mono">.zip</span> mod archive, a folder containing{" "}
+                <span className="mono">mod.toml</span>, or drag &amp; drop a <span className="mono">.zip</span>{" "}
+                file directly onto the Mod Manager.
               </p>
               <div className="form-field">
                 <label className="form-label" htmlFor="install-pkg-path">Package Path</label>
-                <input
-                  id="install-pkg-path"
-                  className="text-input mono"
-                  value={installPath}
-                  onChange={(e) => setInstallPath(e.target.value)}
-                  placeholder="/path/to/my_mod_v1.zip"
-                  autoFocus
-                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    id="install-pkg-path"
+                    className="text-input mono"
+                    style={{ flex: 1 }}
+                    value={installPath}
+                    onChange={(e) => setInstallPath(e.target.value)}
+                    placeholder="C:\Mods\my_mod_v1.zip"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const file = await pickFileDialog("Select Mod .zip Archive", [
+                        { name: "Mod Archive (.zip)", extensions: ["zip"] },
+                      ]);
+                      if (file) setInstallPath(file);
+                    }}
+                  >
+                    Browse .zip
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      const folder = await pickFolderDialog("Select Mod Package Folder");
+                      if (folder) setInstallPath(folder);
+                    }}
+                  >
+                    Folder
+                  </button>
+                </div>
               </div>
             </div>
             <div className="modal-footer">

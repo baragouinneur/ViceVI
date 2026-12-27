@@ -73,6 +73,11 @@ pub struct TtpfTexture {
     pub vstart: u64,
 }
 
+pub enum TtpfTextureReplacement<'a> {
+    Dds(&'a [u8]),
+    Rgba { rgba: &'a [u8], w: u32, h: u32 },
+}
+
 enum Source {
     Memory(Vec<u8>),
     File(Mutex<File>),
@@ -306,6 +311,137 @@ impl TtpfStore {
         decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi)
     }
 
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn has_bcpack_chunks(&self) -> bool {
+        self.chunks
+            .iter()
+            .any(|c| matches!(c.codec, 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x18 | 0x1C))
+    }
+
+    /// Export texture `tex` with all its mip levels as a DX10 DDS container.
+    pub fn export_texture_dds(
+        &self,
+        tex: &TtpfTexture,
+        bcpack_tables: Option<&BcPackTables>,
+    ) -> AssetResult<Vec<u8>> {
+        let mut levels = Vec::with_capacity(tex.mips as usize);
+        for mip in 0..tex.mips as usize {
+            let (linear, _, _) = self.decode_texture_mip(tex, mip, bcpack_tables)?;
+            levels.push(linear);
+        }
+        crate::texture::codec::encode_dds_dx10(&levels, tex.width, tex.height, tex.dxgi)
+    }
+
+    /// Maximum loose `.ttpf` store size eligible for full sandbox rebuild (`256 MiB`).
+    pub const MAX_EDITABLE_TTPF_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Rebuild a non-BCPack loose `.ttpf` store (<= 256 MiB) in memory with texture `tex_index`
+    /// replaced from matching DX10 DDS or RGBA8 pixels (for staging inside `mods/workspace/`).
+    pub fn rebuild_with_replaced_texture(
+        &self,
+        tex_index: usize,
+        replacement: TtpfTextureReplacement<'_>,
+    ) -> AssetResult<Vec<u8>> {
+        if self.file_len > Self::MAX_EDITABLE_TTPF_BYTES {
+            return Err(AssetError::WriteRefused(format!(
+                "Refusing loose .ttpf rebuild: store size ({:.1} MiB) exceeds the 256 MiB safety cap.",
+                self.file_len as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        if self.has_bcpack_chunks() {
+            return Err(AssetError::WriteRefused(
+                "Refusing loose .ttpf rebuild: store contains Xbox BCPack-compressed chunks (read-only).".into(),
+            ));
+        }
+
+        let textures = self.textures()?;
+        if tex_index >= textures.len() {
+            return Err(AssetError::InvalidFormat("texture index out of range".into()));
+        }
+
+        let mut rebuilt_entries: Vec<(u64, u32, u32, u32, u32, Vec<u8>)> =
+            Vec::with_capacity(textures.len());
+
+        for (i, tex) in textures.iter().enumerate() {
+            // Re-pack into 4 KiB Gfx10 layout (`is_64k = false, non_tail = 0`) matching `build_stored_store`.
+            let (dst_places, dst_total) =
+                gfx10_mip_chain(tex.dxgi, tex.width, tex.height, tex.mips, false, 0)?;
+            let mut dst_tiled = vec![0u8; dst_total as usize];
+
+            if i == tex_index {
+                match replacement {
+                    TtpfTextureReplacement::Dds(dds_bytes) => {
+                        let dds = crate::texture::codec::parse_dds(dds_bytes)?;
+                        if dds.width != tex.width || dds.height != tex.height || dds.dxgi != tex.dxgi
+                        {
+                            return Err(AssetError::WriteRefused(format!(
+                                "DDS mismatch: expected {}x{} DXGI {}, got {}x{} DXGI {}",
+                                tex.width, tex.height, tex.dxgi, dds.width, dds.height, dds.dxgi
+                            )));
+                        }
+                        for (mip_i, place) in dst_places.iter().enumerate() {
+                            if let Some(level_bytes) = dds.levels.get(mip_i) {
+                                let dst =
+                                    &mut dst_tiled[place.off as usize..(place.off + place.len) as usize];
+                                crate::texture::codec::retile_level(
+                                    level_bytes,
+                                    dst,
+                                    place,
+                                    tex.dxgi,
+                                    false,
+                                )?;
+                            }
+                        }
+                    }
+                    TtpfTextureReplacement::Rgba { rgba, w, h } => {
+                        if w != tex.width || h != tex.height {
+                            return Err(AssetError::WriteRefused(format!(
+                                "image dimensions ({w}x{h}) must match texture ({}x{})",
+                                tex.width, tex.height
+                            )));
+                        }
+                        let mut cur_w = w;
+                        let mut cur_h = h;
+                        let mut cur_rgba = rgba.to_vec();
+                        for (mip_i, place) in dst_places.iter().enumerate() {
+                            if mip_i > 0 {
+                                let nw = (cur_w / 2).max(1);
+                                let nh = (cur_h / 2).max(1);
+                                cur_rgba = crate::texture::codec::resize_rgba_bilinear(
+                                    &cur_rgba, cur_w, cur_h, nw, nh,
+                                );
+                                cur_w = nw;
+                                cur_h = nh;
+                            }
+                            let encoded = crate::texture::codec::encode_rgba_to_bc(
+                                &cur_rgba, cur_w, cur_h, tex.dxgi,
+                            )?;
+                            let dst =
+                                &mut dst_tiled[place.off as usize..(place.off + place.len) as usize];
+                            crate::texture::codec::retile_level(
+                                &encoded, dst, place, tex.dxgi, false,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                // Copy untouched textures losslessly by detiling source mips and retiling into rebuilt store.
+                for (mip_i, place) in dst_places.iter().enumerate() {
+                    let (linear, _, _) = self.decode_texture_mip(tex, mip_i, None)?;
+                    let dst = &mut dst_tiled[place.off as usize..(place.off + place.len) as usize];
+                    crate::texture::codec::retile_level(&linear, dst, place, tex.dxgi, false)?;
+                }
+            }
+
+            rebuilt_entries.push((tex.hash, tex.width, tex.height, tex.mips, tex.dxgi, dst_tiled));
+        }
+
+        Self::build_stored_store(&rebuilt_entries)
+    }
+
     /// Build a minimal valid `RDS5` + `ETPF` store using `CODEC_STORED` or `CODEC_ZLIB`
     /// (used by synthetic fixtures and unit tests).
     pub fn build_stored_store(textures: &[(u64, u32, u32, u32, u32, Vec<u8>)]) -> AssetResult<Vec<u8>> {
@@ -376,5 +512,38 @@ impl TtpfStore {
         out.extend_from_slice(&etpf_descs);
         out.extend_from_slice(&etpf_hashes);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texture::codec::{encode_rgba_to_bc, retile_level};
+
+    #[test]
+    fn ttpf_export_dds_and_rebuild_replace() {
+        let w = 16u32;
+        let h = 16u32;
+        let dxgi = 28u32; // RGBA8_UNORM
+        let rgba1: Vec<u8> = (0..(w * h)).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        let rgba2: Vec<u8> = (0..(w * h)).flat_map(|_| [0u8, 255, 0, 255]).collect();
+        let (places, total) = gfx10_mip_chain(dxgi, w, h, 1, false, 0).unwrap();
+        let mut tiled1 = vec![0u8; total as usize];
+        retile_level(&encode_rgba_to_bc(&rgba1, w, h, dxgi).unwrap(), &mut tiled1, &places[0], dxgi, false).unwrap();
+
+        let store_bytes = TtpfStore::build_stored_store(&[(0x1122_3344, w, h, 1, dxgi, tiled1)]).unwrap();
+        let store = TtpfStore::from_bytes(store_bytes).unwrap();
+        assert!(!store.has_bcpack_chunks());
+        let texs = store.textures().unwrap();
+        let dds = store.export_texture_dds(&texs[0], None).unwrap();
+        assert_eq!(&dds[0..4], b"DDS ");
+
+        let rebuilt = store
+            .rebuild_with_replaced_texture(0, TtpfTextureReplacement::Rgba { rgba: &rgba2, w, h })
+            .unwrap();
+        let store2 = TtpfStore::from_bytes(rebuilt).unwrap();
+        let texs2 = store2.textures().unwrap();
+        let dec = store2.decode_texture_rgba(&texs2[0], None).unwrap();
+        assert_eq!(&dec[0..4], &[0, 255, 0, 255]);
     }
 }

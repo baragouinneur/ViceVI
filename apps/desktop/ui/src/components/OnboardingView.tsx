@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Zap,
 } from "lucide-react";
+import { pickFolderDialog } from "../api/dialogs";
 import type {
   DetectedInstallation,
   GameProfile,
@@ -305,14 +306,27 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
                 <div className="form-field">
                   <label className="form-label" htmlFor="manual-folder-input">Game Directory</label>
-                  <input
-                    id="manual-folder-input"
-                    className="text-input mono"
-                    style={{ fontSize: 12 }}
-                    value={gameDir}
-                    onChange={(e) => setGameDir(e.target.value)}
-                    placeholder="D:\Games\Grand Theft Auto VI"
-                  />
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      id="manual-folder-input"
+                      className="text-input mono"
+                      style={{ flex: 1, fontSize: 12 }}
+                      value={gameDir}
+                      onChange={(e) => setGameDir(e.target.value)}
+                      placeholder="D:\Games\Grand Theft Auto VI"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={async () => {
+                        const chosen = await pickFolderDialog("Select GTA VI Game Folder", gameDir);
+                        if (chosen) setGameDir(chosen);
+                      }}
+                    >
+                      <FolderOpen size={13} />
+                      <span>Browse</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="form-field">
@@ -358,14 +372,26 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
                 <div className="form-field">
                   <label className="form-label" htmlFor="demo-dir-input">Sandbox Directory (optional)</label>
-                  <input
-                    id="demo-dir-input"
-                    className="text-input mono"
-                    style={{ fontSize: 11.5 }}
-                    value={demoDir}
-                    onChange={(e) => setDemoDir(e.target.value)}
-                    placeholder="Auto (AppData/dev-sandbox)"
-                  />
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      id="demo-dir-input"
+                      className="text-input mono"
+                      style={{ flex: 1, fontSize: 11.5 }}
+                      value={demoDir}
+                      onChange={(e) => setDemoDir(e.target.value)}
+                      placeholder="Auto (AppData/dev-sandbox)"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        const chosen = await pickFolderDialog("Choose Dev Sandbox Directory", demoDir || undefined);
+                        if (chosen) setDemoDir(chosen);
+                      }}
+                    >
+                      Browse
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -386,7 +412,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                     disabled={busy}
                     onClick={handleSkip}
                   >
-                    <span>Skip to Preview Mode</span>
+                    <span>Skip to Explorer (Empty)</span>
                   </button>
                 </div>
               </section>
@@ -410,13 +436,26 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               </p>
               <div className="form-field">
                 <label className="form-label" htmlFor="relink-dir-input">New Directory Path</label>
-                <input
-                  id="relink-dir-input"
-                  className="text-input mono"
-                  value={relinkPath}
-                  onChange={(e) => setRelinkPath(e.target.value)}
-                  autoFocus
-                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    id="relink-dir-input"
+                    className="text-input mono"
+                    style={{ flex: 1 }}
+                    value={relinkPath}
+                    onChange={(e) => setRelinkPath(e.target.value)}
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      const chosen = await pickFolderDialog("Relink Game Directory", relinkPath);
+                      if (chosen) setRelinkPath(chosen);
+                    }}
+                  >
+                    Browse
+                  </button>
+                </div>
               </div>
             </div>
             <div className="modal-footer">

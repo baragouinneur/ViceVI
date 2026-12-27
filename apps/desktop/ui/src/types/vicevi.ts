@@ -117,6 +117,8 @@ export interface SearchQuery {
   spec_coverage?: string | null;
   limit?: number;
   offset?: number;
+  sort_by?: EntrySortField;
+  sort_dir?: SortDir;
 }
 
 export interface SearchResultPage {
@@ -254,6 +256,50 @@ export interface DeployReceipt {
   mods_included: string[];
 }
 
+export type EntrySortField = "name" | "kind" | "coverage" | "storage" | "size";
+export type SortDir = "asc" | "desc";
+
+export interface EntryListPage {
+  items: EntryRow[];
+  total_in_archive: number;
+  has_more: boolean;
+}
+
+export interface StageReplaceResult {
+  change: StagedChange;
+  auto_enabled_edit_mode: boolean;
+  warning: string | null;
+}
+
+export interface BatchExtractItem {
+  archive_virtual_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+  relative_path: string;
+}
+
+export interface BatchExtractProgress {
+  done: number;
+  total: number;
+  current_name: string;
+  bytes_written: number;
+  errors: string[];
+}
+
+export interface BatchExtractResult {
+  extracted: number;
+  bytes_written: number;
+  dest_dir: string;
+  errors: string[];
+}
+
+export interface ExportedBinary {
+  filename: string;
+  ext: string;
+  mime: string;
+  data_base64: string;
+}
+
 export interface ExtractResult {
   path: string;
   bytes_written: number;
@@ -290,7 +336,16 @@ export interface UpdateCheckResult {
   release_url: string | null;
   download_url: string | null;
   download_name: string | null;
+  checksums_url: string | null;
+  is_official_repo: boolean;
   checked_repo: string | null;
+}
+
+export interface VerifiedUpdateDownload {
+  file_path: string;
+  file_name: string;
+  sha256: string;
+  bytes_written: number;
 }
 
 export type AppView = "onboarding" | "explorer" | "mods";

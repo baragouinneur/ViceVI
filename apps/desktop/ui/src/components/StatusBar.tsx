@@ -1,36 +1,42 @@
 import React, { useState } from "react";
-import { AlertTriangle, Pause, Play, RefreshCw, Square } from "lucide-react";
-import type { GameProfile, IndexProgress } from "../types/vicevi";
+import { AlertTriangle, Download, Pause, Play, RefreshCw, Square, User } from "lucide-react";
+import type { BatchExtractProgress, GameProfile, IndexProgress } from "../types/vicevi";
 import { formatBytes } from "../utils/format";
 
 interface StatusBarProps {
   activeProfile: GameProfile | null;
   archivesCount: number;
   progress: IndexProgress | null;
+  batchProgress?: BatchExtractProgress | null;
   onPause: () => void;
   onResume: () => void;
   onCancel: () => void;
   onReindex: () => void;
+  onOpenProfilesInSettings: () => void;
   selectedLabel: string | null;
   selectedSize: number | null;
-  modeLabel: string;
   editMode: boolean;
   isPreviewMode: boolean;
+  isOnboarding?: boolean;
+  detectedCount?: number;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
   activeProfile,
   archivesCount,
   progress,
+  batchProgress = null,
   onPause,
   onResume,
   onCancel,
   onReindex,
+  onOpenProfilesInSettings,
   selectedLabel,
   selectedSize,
-  modeLabel,
   editMode,
   isPreviewMode,
+  isOnboarding = false,
+  detectedCount = 0,
 }) => {
   const [showWarnings, setShowWarnings] = useState(false);
 
@@ -42,8 +48,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       ? Math.min(100, Math.round((progress.archives_done / progress.archives_total) * 100))
       : 0;
 
-  const dotClass =
-    progress?.state === "failed"
+  const dotClass = !activeProfile
+    ? isOnboarding
+      ? "dot-accent"
+      : "dot-amber"
+    : progress?.state === "failed"
       ? "dot-red"
       : isActive
         ? "dot-amber"
@@ -53,13 +62,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
   const indexedArchives = progress?.archives_done || archivesCount;
 
+  const leftStatusText = isOnboarding
+    ? `First-Run Setup · ${detectedCount} ${detectedCount === 1 ? "Profile" : "Profiles"} Detected`
+    : !activeProfile
+      ? "No Game Folder Mounted · 0 Archives Indexed"
+      : `RAGE 9 Engine Ready · ${indexedArchives} ${indexedArchives === 1 ? "Archive" : "Archives"} Indexed`;
+
   return (
     <footer className="status-bar mono" style={{ fontSize: 11 }}>
       <div className="status-left">
         <span className={`status-dot ${dotClass}`} role="status" aria-label="Workspace status" />
-        <span className="truncate">
-          RAGE 9 Engine Ready · {indexedArchives} {indexedArchives === 1 ? "Archive" : "Archives"} Indexed
-        </span>
+        <span className="truncate">{leftStatusText}</span>
         {isPreviewMode ? (
           <span className="pill pill-neutral pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
             UI Preview
@@ -72,7 +85,20 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       </div>
 
       <div className="status-center">
-        {progress && progress.state !== "idle" && (
+        {batchProgress && batchProgress.done < batchProgress.total ? (
+          <div className="index-strip">
+            <Download size={11} color="var(--accent)" />
+            <span className="truncate" style={{ fontSize: 10.5, color: "var(--text)" }}>
+              Extracting {batchProgress.done}/{batchProgress.total} ({formatBytes(batchProgress.bytes_written)})
+            </span>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100)}%` }}
+              />
+            </div>
+          </div>
+        ) : progress && progress.state !== "idle" && activeProfile ? (
           <div className="index-strip">
             {isActive && (
               <>
@@ -119,13 +145,13 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <Square size={10} />
               </button>
             )}
-            {!isActive && activeProfile && (
+            {!isActive && (
               <button
                 type="button"
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onReindex}
-                title="Full reindex"
+                title="Full reindex (F5)"
               >
                 <RefreshCw size={11} />
               </button>
@@ -145,19 +171,33 @@ export const StatusBar: React.FC<StatusBarProps> = ({
               </button>
             )}
           </div>
-        )}
+        ) : null}
       </div>
 
       <div className="status-right">
-        {selectedLabel && (
-          <span className="tabular truncate" style={{ maxWidth: 210, color: "var(--subtle)" }}>
+        {selectedLabel && activeProfile && (
+          <span className="tabular truncate" style={{ maxWidth: 180, color: "var(--subtle)" }}>
             {selectedLabel}
             {selectedSize !== null ? ` · ${formatBytes(selectedSize)}` : ""}
           </span>
         )}
-        <span style={{ color: "var(--accent)", fontWeight: 500 }}>Engine Status</span>
+        <button
+          type="button"
+          className={`status-profile-btn ${!activeProfile && !isOnboarding ? "empty" : ""}`}
+          onClick={onOpenProfilesInSettings}
+          title="Switch or manage game profiles in Settings (Ctrl+Shift+P)"
+        >
+          <User size={11} color={activeProfile ? "var(--accent)" : undefined} />
+          <span className="truncate" style={{ maxWidth: 170 }}>
+            {activeProfile
+              ? `Profile: ${activeProfile.name}`
+              : isOnboarding
+                ? "Manage later in Settings"
+                : "No Profile · Configure"}
+          </span>
+        </button>
         <span style={{ color: "var(--border)" }}>|</span>
-        <span style={{ color: editMode ? "var(--accent)" : "var(--muted)" }}>{modeLabel}</span>
+        <span style={{ color: "var(--accent)", fontWeight: 500 }}>Engine Status</span>
       </div>
 
       {showWarnings && progress && progress.warnings.length > 0 && (

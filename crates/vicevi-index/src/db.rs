@@ -291,14 +291,67 @@ impl IndexDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+}
 
-    pub fn list_entries_in_archive(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrySortField {
+    #[default]
+    Name,
+    Kind,
+    Coverage,
+    Storage,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDir {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl EntrySortField {
+    pub fn sql_order_clause(self, dir: SortDir) -> &'static str {
+        match (self, dir) {
+            (Self::Name, SortDir::Asc) => "ORDER BY LOWER(e.display_name) ASC, e.id ASC",
+            (Self::Name, SortDir::Desc) => "ORDER BY LOWER(e.display_name) DESC, e.id DESC",
+            (Self::Kind, SortDir::Asc) => "ORDER BY e.asset_kind ASC, LOWER(e.display_name) ASC",
+            (Self::Kind, SortDir::Desc) => "ORDER BY e.asset_kind DESC, LOWER(e.display_name) ASC",
+            (Self::Coverage, SortDir::Asc) => "ORDER BY e.spec_coverage ASC, LOWER(e.display_name) ASC",
+            (Self::Coverage, SortDir::Desc) => "ORDER BY e.spec_coverage DESC, LOWER(e.display_name) ASC",
+            (Self::Storage, SortDir::Asc) => "ORDER BY e.storage_form ASC, LOWER(e.display_name) ASC",
+            (Self::Storage, SortDir::Desc) => "ORDER BY e.storage_form DESC, LOWER(e.display_name) ASC",
+            (Self::Size, SortDir::Asc) => "ORDER BY e.decoded_size ASC, LOWER(e.display_name) ASC",
+            (Self::Size, SortDir::Desc) => "ORDER BY e.decoded_size DESC, LOWER(e.display_name) ASC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryListPage {
+    pub items: Vec<EntryRow>,
+    pub total_in_archive: u64,
+    pub has_more: bool,
+}
+
+impl IndexDb {
+    pub fn list_entries_in_archive_paged(
         &self,
         archive_virtual_path: &str,
         limit: usize,
         offset: usize,
-    ) -> IndexResult<Vec<EntryRow>> {
-        let mut stmt = self.conn.prepare(
+        sort_by: EntrySortField,
+        sort_dir: SortDir,
+    ) -> IndexResult<EntryListPage> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries e JOIN archives a ON a.id = e.archive_id WHERE a.virtual_path = ?1",
+            params![archive_virtual_path],
+            |r| r.get(0),
+        )?;
+        let order = sort_by.sql_order_clause(sort_dir);
+        let sql = format!(
             "SELECT e.id, e.archive_id, a.virtual_path, e.entry_index, e.virtual_path,
                     e.display_name, e.extension, e.name64_hex, e.joaat_hex, e.type_id,
                     e.asset_kind, e.spec_coverage, e.storage_form, e.stored_size, e.decoded_size,
@@ -306,13 +359,40 @@ impl IndexDb {
              FROM entries e
              JOIN archives a ON a.id = e.archive_id
              WHERE a.virtual_path = ?1
-             ORDER BY e.display_name
-             LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![archive_virtual_path, limit as i64, offset as i64], map_entry_row)?
+             {order}
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(
+                params![archive_virtual_path, limit as i64, offset as i64],
+                map_entry_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let total_u64 = total.max(0) as u64;
+        let has_more = (offset as u64).saturating_add(items.len() as u64) < total_u64;
+        Ok(EntryListPage {
+            items,
+            total_in_archive: total_u64,
+            has_more,
+        })
+    }
+
+    pub fn list_entries_in_archive(
+        &self,
+        archive_virtual_path: &str,
+        limit: usize,
+        offset: usize,
+    ) -> IndexResult<Vec<EntryRow>> {
+        Ok(self
+            .list_entries_in_archive_paged(
+                archive_virtual_path,
+                limit,
+                offset,
+                EntrySortField::Name,
+                SortDir::Asc,
+            )?
+            .items)
     }
 
     pub fn stats(&self) -> IndexResult<(i64, i64, i64)> {
@@ -404,5 +484,67 @@ impl IndexError {
     #[allow(dead_code)]
     fn from_sql(e: rusqlite::Error) -> Self {
         Self::Sqlite(e)
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    #[test]
+    fn paged_archive_entries_sort_by_all_columns() {
+        let db_path = std::env::temp_dir().join(format!("vicevi_sort_test_{}.sqlite", uuid::Uuid::new_v4()));
+        let mut db = IndexDb::open(&db_path).unwrap();
+        let mk = |idx: i64, name: &str, kind: &str, size: i64| NewEntryRecord {
+            entry_index: idx,
+            virtual_path: format!("common.rpf/{name}"),
+            display_name: name.into(),
+            extension: Some("ztd".into()),
+            name64_hex: format!("0x{idx:016x}"),
+            joaat_hex: None,
+            type_id: 5,
+            asset_kind: kind.into(),
+            spec_coverage: "verified".into(),
+            storage_form: "deflate".into(),
+            stored_size: size / 2,
+            decoded_size: size,
+            is_encrypted: false,
+            is_nested_rpf: false,
+            name_source: "dictionary".into(),
+        };
+        db.upsert_archive_and_entries(
+            "common.rpf",
+            "common.rpf",
+            None,
+            1024,
+            0,
+            "fp",
+            false,
+            "ok",
+            None,
+            &[
+                mk(0, "zeta.ztd", "texture_dict", 100),
+                mk(1, "alpha.awc", "audio_awc", 5000),
+                mk(2, "mid.meta", "xml_text", 500),
+            ],
+        )
+        .unwrap();
+
+        let p_name = db
+            .list_entries_in_archive_paged("common.rpf", 2, 0, EntrySortField::Name, SortDir::Asc)
+            .unwrap();
+        assert_eq!(p_name.total_in_archive, 3);
+        assert!(p_name.has_more);
+        assert_eq!(p_name.items[0].display_name, "alpha.awc");
+        assert_eq!(p_name.items[1].display_name, "mid.meta");
+
+        let p_size = db
+            .list_entries_in_archive_paged("common.rpf", 10, 0, EntrySortField::Size, SortDir::Desc)
+            .unwrap();
+        assert!(!p_size.has_more);
+        assert_eq!(p_size.items[0].display_name, "alpha.awc");
+        assert_eq!(p_size.items[2].display_name, "zeta.ztd");
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

@@ -1,23 +1,38 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Download, Pause, Play, Repeat } from "lucide-react";
+import { Download, Pause, Play, Repeat, Upload } from "lucide-react";
+import { pickFileDialog } from "../../api/dialogs";
 import type { AwcStreamSummary, ExportedAudioStream } from "../../types/vicevi";
 import { base64ToBytes, formatDuration, triggerDownloadBytes } from "../../utils/format";
 
 interface AudioInspectorProps {
   streams: AwcStreamSummary[];
+  dragActive?: boolean;
   onExportStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+  onReplaceStreamWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
+  onActiveStreamChange?: (streamIndex: number) => void;
 }
 
-export const AudioInspector: React.FC<AudioInspectorProps> = ({ streams, onExportStream }) => {
+export const AudioInspector: React.FC<AudioInspectorProps> = ({
+  streams,
+  dragActive = false,
+  onExportStream,
+  onReplaceStreamWav,
+  onActiveStreamChange,
+}) => {
   const [activeIdx, setActiveIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
   const [progress, setProgress] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [replacing, setReplacing] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const urlRef = useRef<string | null>(null);
 
   const stream = streams[activeIdx] ?? streams[0];
+
+  useEffect(() => {
+    if (stream) onActiveStreamChange?.(stream.index);
+  }, [stream, onActiveStreamChange]);
 
   const stopAndCleanup = () => {
     if (audioRef.current) {
@@ -83,6 +98,20 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({ streams, onExpor
       `stream_${stream.id.toString(16)}.${exported.ext}`,
       exported.mime
     );
+  };
+
+  const handleReplaceWav = async () => {
+    if (!stream) return;
+    const file = await pickFileDialog("Replace AWC Stream with Mono 16-bit WAV", [
+      { name: "WAV Audio", extensions: ["wav"] },
+    ]);
+    if (!file) return;
+    setReplacing(true);
+    try {
+      await onReplaceStreamWav(stream.index, file);
+    } finally {
+      setReplacing(false);
+    }
   };
 
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -204,6 +233,23 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({ streams, onExpor
         <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload}>
           <Download size={12} /> .{stream.export_ext}
         </button>
+      </div>
+
+      <div className={`dropzone-hint ${dragActive ? "drag-active" : ""}`}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+            {dragActive ? "Drop .wav to replace stream" : "Replace stream with mono WAV"}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={replacing}
+            onClick={handleReplaceWav}
+          >
+            <Upload size={12} />
+            <span>{replacing ? "Staging…" : "Replace WAV"}</span>
+          </button>
+        </div>
       </div>
 
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

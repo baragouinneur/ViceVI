@@ -10,6 +10,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::initialize())
         .invoke_handler(tauri::generate_handler![
             commands::detect_installations,
@@ -27,6 +28,7 @@ pub fn run() {
             commands::get_index_status,
             commands::list_archives,
             commands::list_archive_entries,
+            commands::list_archive_entries_paged,
             commands::search_entries,
             commands::preview_entry,
             commands::set_custom_label,
@@ -34,6 +36,9 @@ pub fn run() {
             commands::get_edit_workspace,
             commands::set_edit_mode,
             commands::stage_text_edit,
+            commands::stage_texture_replace,
+            commands::stage_audio_replace,
+            commands::stage_raw_replace,
             commands::revert_staged_change,
             commands::list_mods,
             commands::install_mod_folder,
@@ -47,9 +52,14 @@ pub fn run() {
             commands::revert_all_staged_changes,
             commands::export_staged_as_mod,
             commands::extract_entry_to_file,
+            commands::batch_extract_entries,
             commands::export_audio_stream,
+            commands::export_texture_dds,
             commands::check_for_updates,
             commands::open_release_url,
+            commands::download_and_verify_update,
+            commands::launch_verified_installer,
+            commands::exit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ViceVI");

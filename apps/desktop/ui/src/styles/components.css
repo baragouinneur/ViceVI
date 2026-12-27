@@ -502,6 +502,14 @@
   background: var(--hover);
 }
 
+.entry-table tbody tr.multi-selected {
+  background: var(--accent-soft);
+}
+
+.entry-table tbody tr.multi-selected:hover {
+  background: color-mix(in srgb, var(--accent-soft) 140%, var(--hover));
+}
+
 .entry-table tbody tr.selected {
   background: var(--accent);
   color: var(--accent-fg);
@@ -1093,11 +1101,10 @@
 .toast-stack {
   position: fixed;
   bottom: calc(var(--statusbar-h) + 14px);
-  left: 50%;
-  transform: translateX(-50%);
+  right: 16px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
   z-index: 120;
   pointer-events: none;
@@ -1244,4 +1251,234 @@
   border-left: 1px solid var(--border-subtle);
   border-right: 1px solid var(--border-subtle);
   line-height: 28px;
+}
+
+/* ─── v0.2.0 Additions: First-Run Setup, Empty Explorer, Status Profile Pill, Sorting, Dropzones ─── */
+.setup-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.status-profile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.status-profile-btn:hover {
+  background: var(--elevated);
+  border-color: var(--accent-border);
+}
+
+.status-profile-btn.empty {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.empty-sidebar-box {
+  padding: 18px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.empty-explorer-canvas {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  overflow-y: auto;
+}
+
+.empty-explorer-card {
+  width: 100%;
+  max-width: 560px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 28px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 18px;
+}
+
+.empty-explorer-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-detected-block {
+  width: 100%;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.empty-detected-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.empty-detected-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.empty-explorer-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+  font-size: 11.5px;
+  color: var(--subtle);
+}
+
+.empty-settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.empty-settings-link:hover {
+  text-decoration: underline;
+}
+
+.settings-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.settings-profile-row.active {
+  border: 1.5px solid var(--accent);
+}
+
+.settings-profile-row:hover:not(.active) {
+  background: var(--elevated);
+}
+
+.radio-ring {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1.5px solid var(--subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.radio-ring.checked {
+  border-color: var(--accent);
+  border-width: 2px;
+}
+
+.radio-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.sort-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  font-weight: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+}
+
+.sort-th-btn:hover,
+.sort-th-btn.active {
+  color: var(--accent);
+}
+
+.entry-checkbox {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.dropzone-hint {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  padding: 9px 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.dropzone-hint.drag-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }

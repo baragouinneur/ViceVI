@@ -1590,22 +1590,105 @@ export const previewMock = {
     data_base64: state.getWav(),
   }),
 
+  listArchiveEntriesPaged: async (
+    _profileId: string,
+    archiveVirtualPath: string,
+    limit = 500,
+    offset = 0,
+    sortBy: "name" | "kind" | "coverage" | "storage" | "size" = "name",
+    sortDir: "asc" | "desc" = "asc"
+  ) => {
+    const all = (await previewMock.listArchiveEntries(_profileId, archiveVirtualPath)).slice();
+    const mult = sortDir === "asc" ? 1 : -1;
+    all.sort((a, b) => {
+      if (sortBy === "size") return (a.decoded_size - b.decoded_size) * mult;
+      if (sortBy === "kind") return a.asset_kind.localeCompare(b.asset_kind) * mult;
+      if (sortBy === "coverage") return a.spec_coverage.localeCompare(b.spec_coverage) * mult;
+      if (sortBy === "storage") return a.storage_form.localeCompare(b.storage_form) * mult;
+      return a.display_name.localeCompare(b.display_name) * mult;
+    });
+    const slice = all.slice(offset, offset + limit);
+    return {
+      items: slice,
+      total_in_archive: all.length,
+      has_more: offset + slice.length < all.length,
+    };
+  },
+
+  exportTextureDds: async () => ({
+    filename: "preview_texture.dds",
+    ext: "dds",
+    mime: "image/vnd-ms.dds",
+    data_base64: "RERTIHwAAAA=",
+  }),
+
+  stageAssetReplace: async (
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    kind: string
+  ) => {
+    const autoEnabled = !state.editState.edit_mode_enabled;
+    state.editState.edit_mode_enabled = true;
+    const id = `${entryName64Hex}_t${typeId}`;
+    const change = {
+      id,
+      archive_rel_path: archiveRelPath,
+      entry_path: entryPath,
+      entry_name64_hex: entryName64Hex,
+      type_id: typeId,
+      kind,
+      base_sha256: "e3b0c44298fc1c149afbf4c8996fb924",
+      staged_file: `mods/workspace/payloads/${id}.bin`,
+      new_size: 16384,
+      updated_at: new Date().toISOString(),
+    };
+    state.editState.changes = state.editState.changes.filter(
+      (c) => !(c.archive_rel_path === archiveRelPath && c.id === id)
+    );
+    state.editState.changes.push(change);
+    return {
+      change,
+      auto_enabled_edit_mode: autoEnabled,
+      warning: null,
+    };
+  },
+
+  batchExtractEntries: async (items: { relative_path: string }[], destDir: string) => ({
+    extracted: items.length,
+    bytes_written: items.length * 49356,
+    dest_dir: destDir,
+    errors: [],
+  }),
+
   checkForUpdates: async (repo?: string): Promise<UpdateCheckResult> => ({
-    current_version: "0.1.5",
-    latest_version: "0.1.5",
+    current_version: "0.2.0",
+    latest_version: "0.2.0",
     update_available: false,
     status: "up_to_date",
     message: repo?.trim()
-      ? `ViceVI v0.1.5 is up to date (UI Preview — ${repo.trim()}).`
-      : "ViceVI v0.1.5 is up to date (UI Preview).",
+      ? `ViceVI v0.2.0 is up to date (UI Preview — ${repo.trim()}).`
+      : "ViceVI v0.2.0 is up to date (baragouinneur/ViceVI).",
     release_name: null,
     release_notes: null,
     published_at: null,
     release_url: null,
     download_url: null,
     download_name: null,
-    checked_repo: repo?.trim() || null,
+    checksums_url: null,
+    is_official_repo: !repo?.trim() || repo.trim().toLowerCase() === "baragouinneur/vicevi",
+    checked_repo: repo?.trim() || "baragouinneur/ViceVI",
   }),
+
+  downloadAndVerifyUpdate: async (assetName: string) => ({
+    file_path: `/cache/updates/${assetName}`,
+    file_name: assetName,
+    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    bytes_written: 18_420_000,
+  }),
+
+  launchVerifiedInstaller: async (): Promise<void> => {},
 
   openReleaseUrl: async (url: string): Promise<void> => {
     if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/[^\s"'<>`\\]+$/.test(url)) {

@@ -416,6 +416,123 @@ pub fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> AssetResult<Vec<u8>> {
     Ok(out)
 }
 
+const MAX_DECODED_PNG_DIM: u32 = 16_384;
+const MAX_DECODED_PNG_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decode a PNG byte slice into 8-bit RGBA pixels `(rgba, width, height)` with safety bounds.
+pub fn decode_png_rgba(bytes: &[u8]) -> AssetResult<(Vec<u8>, u32, u32)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec
+        .read_info()
+        .map_err(|e| AssetError::Codec(format!("PNG decode error: {e}")))?;
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 || w > MAX_DECODED_PNG_DIM || h > MAX_DECODED_PNG_DIM {
+        return Err(AssetError::InvalidFormat(format!(
+            "PNG dimensions {w}x{h} outside safe bounds (1..={MAX_DECODED_PNG_DIM})"
+        )));
+    }
+    let rgba_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| AssetError::InvalidFormat("PNG pixel buffer overflow".into()))?;
+    if rgba_len > MAX_DECODED_PNG_RGBA_BYTES {
+        return Err(AssetError::InvalidFormat(
+            "Decoded PNG exceeds 256 MiB safety cap".into(),
+        ));
+    }
+    let out_buf_size = reader.output_buffer_size();
+    if out_buf_size > MAX_DECODED_PNG_RGBA_BYTES {
+        return Err(AssetError::InvalidFormat(
+            "Decoded PNG frame exceeds 256 MiB safety cap".into(),
+        ));
+    }
+    let mut raw = vec![0u8; out_buf_size];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|e| AssetError::Codec(format!("PNG frame error: {e}")))?;
+    let slice = &raw[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        ColorType::Rgba => slice.to_vec(),
+        ColorType::Rgb => {
+            let mut out = Vec::with_capacity(rgba_len);
+            for px in slice.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(rgba_len);
+            for &g in slice {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(rgba_len);
+            for px in slice.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        other => {
+            return Err(AssetError::Codec(format!(
+                "unsupported expanded PNG color type: {other:?}"
+            )));
+        }
+    };
+    if rgba.len() != rgba_len {
+        return Err(AssetError::InvalidFormat("decoded PNG byte length mismatch".into()));
+    }
+    Ok((rgba, w, h))
+}
+
+/// Bilinear RGBA8 resizer used only when the user explicitly opts in to auto-resizing a PNG.
+pub fn resize_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let x_ratio = if dst_w > 1 {
+        (src_w - 1) as f32 / (dst_w - 1) as f32
+    } else {
+        0.0
+    };
+    let y_ratio = if dst_h > 1 {
+        (src_h - 1) as f32 / (dst_h - 1) as f32
+    } else {
+        0.0
+    };
+
+    for y in 0..dst_h {
+        let fy = y as f32 * y_ratio;
+        let y0 = (fy.floor() as u32).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let dy = fy - y0 as f32;
+        for x in 0..dst_w {
+            let fx = x as f32 * x_ratio;
+            let x0 = (fx.floor() as u32).min(src_w - 1);
+            let x1 = (x0 + 1).min(src_w - 1);
+            let dx = fx - x0 as f32;
+
+            let i00 = ((y0 * src_w + x0) * 4) as usize;
+            let i10 = ((y0 * src_w + x1) * 4) as usize;
+            let i01 = ((y1 * src_w + x0) * 4) as usize;
+            let i11 = ((y1 * src_w + x1) * 4) as usize;
+            let o = ((y * dst_w + x) * 4) as usize;
+
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * (1.0 - dx) + src[i10 + c] as f32 * dx;
+                let bot = src[i01 + c] as f32 * (1.0 - dx) + src[i11 + c] as f32 * dx;
+                let val = top * (1.0 - dy) + bot * dy;
+                out[o + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Extract a single channel view (R/G/B/A or full RGBA) as PNG for texture inspection.
 pub fn encode_png_channel(rgba: &[u8], w: u32, h: u32, view: ChannelView) -> AssetResult<Vec<u8>> {
     if view == ChannelView::Rgba {
@@ -709,4 +826,28 @@ pub(crate) fn decompress_zlib_exact(src: &[u8], expected: usize) -> AssetResult<
         )));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_roundtrip_and_bilinear_resize() {
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x * 60, y * 60, 128, 255]);
+            }
+        }
+        let png_bytes = encode_png_rgba(&rgba, 4, 4).unwrap();
+        let (decoded, w, h) = decode_png_rgba(&png_bytes).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(decoded, rgba);
+
+        let resized = resize_rgba_bilinear(&decoded, 4, 4, 8, 8);
+        assert_eq!(resized.len(), 8 * 8 * 4);
+        assert_eq!(resized[0..4], rgba[0..4]);
+        assert_eq!(resized[(8 * 8 - 1) * 4..], rgba[(4 * 4 - 1) * 4..]);
+    }
 }

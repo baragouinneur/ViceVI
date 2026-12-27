@@ -20,9 +20,21 @@ interface InspectorPaneProps {
   preview: AssetPreview | null;
   loading: boolean;
   editMode: boolean;
+  dragActive?: boolean;
   onExtract: () => void;
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
+  onExportTextureDds: (textureIndex: number) => Promise<void>;
+  onReplaceTexture: (
+    textureIndex: number,
+    sourceFilePath: string,
+    allowAutoResize: boolean
+  ) => Promise<void>;
+  onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
+  onReplaceRawBin: (binFilePath: string) => Promise<void>;
+  onActiveTextureIndexChange?: (idx: number) => void;
+  onTextureAutoResizeChange?: (enabled: boolean) => void;
+  onActiveAudioStreamChange?: (streamIndex: number) => void;
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
   onOpenExpandedModel: () => void;
@@ -34,9 +46,17 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   preview,
   loading,
   editMode,
+  dragActive = false,
   onExtract,
   onRenameLabel,
   onStageTextEdit,
+  onExportTextureDds,
+  onReplaceTexture,
+  onReplaceAudioWav,
+  onReplaceRawBin,
+  onActiveTextureIndexChange,
+  onTextureAutoResizeChange,
+  onActiveAudioStreamChange,
   onPageHex,
   onExportAudioStream,
   onOpenExpandedModel,
@@ -140,7 +160,16 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         )}
 
         {!loading && preview?.payload.type === "textures" && (
-          <TextureInspector textures={preview.payload.textures} />
+          <TextureInspector
+            textures={preview.payload.textures}
+            editable={preview.editable}
+            warnings={preview.warnings}
+            dragActive={dragActive}
+            onExportDds={onExportTextureDds}
+            onReplaceTexture={onReplaceTexture}
+            onActiveIndexChange={onActiveTextureIndexChange}
+            onAutoResizeChange={onTextureAutoResizeChange}
+          />
         )}
 
         {!loading && preview?.payload.type === "model" && (
@@ -174,11 +203,21 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         )}
 
         {!loading && preview?.payload.type === "audio" && (
-          <AudioInspector streams={preview.payload.streams} onExportStream={onExportAudioStream} />
+          <AudioInspector
+            streams={preview.payload.streams}
+            dragActive={dragActive}
+            onExportStream={onExportAudioStream}
+            onReplaceStreamWav={onReplaceAudioWav}
+            onActiveStreamChange={onActiveAudioStreamChange}
+          />
         )}
 
         {!loading && preview?.payload.type === "raw" && (
-          <RawHexInspector info={preview.payload.info} onPageHex={onPageHex} />
+          <RawHexInspector
+            info={preview.payload.info}
+            onPageHex={onPageHex}
+            onReplaceRawBin={onReplaceRawBin}
+          />
         )}
 
         {/* Shared Information Card */}

@@ -206,6 +206,25 @@ impl ZtdDictionary {
         decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi as u32)
     }
 
+    /// Export texture `idx` with all its mip levels as a DX10 DDS container.
+    pub fn export_dds(&self, data: &[u8], idx: usize) -> AssetResult<Vec<u8>> {
+        let tex = self
+            .textures
+            .get(idx)
+            .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
+        let mut levels = Vec::with_capacity(tex.levels as usize);
+        for mip in 0..tex.levels as usize {
+            let (linear, _, _) = self.decode_mip_linear(data, idx, mip)?;
+            levels.push(linear);
+        }
+        crate::texture::codec::encode_dds_dx10(
+            &levels,
+            tex.width as u32,
+            tex.height as u32,
+            tex.dxgi as u32,
+        )
+    }
+
     /// Replace texture `idx` using a matching-dimension DX10 DDS file (lossless, keeps resource size exact).
     pub fn replace_from_dds(&self, data: &mut [u8], idx: usize, dds_bytes: &[u8]) -> AssetResult<()> {
         let tex = self

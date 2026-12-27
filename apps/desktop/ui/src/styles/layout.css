@@ -10,7 +10,132 @@
   transition: background-color 180ms ease;
 }
 
-/* Unified macOS-style Top Toolbar */
+/* Integrated 28px Windows-style Desktop Menu Bar */
+.desktop-menubar {
+  position: relative;
+  height: var(--menubar-h);
+  min-height: var(--menubar-h);
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 45;
+  user-select: none;
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.menubar-items {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.menubar-trigger {
+  position: relative;
+}
+
+.menubar-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.menubar-btn:hover,
+.menubar-btn.open {
+  background: var(--elevated);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.menubar-dropdown {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  min-width: 224px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.menubar-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 90ms ease, color 90ms ease;
+}
+
+.menubar-option:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.menubar-option:disabled {
+  color: var(--subtle);
+  opacity: 0.5;
+}
+
+.menubar-shortcut {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--subtle);
+}
+
+.menubar-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
+.menubar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.menubar-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--subtle);
+  white-space: nowrap;
+}
+
+.menubar-sandbox-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 1px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+/* Unified Top Action Toolbar */
 .top-toolbar {
   height: var(--toolbar-h);
   min-height: var(--toolbar-h);
