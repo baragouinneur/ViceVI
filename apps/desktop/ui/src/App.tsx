@@ -36,6 +36,7 @@ import type {
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
 import { useI18n } from "./i18n";
+import viceviLogo from "./assets/vicevi-logo.png";
 
 interface ToastMessage {
   id: number;
@@ -1406,7 +1407,7 @@ export function App() {
             </div>
             <div className="modal-body" style={{ gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span className="brand-mark">VI</span>
+                <img src={viceviLogo} alt="ViceVI logo" className="brand-logo brand-logo-lg" />
                 <div>
                   <strong style={{ fontSize: 15, display: "block" }}>ViceVI v0.3.0</strong>
                   <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>

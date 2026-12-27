@@ -3,18 +3,33 @@ name: "ViceVI — Apple Pro Dark"
 description: "Dark-first desktop archive explorer and mod studio design system for ViceVI (GTA VI RPF9/RAGE 9), pairing carbon macOS-style studio surfaces with high-contrast acid-lime accents, warm-carbon Edit Mode sandbox cues, Inter UI typography, and JetBrains Mono tabular metadata."
 ---
 
+# ViceVI Design System
+
 ## Overview
 
-ViceVI is a precision desktop archive explorer, asset previewer, and mod studio for Grand Theft Auto VI (`RPF9` / `RAGE 9` archives). The interface pairs familiar Windows desktop ergonomics—an integrated dark `28px` menu bar (`File | Edit | View | Tools | Help`) and native OS file pickers—with Apple Pro studio surfaces (Finder, Xcode, Logic Pro): matte carbon tonal layers, crisp 1px hairlines, a translucent `48px` unified action toolbar (`Explorer | Mods`), a 3-pane workbench (`Sidebar | Explorer Table | Inspector`), and a singular unmistakable **Acid-Lime (`#D8E32F`)** accent reserved for primary actions, active row selections, focus rings, and Edit Mode sandbox controls.
+ViceVI is a precision desktop archive explorer, asset previewer, and mod studio for Grand Theft Auto VI
+(`RPF9` / `RAGE 9` archives). The interface pairs familiar Windows desktop ergonomics—an integrated dark
+`28px` menu bar (`File | Edit | View | Tools | Help`) and native OS file pickers—with Apple Pro studio surfaces
+(Finder, Xcode, Logic Pro): matte carbon tonal layers, crisp 1px hairlines, a translucent `48px` unified action
+toolbar (`Explorer | Mods`), a 3-pane workbench (`Sidebar | Explorer Table | Inspector`), and a singular
+unmistakable **Acid-Lime (`#D8E32F`)** accent reserved for primary actions, active row selections, focus rings,
+and Edit Mode sandbox controls.
 
 - **Target audience:** Modders, 3D artists, audio/texture creators, and RAGE 9 archive researchers browsing RPF packages, inspecting assets, and managing non-destructive mod deployments.
 - **Design style:** **Apple Pro Dark Precision Workbench + Classic Desktop Ergonomics** — low-glare neutral carbon surfaces (`#161618` to `#2C2C30`), subtle 1px structural borders (`#323236`), refined `6px`–`12px` corners, dense tabular lists, offline-bundled typography (`Inter` + `JetBrains Mono`), and zero decorative clutter.
 - **Profile & Onboarding Flow:** Game profiles are configured on **First-Run Onboarding** (which can be skipped into a helpful **Explorer Empty State** when no game folder is selected) and managed or switched anytime inside **Settings** (or via `File → Switch / Manage Profiles` and the clickable Status Bar profile badge), keeping the main toolbar focused exclusively on **`Explorer | Mods`**.
-- **Theme polarity:** Dark mode is the primary and default workspace polarity. Entering **Edit Mode** (`[data-edit-mode="true"]`) smoothly shifts the entire workspace—including the menu bar, toolbar, sidebar, table, and inspector—to a **Warm-Carbon Olive** surface ramp (`#1C1C12` to `#353427`) paired with a persistent sandbox banner so the user always knows edits are mirrored safely in `mods/workspace/` without touching original archives.
+- **Theme polarity:** Dark mode is the primary and default workspace polarity. Entering **Edit Mode**
+  (`[data-edit-mode="true"]`) smoothly shifts the entire workspace—including the menu bar, toolbar, sidebar,
+  table, and inspector—to a **Warm-Carbon Olive** surface ramp (`#1C1C12` to `#353427`) paired with a persistent
+  sandbox banner so the user always knows edits are mirrored safely in `mods/workspace/` without touching
+  original archives.
 
 ## Colors
 
-Neutral carbon layers establish clear hierarchy between the main canvas (`#161618`), translucent chrome & sidebars (`#1E1E20`), cards/table headers (`#1A1A1C`), elevated controls (`#262629`), and hover states (`#2C2C30`). Acid-Lime (`#D8E32F`) is strictly reserved for primary CTAs, selected file rows/cards (with `#161618` foreground for high contrast), active switches, focus rings, and waveform playheads.
+Neutral carbon layers establish clear hierarchy between the main canvas (`#161618`), translucent chrome &
+sidebars (`#1E1E20`), cards/table headers (`#1A1A1C`), elevated controls (`#262629`), and hover states
+(`#2C2C30`). Acid-Lime (`#D8E32F`) is strictly reserved for primary CTAs, selected file rows/cards (with
+`#161618` foreground for high contrast), active switches, focus rings, and waveform playheads.
 
 - **Primary:** Acid-Lime (`#D8E32F` in dark mode, `#161618` foreground) for primary actions, selected explorer rows/cards, focus rings, progress fill, and Edit Mode indicators.
 - **Semantic Status:**
@@ -194,12 +209,23 @@ typography:
 
 ViceVI uses a locked-viewport desktop shell (`100vw × 100vh`) composed of:
 1. **Integrated Menu Bar (`28px`):** Classic dark Windows-style desktop menu bar (`File | Edit | View | Tools | Help`) docked flush at the top edge (`#1A1A1C` surface / `#212116` in Edit Mode, `1px solid` bottom border) with keyboard-accessible dropdown popovers (`Ctrl+O`, `F6`, `Ctrl+K`, `Ctrl+,`, `F5`) and a subtle right-aligned active profile / shortcut indicator.
-2. **Top Action Toolbar (`48px`):** Translucent blurred chrome (`backdrop-filter: blur(12px)`), brand mark (`VI` + `ViceVI v0.2.0`), streamlined 2-tab workspace switcher (**`Explorer | Mods`** — `Profiles` is no longer a top-level tab), Explorer nav + breadcrumb pill, Spotlight-style search bar (`Ctrl+K` / `⌘K`), contextual primary action (`Extract` / `Install Mod`), canonical 2-state `Edit Mode` button, Inspector toggle, and Settings gear.
+2. **Top Action Toolbar (`48px`):** Translucent blurred chrome (`backdrop-filter: blur(12px)`), brand mark
+   (`VI` + `ViceVI v0.2.0`), streamlined 2-tab workspace switcher (**`Explorer | Mods`** — `Profiles` is no
+   longer a top-level tab), Explorer nav + breadcrumb pill, Spotlight-style search bar (`Ctrl+K` / `⌘K`),
+   contextual primary action (`Extract` / `Install Mod`), canonical 2-state `Edit Mode` button, Inspector
+   toggle, and Settings gear.
 3. **Optional Sandbox Banner:** Appears directly below the toolbar in Edit Mode (`--accent-soft` fill + `--accent-border` bottom edge) showing the mirrored `mods/workspace/` path and quick Revert/Export controls.
 4. **3-Pane Finder-Style Workbench (or Explorer Empty State):**
    - **Left Sidebar (`242px`, `220px` ≤ 1220px):** Archive VFS tree with collapsible nested `.rpf` nodes, status dots, quick asset-kind filter tabs, and bottom summary card (shows `0 RPF` / `No folder mounted` in Empty State).
-   - **Center Main Pane (`minmax(0, 1fr)`):** Sticky sub-header + sortable virtualized file table with multi-select checkboxes (or responsive `176px` card grid) + optional bottom **Staged Changes Drawer** (`max-height: 210px`). When no GTA VI game folder is selected, renders the **Explorer Empty State** card with direct CTAs (*Select Game Folder*, auto-detected installs quick-pick, *Launch Dev Sandbox*, *Open Settings*).
-   - **Right Inspector / Pre-Flight Pane (`372px` in Explorer, `344px` in Mods):** Collapsible previewer dispatching by asset type (Texture gallery with checkerboard, RGBA channels, `Export DDS` & `Replace PNG/DDS` dropzone; 3D WebGL viewport with dark radial studio backdrop; 200-bin Audio waveform scrubber with `Replace WAV`; syntax-highlighted XML/JSON editor; or Raw Hex & Shannon entropy meter).
+   - **Center Main Pane (`minmax(0, 1fr)`):** Sticky sub-header + sortable virtualized file table with
+     multi-select checkboxes (or responsive `176px` card grid) + optional bottom **Staged Changes Drawer**
+     (`max-height: 210px`). When no GTA VI game folder is selected, renders the **Explorer Empty State** card
+     with direct CTAs (*Select Game Folder*, auto-detected installs quick-pick, *Launch Dev Sandbox*,
+     *Open Settings*).
+   - **Right Inspector / Pre-Flight Pane (`372px` in Explorer, `344px` in Mods):** Collapsible previewer
+     dispatching by asset type (Texture gallery with checkerboard, RGBA channels, `Export DDS` & `Replace PNG/DDS`
+     dropzone; 3D WebGL viewport with dark radial studio backdrop; 200-bin Audio waveform scrubber with
+     `Replace WAV`; syntax-highlighted XML/JSON editor; or Raw Hex & Shannon entropy meter).
 5. **Bottom Status Bar (`30px`):** Engine/index status on the left, non-blocking live indexing progress strip (`110px` track + Pause/Resume/Cancel + warnings popover) in the center, and a **clickable active Profile badge** (opens Settings → Profiles; shows `No Profile Selected` in Empty State) + `Engine Status | Scan Status` on the right.
 
 ```yaml
@@ -258,9 +284,17 @@ rounded:
     - **ON (Edit Mode Sandbox active, warm-carbon `#1C1C12` background shift + sandbox banner):** Identical geometry (`30px` height, `6px` radius, `padding: 0 11px`), **yellow outline only (`2px solid #D8E32F`)**, transparent background, `#D8E32F` `pencil` icon + `Edit Mode` bold label.
 - **Explorer Empty State (No Game Folder Selected):**
   - Displayed when the user skips first-run onboarding or removes/unlinks their active profile without mounting a game folder.
-  - Left sidebar shows empty VFS tree (`0 RPF` / `No folder mounted`). Center pane renders a clean `#1A1A1C` card (`12px` radius, `1px solid #323236`, max-width `520px`) with folder icon badge, title *"No GTA VI Game Folder Selected"*, concise guidance, primary Acid-Lime CTA **`Select Game Folder…`** (native OS dialog), quick-pick list of auto-detected installations (if any), and secondary actions **`Launch Dev Sandbox`** and **`Open Settings`**.
+  - Left sidebar shows empty VFS tree (`0 RPF` / `No folder mounted`). Center pane renders a clean `#1A1A1C`
+    card (`12px` radius, `1px solid #323236`, max-width `520px`) with folder icon badge, title *"No GTA VI Game
+    Folder Selected"*, concise guidance, primary Acid-Lime CTA **`Select Game Folder…`** (native OS dialog),
+    quick-pick list of auto-detected installations (if any), and secondary actions **`Launch Dev Sandbox`**
+    and **`Open Settings`**.
 - **Profile Management Inside Settings Modal:**
-  - Profiles are no longer a separate main tab; **Settings (`Ctrl+,`)** opens with a dedicated **Game Profiles & Active Installation** section at the top showing saved/detected profile cards (instant radio switch, status badge, native `Browse…` folder picker, `Relink`, `+ Add Profile`, and `Launch Dev Sandbox`), followed by **Key Source & Depth**, **Hash Dictionaries** (with Drag & Drop `.txt`/`.csv` import), and **Application Updates** (GitHub Releases with mandatory `SHA256SUMS.txt` verification).
+  - Profiles are no longer a separate main tab; **Settings (`Ctrl+,`)** opens with a dedicated **Game Profiles
+    & Active Installation** section at the top showing saved/detected profile cards (instant radio switch,
+    status badge, native `Browse…` folder picker, `Relink`, `+ Add Profile`, and `Launch Dev Sandbox`),
+    followed by **Key Source & Depth**, **Hash Dictionaries** (with Drag & Drop `.txt`/`.csv` import), and
+    **Application Updates** (GitHub Releases with mandatory `SHA256SUMS.txt` verification).
 - **Buttons:**
   - **Primary (`.btn-primary`):** Solid `#D8E32F` fill with `#161618` bold text (`600`), `8px` radius, `6px 12px` padding.
   - **Secondary (`.btn-secondary`):** `#262629` fill, `1px solid #323236`, `#F5F5F7` text, `#2C2C30` on hover.
@@ -281,7 +315,13 @@ rounded:
   - **VFS Favorites & Recents:** Compact per-profile pinned Favorites (`Star` icon + hover unpin) and Recent archives (`Clock` icon) above the VFS tree inside the existing left sidebar — zero extra horizontal tab bar chrome.
   - **Original vs Staged Diff Modal (`DiffCompareModal`):** Wide (`980px`) modal comparing untouched archive payloads against `mods/workspace/` edits, supporting Split / Unified text diff (`+` green `#30D158` / `-` red `#FF453A` with line numbers) and Before / After interactive curtain slider (`#D8E32F` divider & knob) + Side-by-Side texture comparison.
   - **Bilingual FR / EN Interface:** OS-auto-detected locale with an instant `Auto (OS) | English | Français` segmented selector inside `Settings & Profiles`.
-  - **Automatic Background Updates (VS Code / Discord style):** Silent background check and download at startup with mandatory `SHA256SUMS.txt` verification and zero GitHub secrets. When ready, a discreet Emerald pill (`.menubar-update-pill` — `Restart for vX.Y.Z` / `Redémarrer pour vX.Y.Z`) appears on the right of the `28px` Menu Bar alongside a `6px` green notification dot on the Settings gear icon (`.settings-update-dot`). Clicking applies the update automatically (`NSIS /S`, MSI `/passive`, Windows portable swap, or Linux AppImage/portable atomic swap) and relaunches ViceVI, controllable via the *Automatic background updates* switch in `Settings & Profiles`.
+  - **Automatic Background Updates (VS Code / Discord style):** Silent background check and download at
+    startup with mandatory `SHA256SUMS.txt` verification and zero GitHub secrets. When ready, a discreet
+    Emerald pill (`.menubar-update-pill` — `Restart for vX.Y.Z` / `Redémarrer pour vX.Y.Z`) appears on the
+    right of the `28px` Menu Bar alongside a `6px` green notification dot on the Settings gear icon
+    (`.settings-update-dot`). Clicking applies the update automatically (`NSIS /S`, MSI `/passive`, Windows
+    portable swap, or Linux AppImage/portable atomic swap) and relaunches ViceVI, controllable via the
+    *Automatic background updates* switch in `Settings & Profiles`.
 
 ## Motion & Micro-interaction
 

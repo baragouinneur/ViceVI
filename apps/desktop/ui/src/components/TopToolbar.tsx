@@ -16,6 +16,7 @@ import {
   Settings,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import viceviLogo from "../assets/vicevi-logo.png";
 import type { AppView, GameProfile } from "../types/vicevi";
 
 interface TopToolbarProps {
@@ -106,7 +107,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           onClick={() => onChangeView("explorer")}
           title="ViceVI v0.3.0"
         >
-          <span className="brand-mark">VI</span>
+          <img src={viceviLogo} alt="ViceVI logo" className="brand-logo" />
           <span className="brand-name">ViceVI</span>
           <span className="brand-version">v0.3.0</span>
         </button>

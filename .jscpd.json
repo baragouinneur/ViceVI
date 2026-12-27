@@ -1,0 +1,12 @@
+{
+  "threshold": 5,
+  "minLines": 10,
+  "minTokens": 80,
+  "ignore": [
+    "**/target/**",
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/megalinter-reports/**",
+    "apps/desktop/ui/src/api/previewMock.ts"
+  ]
+}

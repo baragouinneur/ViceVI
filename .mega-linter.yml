@@ -1,0 +1,15 @@
+APPLY_FIXES: none
+FLAVOR_SUGGESTIONS: false
+FILEIO_REPORTER: false
+PRINT_ALPACA: false
+SHOW_ELAPSED_TIME: true
+FILTER_REGEX_EXCLUDE: "(target/|node_modules/|dist/|megalinter-reports/|docs/screenshots/|apps/desktop/src-tauri/icons/|apps/desktop/src-tauri/gen/|pnpm-lock\\.yaml|Cargo\\.lock)"
+SPELL_LYCHEE_ARGUMENTS: "--offline"
+# Container-incompatible linters:
+# - RUST_CLIPPY: MegaLinter v8 ships rustc 1.90 without WebKitGTK/Opus headers;
+#   enforced strictly via `cargo clippy --workspace --all-targets -- -D warnings` in ci.yml.
+# - TYPESCRIPT_STANDARD: UI uses strict `tsc --noEmit` in apps/desktop/ui/tsconfig.json
+#   with semicolons and double quotes rather than JavaScript Standard Style.
+DISABLE_LINTERS:
+  - RUST_CLIPPY
+  - TYPESCRIPT_STANDARD

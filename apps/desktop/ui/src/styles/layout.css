@@ -89,14 +89,14 @@
   transition: background-color 90ms ease, color 90ms ease;
 }
 
-.menubar-option:hover:not(:disabled) {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
 .menubar-option:disabled {
   color: var(--subtle);
   opacity: 0.5;
+}
+
+.menubar-option:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .menubar-shortcut {
@@ -152,6 +152,11 @@
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 80ms ease;
 }
 
+.menubar-update-pill:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
 .menubar-update-pill:hover:not(:disabled) {
   background: var(--green);
   color: #141416;
@@ -160,11 +165,6 @@
 
 .menubar-update-pill:active:not(:disabled) {
   transform: scale(0.98);
-}
-
-.menubar-update-pill:disabled {
-  opacity: 0.72;
-  cursor: wait;
 }
 
 @keyframes vicevi-spin {
@@ -244,6 +244,18 @@
   letter-spacing: -0.03em;
   color: var(--accent-fg);
   flex-shrink: 0;
+}
+
+.brand-logo {
+  height: 26px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.brand-logo-lg {
+  height: 36px;
 }
 
 .brand-name {
@@ -446,7 +458,7 @@
   gap: 18px;
 }
 
-@media (max-width: 1220px) {
+@media (width <= 1220px) {
   :root {
     --sidebar-w: 220px;
     --inspector-w: 300px;
@@ -458,7 +470,7 @@
   }
 }
 
-@media (max-width: 960px) {
+@media (width <= 960px) {
   .onboarding-grid {
     grid-template-columns: 1fr;
   }

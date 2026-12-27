@@ -1,0 +1,10 @@
+exclude = [
+  "^http://localhost:",
+  "^/favicon\\.png$",
+]
+exclude_path = [
+  "apps/desktop/src-tauri/gen",
+  "megalinter-reports",
+  "target",
+  "node_modules",
+]

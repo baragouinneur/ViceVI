@@ -1,0 +1,6 @@
+apps/desktop/src-tauri/gen/
+apps/desktop/ui/pnpm-lock.yaml
+megalinter-reports/
+target/
+node_modules/
+dist/

@@ -6,44 +6,34 @@
   --elevated: #262629;
   --hover: #2c2c30;
   --border: #323236;
-  --border-subtle: rgba(50, 50, 54, 0.62);
-
+  --border-subtle: rgb(50 50 54 / 62%);
   --text: #f5f5f7;
   --muted: #a1a1a6;
   --subtle: #8e8e93;
-
   --accent: #d8e32f;
   --accent-fg: #161618;
-  --accent-soft: rgba(216, 227, 47, 0.12);
-  --accent-border: rgba(216, 227, 47, 0.38);
-
+  --accent-soft: rgb(216 227 47 / 12%);
+  --accent-border: rgb(216 227 47 / 38%);
   --green: #30d158;
   --green-bg: #0d2e1a;
-  --green-border: rgba(48, 209, 88, 0.32);
-
+  --green-border: rgb(48 209 88 / 32%);
   --amber: #ffd60a;
   --amber-bg: #2e2605;
-  --amber-border: rgba(255, 214, 10, 0.32);
-
+  --amber-border: rgb(255 214 10 / 32%);
   --red: #ff6961;
   --red-bg: #3a1210;
-  --red-border: rgba(255, 105, 97, 0.34);
-
+  --red-border: rgb(255 105 97 / 34%);
   --purple: #da8fff;
-  --purple-bg: rgba(218, 143, 255, 0.12);
-
-  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-
+  --purple-bg: rgb(218 143 255 / 12%);
+  --font-sans: "Inter Variable", "Inter", -apple-system, "BlinkMacSystemFont", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SFMono-Regular", "Menlo", "Consolas", monospace;
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 10px;
   --radius-xl: 12px;
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.44);
-  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.6);
-
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 28%);
+  --shadow-md: 0 8px 24px rgb(0 0 0 / 44%);
+  --shadow-lg: 0 20px 56px rgb(0 0 0 / 60%);
   --menubar-h: 28px;
   --toolbar-h: 48px;
   --statusbar-h: 30px;
@@ -62,7 +52,7 @@
   --elevated: #2d2c20;
   --hover: #353427;
   --border: #3d3c2e;
-  --border-subtle: rgba(61, 60, 46, 0.65);
+  --border-subtle: rgb(61 60 46 / 65%);
   --muted: #b5b49e;
   --subtle: #8e8d78;
 }
@@ -81,9 +71,13 @@ body,
   padding: 0;
 }
 
+html,
 body {
   background: var(--bg);
   color: var(--text);
+}
+
+body {
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
@@ -147,14 +141,14 @@ pre,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(161, 161, 166, 0.22);
+  background: rgb(161 161 166 / 22%);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 161, 166, 0.38);
+  background: rgb(161 161 166 / 38%);
   border: 2px solid transparent;
   background-clip: content-box;
 }
@@ -170,6 +164,6 @@ pre,
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }

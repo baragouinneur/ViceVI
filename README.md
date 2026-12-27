@@ -9,12 +9,12 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
 
 ## Screenshots
 
-| RPF9 Explorer, Right-Click Context Menu & Favorites | Compare Original vs Staged (Split / Unified & Texture Slider) |
-| :---: | :---: |
+|                         RPF9 Explorer, Right-Click Context Menu & Favorites                         |             Compare Original vs Staged (Split / Unified & Texture Slider)              |
+|:---------------------------------------------------------------------------------------------------:|:--------------------------------------------------------------------------------------:|
 | ![ViceVI Explorer with Context Menu and Bookmarks](docs/screenshots/explorer-context-bookmarks.png) | ![Compare Original vs Staged Diff Modal](docs/screenshots/diff-original-vs-staged.png) |
 
-| Edit Mode Sandbox (Warm-Carbon Theme + Asset Replacement) | Explorer Empty State (No Folder Selected) |
-| :---: | :---: |
+|      Edit Mode Sandbox (Warm-Carbon Theme + Asset Replacement)      |              Explorer Empty State (No Folder Selected)              |
+|:-------------------------------------------------------------------:|:-------------------------------------------------------------------:|
 | ![ViceVI Edit Mode Sandbox](docs/screenshots/edit-mode-sandbox.png) | ![ViceVI Empty Explorer State](docs/screenshots/empty-explorer.png) |
 
 ---
@@ -46,24 +46,28 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
 - **User-supplied key material:** Decryption tables/keys are discovered at runtime from your own legally obtained executable (`game_scarlett_master.exe` for Xbox Series X|S) or loaded from user-supplied `tables.bin` / `keys.bin`.
 - **Zero `unsafe` Rust code:** Enforced automatically in CI on every commit and pull request.
 - **Strict Offline CSP:** Inter and JetBrains Mono variable fonts are bundled locally (zero Google Fonts network requests) with a strict `'self'` Content Security Policy.
-- **Automatic SHA-256 Verified Updates:** Silent background update checks and downloads at startup validate mandatory `SHA256SUMS.txt` digests from the compile-time official release repository (`baragouinneur/ViceVI`), delete mismatched files immediately, re-hash right before install (TOCTOU guard), auto-detect Windows (`NSIS /S`, `MSI /passive`, Portable swap) and Linux (`AppImage` / Portable atomic swap), and offer a discreet 1-click **Restart for vX.Y.Z** pill with automatic relaunch (zero GitHub secrets required).
+- **Automatic SHA-256 Verified Updates:** Silent background update checks and downloads at startup validate
+  mandatory `SHA256SUMS.txt` digests from the compile-time official release repository (`baragouinneur/ViceVI`),
+  delete mismatched files immediately, re-hash right before install (TOCTOU guard), auto-detect Windows
+  (`NSIS /S`, `MSI /passive`, Portable swap) and Linux (`AppImage` / Portable atomic swap), and offer a discreet
+  1-click **Restart for vX.Y.Z** pill with automatic relaunch (zero GitHub secrets required).
 - **Path Containment:** Archive extraction, batch export, mod ZIP installation, and OS file manager reveal enforce strict canonical path containment against traversal (`..`) and Zip-Slip attacks.
 
 ---
 
 ## Workspace Architecture
 
-| Crate / App | Purpose |
-| :--- | :--- |
-| [`crates/vicevi-crypto`](crates/vicevi-crypto) | Platform profiles, table-form AES-256, striped AES-256-CTR, RSA-2048 double-SHA-256 verifier, PE64 shape scanner, `tables.bin`/`keys.bin` loader |
-| [`crates/vicevi-rpf9`](crates/vicevi-rpf9) | Clean-room `RPF9` (`9FPR`) reader, lazy positioned I/O, chunk formats 2/3/4, 4 storage forms, `RSC8` loose resources, integrity verification, in-place patching & archive rebuild |
-| [`crates/vicevi-names`](crates/vicevi-names) | Dual-source MurmurHash3-64 / JOAAT-32 hash registry (importable dictionaries, local string harvester, custom user labels) |
-| [`crates/vicevi-assets`](crates/vicevi-assets) | Asset codecs & viewers: `.ztd`/`.ttpf` textures (PNG/DX10 DDS), `PSIN`/`RBF0`/XML/JSON/GXT, `.zdr`/`.zdd` → `.glb` 3D models, `AWC` audio, and bounded raw hex inspector |
-| [`crates/vicevi-index`](crates/vicevi-index) | Multi-profile management, moved-folder relinking, persistent SQLite WAL + FTS5 indexer with pause/resume/cancel, whitelisted SQL sorting, and fuzzy search |
-| [`crates/vicevi-mods`](crates/vicevi-mods) | Edit Mode `ChangeSet` sandbox (`mods/workspace/`), `mod.toml` v2 packaging, SHA-256 structural patching, conflict detection, pre-flight check, atomic deploy & rollback |
-| [`crates/vicevi-fixtures`](crates/vicevi-fixtures) | Zero-copyright synthetic GTA VI directory generator (PE64 exe, signed+encrypted RPF9s, textures, PSIN, GXT, RBF0, drawable, AWC) |
-| [`crates/vicevi-cli`](crates/vicevi-cli) | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`) |
-| [`apps/desktop`](apps/desktop) | Tauri 2 Rust IPC backend + React/TypeScript desktop studio (see [DESIGN.md](DESIGN.md)) |
+| Crate / App                                        | Purpose                                                                                                                                                                           |
+|:---------------------------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [`crates/vicevi-crypto`](crates/vicevi-crypto)     | Platform profiles, table-form AES-256, striped AES-256-CTR, RSA-2048 double-SHA-256 verifier, PE64 shape scanner, `tables.bin`/`keys.bin` loader                                  |
+| [`crates/vicevi-rpf9`](crates/vicevi-rpf9)         | Clean-room `RPF9` (`9FPR`) reader, lazy positioned I/O, chunk formats 2/3/4, 4 storage forms, `RSC8` loose resources, integrity verification, in-place patching & archive rebuild |
+| [`crates/vicevi-names`](crates/vicevi-names)       | Dual-source MurmurHash3-64 / JOAAT-32 hash registry (importable dictionaries, local string harvester, custom user labels)                                                         |
+| [`crates/vicevi-assets`](crates/vicevi-assets)     | Asset codecs & viewers: `.ztd`/`.ttpf` textures (PNG/DX10 DDS), `PSIN`/`RBF0`/XML/JSON/GXT, `.zdr`/`.zdd` → `.glb` 3D models, `AWC` audio, and bounded raw hex inspector          |
+| [`crates/vicevi-index`](crates/vicevi-index)       | Multi-profile management, moved-folder relinking, persistent SQLite WAL + FTS5 indexer with pause/resume/cancel, whitelisted SQL sorting, and fuzzy search                        |
+| [`crates/vicevi-mods`](crates/vicevi-mods)         | Edit Mode `ChangeSet` sandbox (`mods/workspace/`), `mod.toml` v2 packaging, SHA-256 structural patching, conflict detection, pre-flight check, atomic deploy & rollback           |
+| [`crates/vicevi-fixtures`](crates/vicevi-fixtures) | Zero-copyright synthetic GTA VI directory generator (PE64 exe, signed+encrypted RPF9s, textures, PSIN, GXT, RBF0, drawable, AWC)                                                  |
+| [`crates/vicevi-cli`](crates/vicevi-cli)           | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`)                                                          |
+| [`apps/desktop`](apps/desktop)                     | Tauri 2 Rust IPC backend + React/TypeScript desktop studio (see [DESIGN.md](DESIGN.md))                                                                                           |
 
 ---
 

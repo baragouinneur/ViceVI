@@ -27,7 +27,11 @@ This document lists every **screen**, **panel**, **state**, and **component** ne
 
 4. **Main Explorer Workspace (3-Pane Recommended Layout)**
    - **Left Sidebar:** Archive/VFS tree (`listArchives()`), status badges (`ok`, `corrupt`, `locked`), encryption lock icon, nested `.rpf` expansion, quick filter tabs (`All`, `Textures`, `Models`, `Audio`, `Metadata`, `Mods`)
-   - **Center Virtualized Table:** File entries (`listArchiveEntries()`, `searchEntries()`), instant global search bar (supports filename, extension, asset kind, coverage filter, and `0x...` Murmur3/JOAAT hashes, plus fuzzy fallback indicator badge), columns: Name, Kind, Coverage Badge (`verified` / `partial` / `unverified_raw`), Storage Form, Stored Size, Decoded Size, Name Source (`custom_label` / `harvested` / `dictionary` / `unresolved`)
+   - **Center Virtualized Table:** File entries (`listArchiveEntries()`, `searchEntries()`), instant global
+     search bar (supports filename, extension, asset kind, coverage filter, and `0x...` Murmur3/JOAAT hashes,
+     plus fuzzy fallback indicator badge), columns: Name, Kind, Coverage Badge (`verified` / `partial` /
+     `unverified_raw`), Storage Form, Stored Size, Decoded Size, Name Source (`custom_label` / `harvested` /
+     `dictionary` / `unresolved`)
    - **Right Inspector / Preview Pane** (collapsible / pop-out option): dispatches by `AssetPreview.payload.type`
 
 5. **Asset Previewers & Editors**
