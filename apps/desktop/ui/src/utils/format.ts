@@ -1,11 +1,12 @@
+import type { Locale } from "../i18n/translations";
 import type { AssetKind, PlatformKind, SpecCoverage } from "../types/vicevi";
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+export function formatBytes(bytes: number, locale: Locale = "en"): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return locale === "fr" ? "0 o" : "0 B";
+  const units = locale === "fr" ? ["o", "Ko", "Mo", "Go", "To"] : ["B", "KB", "MB", "GB", "TB"];
   const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const val = bytes / Math.pow(1024, idx);
-  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(val >= 100 ? 1 : 2)} ${units[idx]}`;
+  return idx === 0 ? `${Math.round(val)} ${units[0]}` : `${val.toFixed(val >= 100 ? 1 : 2)} ${units[idx]}`;
 }
 
 export function formatDuration(seconds: number): string {
@@ -15,55 +16,56 @@ export function formatDuration(seconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-export function platformLabel(platform: PlatformKind): string {
+export function platformLabel(platform: PlatformKind, locale: Locale = "en"): string {
   switch (platform) {
     case "xbox_series":
       return "Xbox Series X|S";
     case "ps5":
       return "PlayStation 5";
     case "pc_future":
-      return "PC (Future)";
+      return locale === "fr" ? "PC (Futur)" : "PC (Future)";
     case "synthetic_demo":
-      return "Synthetic Demo";
+      return locale === "fr" ? "Démo Synthétique" : "Synthetic Demo";
   }
 }
 
-export function assetKindLabel(kind: AssetKind): string {
+export function assetKindLabel(kind: AssetKind, locale: Locale = "en"): string {
+  const fr = locale === "fr";
   switch (kind) {
     case "archive":
-      return "RPF9 Archive";
+      return fr ? "Archive RPF9" : "RPF9 Archive";
     case "texture_dict":
-      return "Texture Dictionary";
+      return fr ? "Dictionnaire de textures" : "Texture Dictionary";
     case "texture_store":
-      return "Texture Store (RDS5)";
+      return fr ? "Stockage textures (RDS5)" : "Texture Store (RDS5)";
     case "drawable":
-      return "3D Drawable";
+      return fr ? "Modèle 3D (Drawable)" : "3D Drawable";
     case "drawable_dict":
-      return "Drawable Dictionary";
+      return fr ? "Dictionnaire de modèles" : "Drawable Dictionary";
     case "fragment":
-      return "Physics Fragment";
+      return fr ? "Fragment physique" : "Physics Fragment";
     case "metadata_psin":
       return "PSIN PSO v122";
     case "metadata_rbf0":
-      return "RBF0 Binary XML";
+      return fr ? "XML binaire RBF0" : "RBF0 Binary XML";
     case "text_table":
-      return "Text Table (0DRP)";
+      return fr ? "Table de textes (0DRP)" : "Text Table (0DRP)";
     case "xml_text":
-      return "UTF-8 Text / Meta";
+      return fr ? "Texte UTF-8 / Méta" : "UTF-8 Text / Meta";
     case "audio_awc":
-      return "Audio Bank (AWC)";
+      return fr ? "Banque audio (AWC)" : "Audio Bank (AWC)";
     case "video_bk2":
-      return "Bink Video";
+      return fr ? "Vidéo Bink" : "Bink Video";
     case "script":
-      return "Script Bytecode";
+      return fr ? "Bytecode script" : "Script Bytecode";
     case "shader":
-      return "Shader Binary";
+      return fr ? "Binaire shader" : "Shader Binary";
     case "collision":
-      return "Collision Bounds";
+      return fr ? "Collisions" : "Collision Bounds";
     case "map_data":
-      return "Map Data";
+      return fr ? "Données carte" : "Map Data";
     default:
-      return "Unverified Binary";
+      return fr ? "Binaire non vérifié" : "Unverified Binary";
   }
 }
 
@@ -97,14 +99,15 @@ export function assetKindShort(kind: AssetKind, extension: string | null): strin
   }
 }
 
-export function storageFormLabel(form: string): string {
+export function storageFormLabel(form: string, locale: Locale = "en"): string {
+  const fr = locale === "fr";
   switch (form) {
     case "resource":
-      return "RSC8 Resource";
+      return fr ? "Ressource RSC8" : "RSC8 Resource";
     case "chunked_file":
-      return "Chunked (zlib)";
+      return fr ? "Segments (zlib)" : "Chunked (zlib)";
     case "raw_file":
-      return "Stored Raw";
+      return fr ? "Brut stocké" : "Stored Raw";
     case "raw_deflate":
       return "Raw Deflate";
     default:
@@ -112,14 +115,15 @@ export function storageFormLabel(form: string): string {
   }
 }
 
-export function coverageLabel(cov: SpecCoverage): string {
+export function coverageLabel(cov: SpecCoverage, locale: Locale = "en"): string {
+  const fr = locale === "fr";
   switch (cov) {
     case "verified":
-      return "Verified";
+      return fr ? "Vérifié" : "Verified";
     case "partial":
-      return "Partial";
+      return fr ? "Partiel" : "Partial";
     case "unverified_raw":
-      return "Unverified";
+      return fr ? "Non vérifié" : "Unverified";
   }
 }
 

@@ -74,7 +74,10 @@ struct CachedKeyManifest {
 }
 
 /// Save discovered key material to a local cache directory keyed by executable SHA-256.
-pub fn save_cached_key_material(cache_dir: &Path, mat: &DiscoveredKeyMaterial) -> CryptoResult<PathBuf> {
+pub fn save_cached_key_material(
+    cache_dir: &Path,
+    mat: &DiscoveredKeyMaterial,
+) -> CryptoResult<PathBuf> {
     let dir = cache_dir.join(&mat.exe_sha256);
     fs::create_dir_all(&dir)?;
 
@@ -103,7 +106,10 @@ pub fn save_cached_key_material(cache_dir: &Path, mat: &DiscoveredKeyMaterial) -
     let mut rsa_ids: Vec<u32> = mat.rsa_public_keys_der.keys().copied().collect();
     rsa_ids.sort();
     for id in &rsa_ids {
-        fs::write(dir.join(format!("rsa_{id:08x}.der")), &mat.rsa_public_keys_der[id])?;
+        fs::write(
+            dir.join(format!("rsa_{id:08x}.der")),
+            &mat.rsa_public_keys_der[id],
+        )?;
     }
 
     let manifest = CachedKeyManifest {
@@ -136,12 +142,16 @@ pub fn load_cached_key_material(
     }
     let manifest: CachedKeyManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
     let decrypt_tables = if manifest.has_decrypt_tables {
-        Some(TableSet::from_bytes(&fs::read(dir.join("dec_tables.bin"))?)?)
+        Some(TableSet::from_bytes(&fs::read(
+            dir.join("dec_tables.bin"),
+        )?)?)
     } else {
         None
     };
     let encrypt_tables = if manifest.has_encrypt_tables {
-        Some(TableSet::from_bytes(&fs::read(dir.join("enc_tables.bin"))?)?)
+        Some(TableSet::from_bytes(&fs::read(
+            dir.join("enc_tables.bin"),
+        )?)?)
     } else {
         None
     };
@@ -183,4 +193,99 @@ pub fn load_cached_key_material(
         toc_ivs,
         rsa_public_keys_der,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_aes::TableSet;
+    use crate::KeyProvider;
+
+    #[test]
+    fn cached_key_material_round_trip() {
+        let unique = format!(
+            "vicevi_crypto_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = [0x5Au8; 32];
+        let mut decrypt_keys = HashMap::new();
+        decrypt_keys.insert(TOC_KEY_DEFAULT, KeyBlob::from_standard_aes256_decrypt(&key));
+        let mut encrypt_keys = HashMap::new();
+        encrypt_keys.insert(2, KeyBlob::from_standard_aes256_encrypt(&key));
+        let mut toc_ivs = HashMap::new();
+        toc_ivs.insert(4u8, [0x11u8; 16]);
+        let mut rsa_public_keys_der = HashMap::new();
+        rsa_public_keys_der.insert(1u32, vec![0x30, 0x82, 0x01, 0x22]);
+
+        let mat = DiscoveredKeyMaterial {
+            exe_sha256: "deadbeef".into(),
+            image_base: 0x1400_0000,
+            decrypt_tables: Some(TableSet::standard_decrypt()),
+            encrypt_tables: Some(TableSet::standard_encrypt()),
+            decrypt_keys,
+            encrypt_keys,
+            toc_ivs,
+            rsa_public_keys_der,
+        };
+
+        assert!(load_cached_key_material(&dir, "deadbeef")
+            .unwrap()
+            .is_none());
+        save_cached_key_material(&dir, &mat).unwrap();
+        let loaded = load_cached_key_material(&dir, "deadbeef").unwrap().unwrap();
+        assert_eq!(loaded.exe_sha256, "deadbeef");
+        assert!(loaded.decrypt_tables.is_some());
+        assert!(loaded.encrypt_tables.is_some());
+        assert!(loaded.decrypt_keys.contains_key(&TOC_KEY_DEFAULT));
+        assert!(loaded.encrypt_keys.contains_key(&2));
+        assert_eq!(loaded.toc_ivs.get(&4), Some(&[0x11u8; 16]));
+        assert_eq!(
+            loaded.rsa_public_keys_der.get(&1).map(Vec::as_slice),
+            Some(&[0x30, 0x82, 0x01, 0x22][..])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_external_tables_and_keys_round_trip() {
+        let unique = format!(
+            "vicevi_crypto_ext_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tables_path = dir.join("tables.bin");
+        let keys_path = dir.join("keys.bin");
+        fs::write(&tables_path, TableSet::standard_decrypt().to_bytes()).unwrap();
+        let mut keys_buf = Vec::new();
+        keys_buf
+            .extend_from_slice(&KeyBlob::from_standard_aes256_decrypt(&[0x33u8; 32]).to_bytes());
+        keys_buf
+            .extend_from_slice(&KeyBlob::from_standard_aes256_encrypt(&[0x44u8; 32]).to_bytes());
+        fs::write(&keys_path, &keys_buf).unwrap();
+
+        let provider = load_external_tables_and_keys(&tables_path, &keys_path, None).unwrap();
+        assert!(provider.decrypt_tables().is_ok());
+        assert!(provider.decrypt_key(TOC_KEY_DEFAULT).is_ok());
+        assert!(provider.encrypt_key(1).is_ok());
+
+        // Reject wrong table size
+        fs::write(&tables_path, b"too short").unwrap();
+        assert!(load_external_tables_and_keys(&tables_path, &keys_path, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

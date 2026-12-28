@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ApplyUpdateResult,
+  ArchiveHeaderInfo,
   ArchiveRow,
   AssetPreview,
   AutoUpdateOutcome,
@@ -22,6 +23,7 @@ import type {
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
+  KeySourceStatus,
   PendingUpdate,
   PlatformKind,
   ProfileStoreData,
@@ -33,6 +35,7 @@ import type {
   StageReplaceResult,
   UpdateCheckResult,
   VerifiedUpdateDownload,
+  VerifyReport,
 } from "../types/vicevi";
 import { previewMock } from "./previewMock";
 
@@ -92,6 +95,36 @@ export const viceviApi = {
       ? invoke<GameProfile>("relink_profile", { idOrName, newDir })
       : previewMock.relinkProfile(idOrName, newDir),
 
+  removeProfile: (profileId: string, deleteData: boolean) =>
+    !isUsingPreviewSandbox()
+      ? invoke<boolean>("remove_profile", { profileId, deleteData })
+      : previewMock.removeProfile(profileId, deleteData),
+
+  updateProfileSettings: (
+    profileId: string,
+    externalTablesPath?: string | null,
+    externalKeysPath?: string | null,
+    maxNestedDepth?: number
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<GameProfile>("update_profile_settings", {
+          profileId,
+          externalTablesPath: externalTablesPath === undefined ? null : externalTablesPath,
+          externalKeysPath: externalKeysPath === undefined ? null : externalKeysPath,
+          maxNestedDepth: maxNestedDepth ?? null,
+        })
+      : previewMock.updateProfileSettings(
+          profileId,
+          externalTablesPath,
+          externalKeysPath,
+          maxNestedDepth
+        ),
+
+  getKeySourceStatus: (profileId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<KeySourceStatus>("get_key_source_status", { profileId })
+      : previewMock.getKeySourceStatus(profileId),
+
   // Indexing
   startIndex: (profileId: string, fullReindex = false, maxNestedDepth = 8) =>
     !isUsingPreviewSandbox()
@@ -129,6 +162,23 @@ export const viceviApi = {
       ? invoke<ArchiveRow[]>("list_archives", { profileId })
       : previewMock.listArchives(),
 
+  verifyArchiveIntegrity: (profileId: string, archiveVirtualPath: string, deep: boolean) =>
+    !isUsingPreviewSandbox()
+      ? invoke<VerifyReport>("verify_archive_integrity", {
+          profileId,
+          archiveVirtualPath,
+          deep,
+        })
+      : previewMock.verifyArchiveIntegrity(profileId, archiveVirtualPath, deep),
+
+  getArchiveInfo: (profileId: string, archiveVirtualPath: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ArchiveHeaderInfo>("get_archive_info", {
+          profileId,
+          archiveVirtualPath,
+        })
+      : previewMock.getArchiveInfo(profileId, archiveVirtualPath),
+
   listArchiveEntries: (
     profileId: string,
     archiveVirtualPath: string,
@@ -155,7 +205,9 @@ export const viceviApi = {
     entryName64Hex: string,
     typeId: number,
     hexOffset = 0,
-    bypassStaged = false
+    bypassStaged = false,
+    textureOffset?: number,
+    textureLimit?: number
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<AssetPreview>("preview_entry", {
@@ -165,6 +217,8 @@ export const viceviApi = {
           typeId,
           hexOffset,
           bypassStaged,
+          textureOffset: textureOffset ?? null,
+          textureLimit: textureLimit ?? null,
         })
       : previewMock.previewEntry(
           profileId,
@@ -172,7 +226,9 @@ export const viceviApi = {
           entryName64Hex,
           typeId,
           hexOffset,
-          bypassStaged
+          bypassStaged,
+          textureOffset,
+          textureLimit
         ),
 
   extractEntryToFile: (
@@ -303,6 +359,11 @@ export const viceviApi = {
     !isUsingPreviewSandbox()
       ? invoke<InstalledMod[]>("reorder_mods", { profileId, orderedIds })
       : previewMock.reorderMods(profileId, orderedIds),
+
+  uninstallMod: (profileId: string, modId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<boolean>("uninstall_mod", { profileId, modId })
+      : previewMock.uninstallMod(profileId, modId),
 
   checkDeploy: (profileId: string) =>
     !isUsingPreviewSandbox()

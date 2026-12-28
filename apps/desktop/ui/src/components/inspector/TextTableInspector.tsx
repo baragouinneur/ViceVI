@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Check, Search } from "lucide-react";
+import { useI18n } from "../../i18n";
 import type { TextTableEntry } from "../../types/vicevi";
 
 interface TextTableInspectorProps {
@@ -17,6 +18,7 @@ export const TextTableInspector: React.FC<TextTableInspectorProps> = ({
   editMode,
   onStageJson,
 }) => {
+  const { t } = useI18n();
   const [filter, setFilter] = useState("");
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -54,11 +56,11 @@ export const TextTableInspector: React.FC<TextTableInspectorProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <span className="pill pill-neutral pill-mono">
-          {entries.length} keys · {groups} grp · {stringPages} pg
+          {entries.length} {t("gxt.keys")} · {groups} {t("gxt.groups")} · {stringPages} {t("gxt.pages")}
         </span>
         {editMode && dirtyCount > 0 && (
           <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleStage}>
-            <Check size={12} /> Stage ({dirtyCount})
+            <Check size={12} /> {t("gxt.stage")} ({dirtyCount})
           </button>
         )}
       </div>
@@ -67,7 +69,7 @@ export const TextTableInspector: React.FC<TextTableInspectorProps> = ({
         <Search size={13} color="var(--muted)" />
         <input
           className="search-input"
-          placeholder="Filter hash or string..."
+          placeholder={t("gxt.filterPlaceholder")}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
@@ -90,7 +92,7 @@ export const TextTableInspector: React.FC<TextTableInspectorProps> = ({
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>{item.hash_hex}</span>
-                {isDirty && <span className="pill pill-accent" style={{ padding: "0 5px", fontSize: 10 }}>Edited</span>}
+                {isDirty && <span className="pill pill-accent" style={{ padding: "0 5px", fontSize: 10 }}>{t("gxt.edited")}</span>}
               </div>
               {editMode ? (
                 <input

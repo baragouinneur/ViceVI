@@ -39,38 +39,69 @@ pub struct DecodedMesh {
 }
 
 fn rd16(b: &[u8], o: usize) -> AssetResult<u16> {
-    Ok(u16::from_le_bytes(b.get(o..o + 2).ok_or_else(|| AssetError::InvalidFormat("drawable EOF u16".into()))?.try_into().unwrap()))
+    Ok(u16::from_le_bytes(
+        b.get(o..o + 2)
+            .ok_or_else(|| AssetError::InvalidFormat("drawable EOF u16".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd32(b: &[u8], o: usize) -> AssetResult<u32> {
-    Ok(u32::from_le_bytes(b.get(o..o + 4).ok_or_else(|| AssetError::InvalidFormat("drawable EOF u32".into()))?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        b.get(o..o + 4)
+            .ok_or_else(|| AssetError::InvalidFormat("drawable EOF u32".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd64(b: &[u8], o: usize) -> AssetResult<u64> {
-    Ok(u64::from_le_bytes(b.get(o..o + 8).ok_or_else(|| AssetError::InvalidFormat("drawable EOF u64".into()))?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        b.get(o..o + 8)
+            .ok_or_else(|| AssetError::InvalidFormat("drawable EOF u64".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rdf32(b: &[u8], o: usize) -> AssetResult<f32> {
     Ok(f32::from_bits(rd32(b, o)?))
 }
 
 fn voff(ptr: u64, vsize: usize) -> AssetResult<usize> {
-    let r = ptr.checked_sub(VIRT_BASE).ok_or_else(|| AssetError::InvalidFormat(format!("bad virt ptr 0x{ptr:X}")))? as usize;
+    let r = ptr
+        .checked_sub(VIRT_BASE)
+        .ok_or_else(|| AssetError::InvalidFormat(format!("bad virt ptr 0x{ptr:X}")))?
+        as usize;
     if r >= vsize {
-        return Err(AssetError::InvalidFormat(format!("virt ptr 0x{ptr:X} out of range")));
+        return Err(AssetError::InvalidFormat(format!(
+            "virt ptr 0x{ptr:X} out of range"
+        )));
     }
     Ok(r)
 }
 
 fn poff(ptr: u64, psize: usize) -> AssetResult<usize> {
-    let r = ptr.checked_sub(PHYS_BASE).ok_or_else(|| AssetError::InvalidFormat(format!("bad phys ptr 0x{ptr:X}")))? as usize;
+    let r = ptr
+        .checked_sub(PHYS_BASE)
+        .ok_or_else(|| AssetError::InvalidFormat(format!("bad phys ptr 0x{ptr:X}")))?
+        as usize;
     if r >= psize {
-        return Err(AssetError::InvalidFormat(format!("phys ptr 0x{ptr:X} out of range")));
+        return Err(AssetError::InvalidFormat(format!(
+            "phys ptr 0x{ptr:X} out of range"
+        )));
     }
     Ok(r)
 }
 
 /// Decode either a single `.zdr` drawable (`is_dict = false`) or a `.zdd` drawable dictionary (`is_dict = true`).
-pub fn decode_drawable_or_dict(data: &[u8], virtual_size: usize, is_dict: bool) -> AssetResult<DecodedMesh> {
+pub fn decode_drawable_or_dict(
+    data: &[u8],
+    virtual_size: usize,
+    is_dict: bool,
+) -> AssetResult<DecodedMesh> {
     if virtual_size < 0xE0 || virtual_size > data.len() {
-        return Err(AssetError::InvalidFormat("drawable virtual block too small".into()));
+        return Err(AssetError::InvalidFormat(
+            "drawable virtual block too small".into(),
+        ));
     }
     let virt = &data[..virtual_size];
     let phys = &data[virtual_size..];
@@ -90,25 +121,44 @@ pub fn decode_drawable_or_dict(data: &[u8], virtual_size: usize, is_dict: bool) 
     }
 
     if drawables.is_empty() || drawables.iter().all(|d| d.geometries.is_empty()) {
-        return Err(AssetError::Unverified("no decodable LOD0 geometry found".into()));
+        return Err(AssetError::Unverified(
+            "no decodable LOD0 geometry found".into(),
+        ));
     }
     Ok(DecodedMesh { drawables })
 }
 
 fn decode_single_drawable(virt: &[u8], phys: &[u8], off: usize) -> AssetResult<DecodedDrawable> {
     if off + 0xB8 > virt.len() {
-        return Err(AssetError::InvalidFormat("drawable header truncated".into()));
+        return Err(AssetError::InvalidFormat(
+            "drawable header truncated".into(),
+        ));
     }
-    let sphere_center = [rdf32(virt, off + 0x20)?, rdf32(virt, off + 0x24)?, rdf32(virt, off + 0x28)?];
+    let sphere_center = [
+        rdf32(virt, off + 0x20)?,
+        rdf32(virt, off + 0x24)?,
+        rdf32(virt, off + 0x28)?,
+    ];
     let sphere_radius = rdf32(virt, off + 0x2C)?;
-    let aabb_min = [rdf32(virt, off + 0x30)?, rdf32(virt, off + 0x34)?, rdf32(virt, off + 0x38)?];
-    let aabb_max = [rdf32(virt, off + 0x40)?, rdf32(virt, off + 0x44)?, rdf32(virt, off + 0x48)?];
+    let aabb_min = [
+        rdf32(virt, off + 0x30)?,
+        rdf32(virt, off + 0x34)?,
+        rdf32(virt, off + 0x38)?,
+    ];
+    let aabb_max = [
+        rdf32(virt, off + 0x40)?,
+        rdf32(virt, off + 0x44)?,
+        rdf32(virt, off + 0x48)?,
+    ];
 
     let name_ptr = rd64(virt, off + 0xA8)?;
     let name = if name_ptr != 0 {
         let no = voff(name_ptr, virt.len())?;
         let slice = &virt[no..];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len().min(128));
+        let end = slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(slice.len().min(128));
         String::from_utf8_lossy(&slice[..end]).to_string()
     } else {
         "drawable".to_string()
@@ -171,7 +221,9 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
     // Check attribute offsets & descriptors in graphics vertex buffer.
     let vdata = &phys[vb_phys_off..];
     if vdata.len() < 0x80 {
-        return Err(AssetError::InvalidFormat("vertex graphics header truncated".into()));
+        return Err(AssetError::InvalidFormat(
+            "vertex graphics header truncated".into(),
+        ));
     }
 
     // Read up to 16 attribute descriptors `{ kind | size << 3 | offset << 7 }`.
@@ -191,7 +243,9 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
         let kind = d & 0x0F;
         let sz = ((d >> 3) & 0x3C) as usize;
         let off = (d >> 7) as usize;
-        if off == pos_sem_off as usize || (pos_desc.is_none() && (d & 0x7F) == 0x42 || (d & 0x7F) == 0x63) {
+        if off == pos_sem_off as usize
+            || (pos_desc.is_none() && ((d & 0x7F) == 0x42 || (d & 0x7F) == 0x63))
+        {
             pos_desc = Some((kind, sz, off));
         } else if norm_sem_off != 0x80 && (off == norm_sem_off as usize || kind == 1) {
             norm_desc = Some((kind, sz, off));
@@ -202,19 +256,41 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
 
     // Parse bias/scale for format-66 quantized positions (offsets +96, +108, +112 per drawable_format.md).
     let (pos_kind, pos_size, pos_off) = pos_desc.ok_or_else(|| {
-        AssetError::Unverified("drawable vertex buffer missing recognized position descriptor".into())
+        AssetError::Unverified(
+            "drawable vertex buffer missing recognized position descriptor".into(),
+        )
     })?;
-    let mut positions = Vec::with_capacity(vertex_count);
-    if pos_size == 12 || pos_kind == 3 {
+    let positions = if pos_size == 12 || pos_kind == 3 {
         // Format 99: raw float3
+        let need = vertex_count
+            .checked_mul(12)
+            .and_then(|n| pos_off.checked_add(n))
+            .ok_or_else(|| AssetError::InvalidFormat("vertex buffer size overflow".into()))?;
+        if need > vdata.len() {
+            return Err(AssetError::InvalidFormat(
+                "vertex position buffer truncated".into(),
+            ));
+        }
+        let mut p = Vec::with_capacity(vertex_count);
         for v in 0..vertex_count {
             let o = pos_off + v * 12;
-            positions.push([rdf32(vdata, o)?, rdf32(vdata, o + 4)?, rdf32(vdata, o + 8)?]);
+            p.push([rdf32(vdata, o)?, rdf32(vdata, o + 4)?, rdf32(vdata, o + 8)?]);
         }
+        p
     } else if pos_size == 8 {
         // Format 66: 24-bit X, 24-bit Y, 16-bit Z quantized with bias (+96) and scale (+112).
+        let need = vertex_count
+            .checked_mul(8)
+            .and_then(|n| pos_off.checked_add(n))
+            .ok_or_else(|| AssetError::InvalidFormat("vertex buffer size overflow".into()))?;
+        if need > vdata.len() {
+            return Err(AssetError::InvalidFormat(
+                "vertex position buffer truncated".into(),
+            ));
+        }
         let bias = [rdf32(vdata, 96)?, rdf32(vdata, 100)?, rdf32(vdata, 104)?];
         let scale = [rdf32(vdata, 112)?, rdf32(vdata, 116)?, rdf32(vdata, 120)?];
+        let mut p_vec = Vec::with_capacity(vertex_count);
         for v in 0..vertex_count {
             let o = pos_off + v * 8;
             let raw = rd64(vdata, o)?;
@@ -227,18 +303,26 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
                 bias[2] + scale[2] * qz,
             ];
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-                return Err(AssetError::InvalidFormat("non-finite vertex position".into()));
+                return Err(AssetError::InvalidFormat(
+                    "non-finite vertex position".into(),
+                ));
             }
-            positions.push(p);
+            p_vec.push(p);
         }
+        p_vec
     } else {
-        return Err(AssetError::Unverified(format!("unsupported position vertex size {pos_size}")));
-    }
+        return Err(AssetError::Unverified(format!(
+            "unsupported position vertex size {pos_size}"
+        )));
+    };
 
     // Octahedral 10:10 normals (semantic 4) when present.
     let mut normals = Vec::new();
     if let Some((_, 4, noff)) = norm_desc {
-        if noff + vertex_count * 4 <= vdata.len() {
+        if noff
+            .checked_add(vertex_count.saturating_mul(4))
+            .is_some_and(|end| end <= vdata.len())
+        {
             normals.reserve(vertex_count);
             for v in 0..vertex_count {
                 let w = rd32(vdata, noff + v * 4)?;
@@ -260,9 +344,16 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
     // snorm16x2 UVs (semantic 28) scaled by f32 at +0x7C.
     let mut uvs = Vec::new();
     if let Some((_, 4, uoff)) = uv_desc {
-        if uoff + vertex_count * 4 <= vdata.len() {
+        if uoff
+            .checked_add(vertex_count.saturating_mul(4))
+            .is_some_and(|end| end <= vdata.len())
+        {
             let uv_scale = rdf32(vdata, 0x7C).unwrap_or(1.0);
-            let uv_scale = if uv_scale.is_finite() && uv_scale != 0.0 { uv_scale } else { 1.0 };
+            let uv_scale = if uv_scale.is_finite() && uv_scale != 0.0 {
+                uv_scale
+            } else {
+                1.0
+            };
             uvs.reserve(vertex_count);
             for v in 0..vertex_count {
                 let o = uoff + v * 4;
@@ -288,10 +379,28 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
 
     // Header: 3 x u32 counts, then 16-byte cluster records, then u32 packed tris, then u16 remap table.
     let cluster_base = 12usize;
-    let tri_base = cluster_base + cluster_count * 16;
-    let ref_base = tri_base + tri_count * 4;
-    if ref_base + ref_count * 2 > idata.len() {
-        return Err(AssetError::InvalidFormat("index graphics buffer truncated".into()));
+    let cluster_bytes = cluster_count
+        .checked_mul(16)
+        .ok_or_else(|| AssetError::InvalidFormat("cluster count overflow".into()))?;
+    let tri_base = cluster_base
+        .checked_add(cluster_bytes)
+        .ok_or_else(|| AssetError::InvalidFormat("tri base overflow".into()))?;
+    let tri_bytes = tri_count
+        .checked_mul(4)
+        .ok_or_else(|| AssetError::InvalidFormat("triangle count overflow".into()))?;
+    let ref_base = tri_base
+        .checked_add(tri_bytes)
+        .ok_or_else(|| AssetError::InvalidFormat("ref base overflow".into()))?;
+    let ref_bytes = ref_count
+        .checked_mul(2)
+        .ok_or_else(|| AssetError::InvalidFormat("ref count overflow".into()))?;
+    let total_index_bytes = ref_base
+        .checked_add(ref_bytes)
+        .ok_or_else(|| AssetError::InvalidFormat("index buffer overflow".into()))?;
+    if total_index_bytes > idata.len() {
+        return Err(AssetError::InvalidFormat(
+            "index graphics buffer truncated".into(),
+        ));
     }
 
     let mut cluster_ref_starts = Vec::with_capacity(cluster_count);
@@ -309,7 +418,10 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
         running_ref = running_ref.max(start);
     }
 
-    let mut indices = Vec::with_capacity(tri_count * 3);
+    let index_cap = tri_count
+        .checked_mul(3)
+        .ok_or_else(|| AssetError::InvalidFormat("triangle index allocation overflow".into()))?;
+    let mut indices = Vec::with_capacity(index_cap);
     for ti in 0..tri_count {
         let tw = rd32(idata, tri_base + ti * 4)?;
         let c0 = (tw & 0x7F) as usize;
@@ -323,7 +435,9 @@ fn decode_geometry(virt: &[u8], phys: &[u8], go: usize) -> AssetResult<DecodedGe
             let remap_idx = rbase + local;
             let gv = rd16(idata, ref_base + remap_idx * 2)? as u32;
             if gv as usize >= vertex_count {
-                return Err(AssetError::InvalidFormat("triangle vertex index out of bounds".into()));
+                return Err(AssetError::InvalidFormat(
+                    "triangle vertex index out of bounds".into(),
+                ));
             }
             indices.push(gv);
         }
@@ -431,7 +545,8 @@ pub fn build_synthetic_zdr(name: &str) -> (Vec<u8>, Vec<u8>) {
     for sem in [4usize, 28usize] {
         virt[0x2A0 + sem * 4..0x2A0 + sem * 4 + 4].copy_from_slice(&0x80u32.to_le_bytes());
     }
-    virt[0x2A0 + 0x138..0x2A0 + 0x13C].copy_from_slice(&(((verts.len() as u32) << 10) | 1).to_le_bytes());
+    virt[0x2A0 + 0x138..0x2A0 + 0x13C]
+        .copy_from_slice(&(((verts.len() as u32) << 10) | 1).to_le_bytes());
 
     // Index descriptor
     virt[0x400..0x408].copy_from_slice(&(VIRT_BASE + 0x420).to_le_bytes());
@@ -449,4 +564,30 @@ pub fn build_synthetic_zdr(name: &str) -> (Vec<u8>, Vec<u8>) {
     virt[0x480..0x480 + cl].copy_from_slice(&nb[..cl]);
 
     (virt, phys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_absurd_vertex_and_cluster_counts_without_oom() {
+        let (mut virt, phys) = build_synthetic_zdr("oom_probe");
+        // Set absurd vertex count in layout struct (+0x2A0 + 0x138, shifted left by 10)
+        let orig_layout_word = virt[0x2A0 + 0x138..0x2A0 + 0x13C].to_vec();
+        virt[0x2A0 + 0x138..0x2A0 + 0x13C]
+            .copy_from_slice(&((0x005F_FFFFu32 << 10) | 1).to_le_bytes());
+        let mut combined = Vec::with_capacity(virt.len() + phys.len());
+        combined.extend_from_slice(&virt);
+        combined.extend_from_slice(&phys);
+        assert!(decode_drawable_or_dict(&combined, virt.len(), false).is_err());
+
+        // Restore valid vertex count, set absurd cluster count in virtual index descriptor (+0x408)
+        virt[0x2A0 + 0x138..0x2A0 + 0x13C].copy_from_slice(&orig_layout_word);
+        virt[0x408..0x40A].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let mut combined2 = Vec::with_capacity(virt.len() + phys.len());
+        combined2.extend_from_slice(&virt);
+        combined2.extend_from_slice(&phys);
+        assert!(decode_drawable_or_dict(&combined2, virt.len(), false).is_err());
+    }
 }

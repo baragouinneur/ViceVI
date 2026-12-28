@@ -27,19 +27,39 @@ pub struct TextTable {
 }
 
 fn rd16(b: &[u8], o: usize) -> AssetResult<u16> {
-    Ok(u16::from_le_bytes(b.get(o..o + 2).ok_or_else(|| AssetError::InvalidFormat("text table EOF u16".into()))?.try_into().unwrap()))
+    Ok(u16::from_le_bytes(
+        b.get(o..o + 2)
+            .ok_or_else(|| AssetError::InvalidFormat("text table EOF u16".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd32(b: &[u8], o: usize) -> AssetResult<u32> {
-    Ok(u32::from_le_bytes(b.get(o..o + 4).ok_or_else(|| AssetError::InvalidFormat("text table EOF u32".into()))?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        b.get(o..o + 4)
+            .ok_or_else(|| AssetError::InvalidFormat("text table EOF u32".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd64(b: &[u8], o: usize) -> AssetResult<u64> {
-    Ok(u64::from_le_bytes(b.get(o..o + 8).ok_or_else(|| AssetError::InvalidFormat("text table EOF u64".into()))?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        b.get(o..o + 8)
+            .ok_or_else(|| AssetError::InvalidFormat("text table EOF u64".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 
 fn voff(ptr: u64, len: usize) -> AssetResult<usize> {
-    let r = ptr.checked_sub(VIRT_BASE).ok_or_else(|| AssetError::InvalidFormat("invalid 0DRP virtual pointer".into()))? as usize;
+    let r = ptr
+        .checked_sub(VIRT_BASE)
+        .ok_or_else(|| AssetError::InvalidFormat("invalid 0DRP virtual pointer".into()))?
+        as usize;
     if r >= len {
-        return Err(AssetError::InvalidFormat("0DRP pointer out of bounds".into()));
+        return Err(AssetError::InvalidFormat(
+            "0DRP pointer out of bounds".into(),
+        ));
     }
     Ok(r)
 }
@@ -48,7 +68,9 @@ impl TextTable {
     /// Parse a decoded `0DRP` text table resource.
     pub fn parse(data: &[u8]) -> AssetResult<Self> {
         if data.len() < 0x50 || &data[0x10..0x14] != b"0DRP" {
-            return Err(AssetError::InvalidFormat("missing 0DRP text table magic".into()));
+            return Err(AssetError::InvalidFormat(
+                "missing 0DRP text table magic".into(),
+            ));
         }
         let regions_ptr = rd64(data, 0x38)?;
         let region_count = rd16(data, 0x4C)? as usize;
@@ -65,7 +87,9 @@ impl TextTable {
                 .checked_add(size)
                 .ok_or_else(|| AssetError::InvalidFormat("0DRP region size overflow".into()))?;
             if r_end > data.len() {
-                return Err(AssetError::InvalidFormat("0DRP region out of bounds".into()));
+                return Err(AssetError::InvalidFormat(
+                    "0DRP region out of bounds".into(),
+                ));
             }
             regions.push((kind, r_start, size));
         }
@@ -86,7 +110,9 @@ impl TextTable {
             .find(|(k, _, _)| *k == KIND_ROOT)
             .ok_or_else(|| AssetError::InvalidFormat("missing 0DRP root region".into()))?;
         if root_size < 16 {
-            return Err(AssetError::InvalidFormat("0DRP root region truncated".into()));
+            return Err(AssetError::InvalidFormat(
+                "0DRP root region truncated".into(),
+            ));
         }
         let groups = rd32(data, root_off)?;
         let string_pages = rd32(data, root_off + 8)?;
@@ -245,7 +271,10 @@ impl TextTable {
     }
 
     pub fn set_label(&mut self, key_or_hex: &str, text: String) {
-        let hash = if let Some(hex_part) = key_or_hex.strip_prefix("0x").or_else(|| key_or_hex.strip_prefix("0X")) {
+        let hash = if let Some(hex_part) = key_or_hex
+            .strip_prefix("0x")
+            .or_else(|| key_or_hex.strip_prefix("0X"))
+        {
             u32::from_str_radix(hex_part, 16).unwrap_or_else(|_| joaat(key_or_hex.as_bytes()))
         } else {
             joaat(key_or_hex.as_bytes())

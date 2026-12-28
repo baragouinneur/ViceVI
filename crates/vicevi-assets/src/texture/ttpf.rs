@@ -109,11 +109,14 @@ impl TtpfStore {
 
     fn read_range(&self, at: u64, len: usize) -> AssetResult<Cow<'_, [u8]>> {
         if at.checked_add(len as u64).is_none_or(|e| e > self.file_len) {
-            return Err(AssetError::InvalidFormat("RDS5 read outside store bounds".into()));
+            return Err(AssetError::InvalidFormat(
+                "RDS5 read outside store bounds".into(),
+            ));
         }
         match &self.source {
             Source::Memory(d) => {
-                let s = usize::try_from(at).map_err(|_| AssetError::InvalidFormat("offset overflow".into()))?;
+                let s = usize::try_from(at)
+                    .map_err(|_| AssetError::InvalidFormat("offset overflow".into()))?;
                 Ok(Cow::Borrowed(&d[s..s + len]))
             }
             Source::File(mutex) => {
@@ -142,7 +145,9 @@ impl TtpfStore {
         }
         let n = u32le(&header, 4) as usize;
         if n < 2 {
-            return Err(AssetError::InvalidFormat("RDS5 chunk table too small".into()));
+            return Err(AssetError::InvalidFormat(
+                "RDS5 chunk table too small".into(),
+            ));
         }
         let vsize = u32le(&header, 8) as u64 | ((u32le(&header, 12) as u64 & 0xFF_FFFF) << 32);
         let etpf_off = (u32le(&header, 16) as u64) << 8;
@@ -154,7 +159,9 @@ impl TtpfStore {
             .ok_or_else(|| AssetError::InvalidFormat("RDS5 table end overflow".into()))?;
         let n = if etpf_off != 0 && tbl_end > etpf_off {
             if n < 3 || tbl_end - 8 != etpf_off {
-                return Err(AssetError::InvalidFormat("RDS5 chunk table overlaps ETPF".into()));
+                return Err(AssetError::InvalidFormat(
+                    "RDS5 chunk table overlaps ETPF".into(),
+                ));
             }
             tbl_len -= 8;
             tbl_end = etpf_off;
@@ -164,7 +171,11 @@ impl TtpfStore {
         };
         let table = store.read_range(0x18, tbl_len)?;
         let ent = |i: usize| (u32le(&table, 8 * i), u32le(&table, 8 * i + 4));
-        let n = if n >= 3 && ent(n - 1) == (0, 0) { n - 1 } else { n };
+        let n = if n >= 3 && ent(n - 1) == (0, 0) {
+            n - 1
+        } else {
+            n
+        };
 
         let mut chunks = Vec::with_capacity(n - 1);
         for i in 0..n - 1 {
@@ -173,9 +184,13 @@ impl TtpfStore {
             let c = TtpfChunk::from_words(i, a, b, a2, b2)?;
             if c.vstart.checked_add(c.vlen).is_none_or(|e| e > vsize)
                 || c.file_off < tbl_end
-                || c.file_off.checked_add(c.file_len).is_none_or(|e| e > file_len)
+                || c.file_off
+                    .checked_add(c.file_len)
+                    .is_none_or(|e| e > file_len)
             {
-                return Err(AssetError::InvalidFormat(format!("RDS5 chunk {i} outside store")));
+                return Err(AssetError::InvalidFormat(format!(
+                    "RDS5 chunk {i} outside store"
+                )));
             }
             chunks.push(c);
         }
@@ -225,14 +240,18 @@ impl TtpfStore {
     /// O(log N) lookup of chunks covering virtual range `[a, b)`.
     pub fn locate(&self, a: u64, b: u64) -> AssetResult<Vec<(usize, u64, u64)>> {
         if a > b || b > self.vsize {
-            return Err(AssetError::InvalidFormat("virtual range outside RDS5 store".into()));
+            return Err(AssetError::InvalidFormat(
+                "virtual range outside RDS5 store".into(),
+            ));
         }
         let mut out = Vec::new();
         let mut pos = a;
         while pos < b {
             let idx = self.chunks.partition_point(|c| c.vstart <= pos);
             if idx == 0 {
-                return Err(AssetError::InvalidFormat("virtual range before first chunk".into()));
+                return Err(AssetError::InvalidFormat(
+                    "virtual range before first chunk".into(),
+                ));
             }
             let c = &self.chunks[idx - 1];
             let end = c.vstart + c.vlen;
@@ -246,7 +265,11 @@ impl TtpfStore {
         Ok(out)
     }
 
-    pub fn decode_chunk(&self, i: usize, bcpack_tables: Option<&BcPackTables>) -> AssetResult<Vec<u8>> {
+    pub fn decode_chunk(
+        &self,
+        i: usize,
+        bcpack_tables: Option<&BcPackTables>,
+    ) -> AssetResult<Vec<u8>> {
         let c = self
             .chunks
             .get(i)
@@ -256,7 +279,9 @@ impl TtpfStore {
         match c.codec {
             CODEC_STORED => {
                 if payload.len() as u64 != c.vlen {
-                    return Err(AssetError::InvalidFormat("stored chunk size mismatch".into()));
+                    return Err(AssetError::InvalidFormat(
+                        "stored chunk size mismatch".into(),
+                    ));
                 }
                 Ok(payload.to_vec())
             }
@@ -287,7 +312,14 @@ impl TtpfStore {
         bcpack_tables: Option<&BcPackTables>,
     ) -> AssetResult<(Vec<u8>, u32, u32)> {
         let is_64k = tex.tile_mode == 0;
-        let (places, _) = gfx10_mip_chain(tex.dxgi, tex.width, tex.height, tex.mips, is_64k, tex.non_tail)?;
+        let (places, _) = gfx10_mip_chain(
+            tex.dxgi,
+            tex.width,
+            tex.height,
+            tex.mips,
+            is_64k,
+            tex.non_tail,
+        )?;
         let place = places
             .get(mip)
             .ok_or_else(|| AssetError::InvalidFormat(format!("mip {mip} out of range")))?;
@@ -359,7 +391,9 @@ impl TtpfStore {
 
         let textures = self.textures()?;
         if tex_index >= textures.len() {
-            return Err(AssetError::InvalidFormat("texture index out of range".into()));
+            return Err(AssetError::InvalidFormat(
+                "texture index out of range".into(),
+            ));
         }
 
         let mut rebuilt_entries: Vec<(u64, u32, u32, u32, u32, Vec<u8>)> =
@@ -375,7 +409,9 @@ impl TtpfStore {
                 match replacement {
                     TtpfTextureReplacement::Dds(dds_bytes) => {
                         let dds = crate::texture::codec::parse_dds(dds_bytes)?;
-                        if dds.width != tex.width || dds.height != tex.height || dds.dxgi != tex.dxgi
+                        if dds.width != tex.width
+                            || dds.height != tex.height
+                            || dds.dxgi != tex.dxgi
                         {
                             return Err(AssetError::WriteRefused(format!(
                                 "DDS mismatch: expected {}x{} DXGI {}, got {}x{} DXGI {}",
@@ -384,8 +420,8 @@ impl TtpfStore {
                         }
                         for (mip_i, place) in dst_places.iter().enumerate() {
                             if let Some(level_bytes) = dds.levels.get(mip_i) {
-                                let dst =
-                                    &mut dst_tiled[place.off as usize..(place.off + place.len) as usize];
+                                let dst = &mut dst_tiled
+                                    [place.off as usize..(place.off + place.len) as usize];
                                 crate::texture::codec::retile_level(
                                     level_bytes,
                                     dst,
@@ -419,8 +455,8 @@ impl TtpfStore {
                             let encoded = crate::texture::codec::encode_rgba_to_bc(
                                 &cur_rgba, cur_w, cur_h, tex.dxgi,
                             )?;
-                            let dst =
-                                &mut dst_tiled[place.off as usize..(place.off + place.len) as usize];
+                            let dst = &mut dst_tiled
+                                [place.off as usize..(place.off + place.len) as usize];
                             crate::texture::codec::retile_level(
                                 &encoded, dst, place, tex.dxgi, false,
                             )?;
@@ -436,7 +472,9 @@ impl TtpfStore {
                 }
             }
 
-            rebuilt_entries.push((tex.hash, tex.width, tex.height, tex.mips, tex.dxgi, dst_tiled));
+            rebuilt_entries.push((
+                tex.hash, tex.width, tex.height, tex.mips, tex.dxgi, dst_tiled,
+            ));
         }
 
         Self::build_stored_store(&rebuilt_entries)
@@ -445,7 +483,9 @@ impl TtpfStore {
     /// Build a minimal valid `RDS5` + `ETPF` store using `CODEC_STORED` or `CODEC_ZLIB`
     /// (used by synthetic fixtures and unit tests).
     #[allow(clippy::type_complexity)]
-    pub fn build_stored_store(textures: &[(u64, u32, u32, u32, u32, Vec<u8>)]) -> AssetResult<Vec<u8>> {
+    pub fn build_stored_store(
+        textures: &[(u64, u32, u32, u32, u32, Vec<u8>)],
+    ) -> AssetResult<Vec<u8>> {
         // Each tuple: (hash, width, height, mips, dxgi, tiled_bytes)
         let chunk_table_entries = textures.len() + 1; // + sentinel
         let header_and_table = 0x18 + chunk_table_entries * 8;
@@ -530,9 +570,17 @@ mod tests {
         let rgba2: Vec<u8> = (0..(w * h)).flat_map(|_| [0u8, 255, 0, 255]).collect();
         let (places, total) = gfx10_mip_chain(dxgi, w, h, 1, false, 0).unwrap();
         let mut tiled1 = vec![0u8; total as usize];
-        retile_level(&encode_rgba_to_bc(&rgba1, w, h, dxgi).unwrap(), &mut tiled1, &places[0], dxgi, false).unwrap();
+        retile_level(
+            &encode_rgba_to_bc(&rgba1, w, h, dxgi).unwrap(),
+            &mut tiled1,
+            &places[0],
+            dxgi,
+            false,
+        )
+        .unwrap();
 
-        let store_bytes = TtpfStore::build_stored_store(&[(0x1122_3344, w, h, 1, dxgi, tiled1)]).unwrap();
+        let store_bytes =
+            TtpfStore::build_stored_store(&[(0x1122_3344, w, h, 1, dxgi, tiled1)]).unwrap();
         let store = TtpfStore::from_bytes(store_bytes).unwrap();
         assert!(!store.has_bcpack_chunks());
         let texs = store.textures().unwrap();

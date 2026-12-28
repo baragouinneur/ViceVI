@@ -161,7 +161,9 @@ pub fn encode_glb(mesh: &DecodedMesh) -> AssetResult<(Vec<u8>, ModelSummary)> {
     }
 
     if total_prims == 0 {
-        return Err(AssetError::Unverified("mesh contains zero primitives".into()));
+        return Err(AssetError::Unverified(
+            "mesh contains zero primitives".into(),
+        ));
     }
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
@@ -203,8 +205,16 @@ pub fn encode_glb(mesh: &DecodedMesh) -> AssetResult<(Vec<u8>, ModelSummary)> {
         primitive_count: total_prims,
         vertex_count: total_verts,
         triangle_count: total_tris,
-        aabb_min: if global_min[0].is_finite() { global_min } else { [0.0; 3] },
-        aabb_max: if global_max[0].is_finite() { global_max } else { [0.0; 3] },
+        aabb_min: if global_min[0].is_finite() {
+            global_min
+        } else {
+            [0.0; 3]
+        },
+        aabb_max: if global_max[0].is_finite() {
+            global_max
+        } else {
+            [0.0; 3]
+        },
         names,
     };
     Ok((glb, summary))

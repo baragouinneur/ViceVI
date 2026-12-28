@@ -74,12 +74,24 @@ fn murmur3_x64_128_impl(data: &[u8], seed: u32, trunc_len_byte: bool) -> u64 {
     let mut k1: u64 = 0;
     let mut k2: u64 = 0;
     let rem = tail.len();
-    if rem >= 15 { k2 ^= (tail[14] as u64) << 48; }
-    if rem >= 14 { k2 ^= (tail[13] as u64) << 40; }
-    if rem >= 13 { k2 ^= (tail[12] as u64) << 32; }
-    if rem >= 12 { k2 ^= (tail[11] as u64) << 24; }
-    if rem >= 11 { k2 ^= (tail[10] as u64) << 16; }
-    if rem >= 10 { k2 ^= (tail[9] as u64) << 8; }
+    if rem >= 15 {
+        k2 ^= (tail[14] as u64) << 48;
+    }
+    if rem >= 14 {
+        k2 ^= (tail[13] as u64) << 40;
+    }
+    if rem >= 13 {
+        k2 ^= (tail[12] as u64) << 32;
+    }
+    if rem >= 12 {
+        k2 ^= (tail[11] as u64) << 24;
+    }
+    if rem >= 11 {
+        k2 ^= (tail[10] as u64) << 16;
+    }
+    if rem >= 10 {
+        k2 ^= (tail[9] as u64) << 8;
+    }
     if rem >= 9 {
         k2 ^= tail[8] as u64;
         k2 = k2.wrapping_mul(C2);
@@ -87,13 +99,27 @@ fn murmur3_x64_128_impl(data: &[u8], seed: u32, trunc_len_byte: bool) -> u64 {
         k2 = k2.wrapping_mul(C1);
         h2 ^= k2;
     }
-    if rem >= 8 { k1 ^= (tail[7] as u64) << 56; }
-    if rem >= 7 { k1 ^= (tail[6] as u64) << 48; }
-    if rem >= 6 { k1 ^= (tail[5] as u64) << 40; }
-    if rem >= 5 { k1 ^= (tail[4] as u64) << 32; }
-    if rem >= 4 { k1 ^= (tail[3] as u64) << 24; }
-    if rem >= 3 { k1 ^= (tail[2] as u64) << 16; }
-    if rem >= 2 { k1 ^= (tail[1] as u64) << 8; }
+    if rem >= 8 {
+        k1 ^= (tail[7] as u64) << 56;
+    }
+    if rem >= 7 {
+        k1 ^= (tail[6] as u64) << 48;
+    }
+    if rem >= 6 {
+        k1 ^= (tail[5] as u64) << 40;
+    }
+    if rem >= 5 {
+        k1 ^= (tail[4] as u64) << 32;
+    }
+    if rem >= 4 {
+        k1 ^= (tail[3] as u64) << 24;
+    }
+    if rem >= 3 {
+        k1 ^= (tail[2] as u64) << 16;
+    }
+    if rem >= 2 {
+        k1 ^= (tail[1] as u64) << 8;
+    }
     if rem >= 1 {
         k1 ^= tail[0] as u64;
         k1 = k1.wrapping_mul(C1);
@@ -195,7 +221,10 @@ impl DigestHasher {
         let mut k1 = u64::from_le_bytes(block[0..8].try_into().unwrap());
         let mut k2 = u64::from_le_bytes(block[8..16].try_into().unwrap());
 
-        k1 = k1.wrapping_mul(Self::C1).rotate_left(31).wrapping_mul(Self::C2);
+        k1 = k1
+            .wrapping_mul(Self::C1)
+            .rotate_left(31)
+            .wrapping_mul(Self::C2);
         self.h1 ^= k1;
         self.h1 = self
             .h1
@@ -204,7 +233,10 @@ impl DigestHasher {
             .wrapping_mul(5)
             .wrapping_add(0x52dc_e729);
 
-        k2 = k2.wrapping_mul(Self::C2).rotate_left(33).wrapping_mul(Self::C1);
+        k2 = k2
+            .wrapping_mul(Self::C2)
+            .rotate_left(33)
+            .wrapping_mul(Self::C1);
         self.h2 ^= k2;
         self.h2 = self
             .h2
@@ -219,27 +251,59 @@ impl DigestHasher {
         let mut k1: u64 = 0;
         let mut k2: u64 = 0;
         let rem = tail.len();
-        if rem >= 15 { k2 ^= (tail[14] as u64) << 48; }
-        if rem >= 14 { k2 ^= (tail[13] as u64) << 40; }
-        if rem >= 13 { k2 ^= (tail[12] as u64) << 32; }
-        if rem >= 12 { k2 ^= (tail[11] as u64) << 24; }
-        if rem >= 11 { k2 ^= (tail[10] as u64) << 16; }
-        if rem >= 10 { k2 ^= (tail[9] as u64) << 8; }
+        if rem >= 15 {
+            k2 ^= (tail[14] as u64) << 48;
+        }
+        if rem >= 14 {
+            k2 ^= (tail[13] as u64) << 40;
+        }
+        if rem >= 13 {
+            k2 ^= (tail[12] as u64) << 32;
+        }
+        if rem >= 12 {
+            k2 ^= (tail[11] as u64) << 24;
+        }
+        if rem >= 11 {
+            k2 ^= (tail[10] as u64) << 16;
+        }
+        if rem >= 10 {
+            k2 ^= (tail[9] as u64) << 8;
+        }
         if rem >= 9 {
             k2 ^= tail[8] as u64;
-            k2 = k2.wrapping_mul(Self::C2).rotate_left(33).wrapping_mul(Self::C1);
+            k2 = k2
+                .wrapping_mul(Self::C2)
+                .rotate_left(33)
+                .wrapping_mul(Self::C1);
             self.h2 ^= k2;
         }
-        if rem >= 8 { k1 ^= (tail[7] as u64) << 56; }
-        if rem >= 7 { k1 ^= (tail[6] as u64) << 48; }
-        if rem >= 6 { k1 ^= (tail[5] as u64) << 40; }
-        if rem >= 5 { k1 ^= (tail[4] as u64) << 32; }
-        if rem >= 4 { k1 ^= (tail[3] as u64) << 24; }
-        if rem >= 3 { k1 ^= (tail[2] as u64) << 16; }
-        if rem >= 2 { k1 ^= (tail[1] as u64) << 8; }
+        if rem >= 8 {
+            k1 ^= (tail[7] as u64) << 56;
+        }
+        if rem >= 7 {
+            k1 ^= (tail[6] as u64) << 48;
+        }
+        if rem >= 6 {
+            k1 ^= (tail[5] as u64) << 40;
+        }
+        if rem >= 5 {
+            k1 ^= (tail[4] as u64) << 32;
+        }
+        if rem >= 4 {
+            k1 ^= (tail[3] as u64) << 24;
+        }
+        if rem >= 3 {
+            k1 ^= (tail[2] as u64) << 16;
+        }
+        if rem >= 2 {
+            k1 ^= (tail[1] as u64) << 8;
+        }
         if rem >= 1 {
             k1 ^= tail[0] as u64;
-            k1 = k1.wrapping_mul(Self::C1).rotate_left(31).wrapping_mul(Self::C2);
+            k1 = k1
+                .wrapping_mul(Self::C1)
+                .rotate_left(31)
+                .wrapping_mul(Self::C2);
             self.h1 ^= k1;
         }
 

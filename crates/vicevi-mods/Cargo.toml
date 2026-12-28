@@ -18,7 +18,9 @@ hex.workspace = true
 zip.workspace = true
 uuid.workspace = true
 jiff.workspace = true
+quick-xml.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
+[lints]
+workspace = true

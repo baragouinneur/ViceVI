@@ -10,7 +10,9 @@ use vicevi_assets::metadata::gxt::TextTable;
 /// backslashes, drive prefixes, or absolute components.
 pub(crate) fn safe_relative_path(rel: &str) -> ModResult<PathBuf> {
     if rel.is_empty() {
-        return Err(ModError::SafetyRefusal("empty relative path is not allowed".into()));
+        return Err(ModError::SafetyRefusal(
+            "empty relative path is not allowed".into(),
+        ));
     }
     if rel.contains('\\') || rel.contains('\0') {
         return Err(ModError::SafetyRefusal(format!(
@@ -51,6 +53,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Stream a file's contents in 64 KiB chunks into SHA-256 (`O(1)` RAM).
+pub fn sha256_file(path: &Path) -> ModResult<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Apply a `ModPatch` (base SHA-256 guard, optional whole-file override, then ordered ops).
 pub fn apply_patch(
     original_bytes: &[u8],
@@ -87,7 +105,11 @@ pub fn apply_patch(
 /// Apply a single structural `PatchOp` cleanly to `payload`.
 pub fn apply_op(payload: &[u8], op: &PatchOp, target_path: &str) -> ModResult<Vec<u8>> {
     match op {
-        PatchOp::Text { find, replace, count } => {
+        PatchOp::Text {
+            find,
+            replace,
+            count,
+        } => {
             let text = std::str::from_utf8(payload)
                 .map_err(|_| ModError::Patch(format!("{target_path}: payload is not UTF-8")))?;
             let found = text.matches(find.as_str()).count();
@@ -107,7 +129,8 @@ pub fn apply_op(payload: &[u8], op: &PatchOp, target_path: &str) -> ModResult<Ve
         } => {
             let text = std::str::from_utf8(payload)
                 .map_err(|_| ModError::Patch(format!("{target_path}: XML payload is not UTF-8")))?;
-            let updated = apply_xml_path_patch(text, path, attr.as_deref(), value, expect.as_deref())?;
+            let updated =
+                apply_xml_path_patch(text, path, attr.as_deref(), value, expect.as_deref())?;
             Ok(updated.into_bytes())
         }
         PatchOp::Json {
@@ -122,21 +145,31 @@ pub fn apply_op(payload: &[u8], op: &PatchOp, target_path: &str) -> ModResult<Ve
                 .map_err(|e| ModError::Patch(format!("JSON serialize failed: {e}")))
         }
         PatchOp::Gxt { key, value, expect } => {
-            let mut tbl = TextTable::parse(payload)
-                .map_err(|e| ModError::Patch(format!("{target_path}: invalid 0DRP text table: {e}")))?;
+            let mut tbl = TextTable::parse(payload).map_err(|e| {
+                ModError::Patch(format!("{target_path}: invalid 0DRP text table: {e}"))
+            })?;
             if let Some(exp) = expect {
-                let target_hash = if let Some(hx) = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X")) {
-                    u32::from_str_radix(hx, 16).unwrap_or_else(|_| vicevi_rpf9::joaat(key.as_bytes()))
-                } else {
-                    vicevi_rpf9::joaat(key.as_bytes())
-                };
-                if let Some(existing) = tbl.entries.iter().find(|e| e.hash == target_hash) {
-                    if &existing.text != exp {
+                let target_hash =
+                    if let Some(hx) = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X")) {
+                        u32::from_str_radix(hx, 16)
+                            .unwrap_or_else(|_| vicevi_rpf9::joaat(key.as_bytes()))
+                    } else {
+                        vicevi_rpf9::joaat(key.as_bytes())
+                    };
+                match tbl.entries.iter().find(|e| e.hash == target_hash) {
+                    Some(existing) if &existing.text != exp => {
                         return Err(ModError::Precondition(format!(
                             "{target_path}: GXT key '{key}' expected {:?}, found {:?}",
                             exp, existing.text
                         )));
                     }
+                    None => {
+                        return Err(ModError::Precondition(format!(
+                            "{target_path}: GXT key '{key}' expected {:?}, but key is missing",
+                            exp
+                        )));
+                    }
+                    Some(_) => {}
                 }
             }
             tbl.set_label(key, value.clone());
@@ -173,8 +206,52 @@ fn clean_hex(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// Surgical path-based XML updater preserving surrounding formatting and comments.
-/// Path syntax: `Root/Items/Item[1]/Speed` (0-based sibling index optional).
+fn parse_xml_steps(path: &str) -> ModResult<Vec<(&str, Option<usize>)>> {
+    let mut steps = Vec::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if let Some(br) = seg.find('[') {
+            let name = &seg[..br];
+            if name.is_empty() {
+                return Err(ModError::Patch(format!(
+                    "invalid XML patch path segment '{seg}'"
+                )));
+            }
+            let Some(rest) = seg[br + 1..].strip_suffix(']') else {
+                return Err(ModError::Patch(format!(
+                    "unclosed bracket in XML patch path segment '{seg}'"
+                )));
+            };
+            let idx = rest.parse::<usize>().map_err(|_| {
+                ModError::Patch(format!(
+                    "invalid sibling index '{rest}' in XML path '{path}'"
+                ))
+            })?;
+            steps.push((name, Some(idx)));
+        } else {
+            steps.push((seg, None));
+        }
+    }
+    if steps.is_empty() {
+        return Err(ModError::Patch("empty XML patch path".into()));
+    }
+    Ok(steps)
+}
+
+fn xml_stack_matches(stack: &[(String, usize)], steps: &[(&str, Option<usize>)]) -> bool {
+    if stack.len() != steps.len() {
+        return false;
+    }
+    stack
+        .iter()
+        .zip(steps.iter())
+        .all(|((name, sib_idx), (want_name, want_idx))| {
+            name == *want_name && want_idx.is_none_or(|w| w == *sib_idx)
+        })
+}
+
+/// Structured path-based XML updater built on `quick-xml`.
+/// Supports full ancestor sibling indexing (`Root/Items/Item[1]/fMass`), exact QName attribute
+/// matching, proper XML escaping, and preserves comments, PIs, declarations, CDATA, and DOCTYPE.
 fn apply_xml_path_patch(
     xml: &str,
     path: &str,
@@ -182,169 +259,213 @@ fn apply_xml_path_patch(
     value: &str,
     expect: Option<&str>,
 ) -> ModResult<String> {
-    let steps: Vec<(&str, Option<usize>)> = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|seg| {
-            if let Some(br) = seg.find('[') {
-                let name = &seg[..br];
-                let idx_str = seg[br + 1..].trim_end_matches(']');
-                (name, idx_str.parse::<usize>().ok())
-            } else {
-                (seg, None)
-            }
-        })
-        .collect();
-    if steps.is_empty() {
-        return Err(ModError::Patch("empty XML patch path".into()));
-    }
+    use quick_xml::events::{BytesText, Event};
+    use quick_xml::{Reader, Writer};
+    use std::collections::HashMap;
+    use std::io::Cursor;
 
-    // Minimal XML tag walker locating the unique matching element span.
-    let mut stack: Vec<String> = Vec::new();
-    let mut sibling_counts: Vec<std::collections::HashMap<String, usize>> = vec![Default::default()];
-    let mut matches: Vec<(usize, usize, bool)> = Vec::new(); // (tag_start, tag_end, is_self_closing)
+    let steps = parse_xml_steps(path)?;
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut buf = Vec::new();
 
-    let bytes = xml.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if xml[i..].starts_with("<!--") {
-            if let Some(end) = xml[i..].find("-->") {
-                i += end + 3;
-                continue;
-            }
-            break;
-        }
-        if xml[i..].starts_with("<?") {
-            if let Some(end) = xml[i..].find("?>") {
-                i += end + 2;
-                continue;
-            }
-            break;
-        }
-        let Some(rel_gt) = find_tag_end(&xml[i..]) else {
-            break;
-        };
-        let tag_end = i + rel_gt + 1;
-        let inner = &xml[i + 1..tag_end - 1];
-        if let Some(end_name) = inner.strip_prefix('/') {
-            let _ = end_name;
-            stack.pop();
-            if sibling_counts.len() > 1 {
-                sibling_counts.pop();
-            }
-            i = tag_end;
-            continue;
-        }
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut sibling_counts: Vec<HashMap<String, usize>> = vec![HashMap::new()];
+    let mut match_count = 0usize;
+    let mut in_text_target_depth: Option<usize> = None;
+    let mut captured_text = String::new();
 
-        let self_close = inner.trim_end().ends_with('/');
-        let name_end = inner
-            .find(|c: char| c.is_whitespace() || c == '/')
-            .unwrap_or(inner.len());
-        let tag_name = inner[..name_end].to_string();
+    loop {
+        let ev = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| ModError::Patch(format!("XML parse error: {e}")))?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(e) => {
+                if in_text_target_depth.is_some() {
+                    return Err(ModError::Precondition(format!(
+                        "XML path '{path}' contains nested child elements; cannot replace inner text"
+                    )));
+                }
+                let name = e.name().as_ref().to_string();
+                let count_map = sibling_counts.last_mut().unwrap();
+                let sib_idx = *count_map.get(&name).unwrap_or(&0);
+                count_map.insert(name.clone(), sib_idx + 1);
+                stack.push((name.clone(), sib_idx));
+                sibling_counts.push(HashMap::new());
 
-        let count_map = sibling_counts.last_mut().unwrap();
-        let sib_idx = *count_map.get(&tag_name).unwrap_or(&0);
-        count_map.insert(tag_name.clone(), sib_idx + 1);
-
-        // Compare stack + current tag against `steps`.
-        if stack.len() + 1 == steps.len() {
-            let mut ok = true;
-            for (d, (want_name, _)) in steps[..steps.len() - 1].iter().enumerate() {
-                if stack[d] != *want_name {
-                    ok = false;
-                    break;
+                if xml_stack_matches(&stack, &steps) {
+                    match_count += 1;
+                    if let Some(attr_name) = attr {
+                        let updated = rewrite_start_attr(&e, attr_name, value, expect, path)?;
+                        writer
+                            .write_event(Event::Start(updated))
+                            .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                    } else {
+                        in_text_target_depth = Some(stack.len());
+                        captured_text.clear();
+                        writer
+                            .write_event(Event::Start(e.into_owned()))
+                            .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                    }
+                } else {
+                    writer
+                        .write_event(Event::Start(e.into_owned()))
+                        .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
                 }
             }
-            let (last_name, last_idx) = steps.last().unwrap();
-            if ok && tag_name == *last_name && last_idx.is_none_or(|want| want == sib_idx) {
-                matches.push((i, tag_end, self_close));
+            Event::Empty(e) => {
+                if in_text_target_depth.is_some() {
+                    return Err(ModError::Precondition(format!(
+                        "XML path '{path}' contains nested child elements; cannot replace inner text"
+                    )));
+                }
+                let name = e.name().as_ref().to_string();
+                let count_map = sibling_counts.last_mut().unwrap();
+                let sib_idx = *count_map.get(&name).unwrap_or(&0);
+                count_map.insert(name.clone(), sib_idx + 1);
+                stack.push((name, sib_idx));
+
+                if xml_stack_matches(&stack, &steps) {
+                    match_count += 1;
+                    if let Some(attr_name) = attr {
+                        let updated = rewrite_start_attr(&e, attr_name, value, expect, path)?;
+                        writer
+                            .write_event(Event::Empty(updated))
+                            .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                    } else {
+                        return Err(ModError::Precondition(format!(
+                            "XML path '{path}' is self-closing; cannot replace inner text"
+                        )));
+                    }
+                } else {
+                    writer
+                        .write_event(Event::Empty(e.into_owned()))
+                        .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                }
+                stack.pop();
+            }
+            Event::End(e) => {
+                if let Some(target_depth) = in_text_target_depth {
+                    if stack.len() == target_depth {
+                        if let Some(exp) = expect {
+                            if captured_text != exp {
+                                return Err(ModError::Precondition(format!(
+                                    "XML {path} text expected {:?}, found {:?}",
+                                    exp, captured_text
+                                )));
+                            }
+                        }
+                        let escaped = BytesText::new(value);
+                        writer
+                            .write_event(Event::Text(escaped))
+                            .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                        in_text_target_depth = None;
+                    }
+                }
+                stack.pop();
+                if sibling_counts.len() > 1 {
+                    sibling_counts.pop();
+                }
+                writer
+                    .write_event(Event::End(e.into_owned()))
+                    .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+            }
+            Event::Text(t) => {
+                if in_text_target_depth.is_some() {
+                    captured_text.push_str(t.as_ref());
+                } else {
+                    writer
+                        .write_event(Event::Text(t.into_owned()))
+                        .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                }
+            }
+            Event::GeneralRef(r) => {
+                if in_text_target_depth.is_some() {
+                    let ch = r
+                        .resolve_char_ref()
+                        .map_err(|e| ModError::Patch(format!("XML char ref error: {e}")))?;
+                    if let Some(c) = ch {
+                        captured_text.push(c);
+                    } else {
+                        let name = r.as_ref();
+                        match name {
+                            "amp" => captured_text.push('&'),
+                            "lt" => captured_text.push('<'),
+                            "gt" => captured_text.push('>'),
+                            "quot" => captured_text.push('"'),
+                            "apos" => captured_text.push('\''),
+                            _ => {
+                                captured_text.push('&');
+                                captured_text.push_str(name);
+                                captured_text.push(';');
+                            }
+                        }
+                    }
+                } else {
+                    writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
+                }
+            }
+            other => {
+                writer
+                    .write_event(other.into_owned())
+                    .map_err(|er| ModError::Patch(format!("XML write error: {er}")))?;
             }
         }
-
-        if !self_close {
-            stack.push(tag_name);
-            sibling_counts.push(Default::default());
-        }
-        i = tag_end;
+        buf.clear();
     }
 
-    if matches.len() != 1 {
+    if match_count != 1 {
         return Err(ModError::Precondition(format!(
-            "XML path '{path}' matched {} element(s); expected exactly 1",
-            matches.len()
+            "XML path '{path}' matched {match_count} element(s); expected exactly 1"
         )));
     }
-    let (tag_start, tag_end, self_close) = matches[0];
-    if let Some(attr_name) = attr {
-        let open_tag = &xml[tag_start..tag_end];
-        let pat = format!("{attr_name}=\"");
-        let Some(pos) = open_tag.find(&pat) else {
-            return Err(ModError::Precondition(format!(
-                "attribute '{attr_name}' missing on XML path '{path}'"
-            )));
-        };
-        let v_start = tag_start + pos + pat.len();
-        let Some(rel_end) = xml[v_start..tag_end].find('"') else {
-            return Err(ModError::Patch("unterminated XML attribute".into()));
-        };
-        let v_end = v_start + rel_end;
-        let current = &xml[v_start..v_end];
-        if let Some(exp) = expect {
-            if current != exp {
-                return Err(ModError::Precondition(format!(
-                    "XML {path}@{attr_name} expected {:?}, found {:?}",
-                    exp, current
-                )));
-            }
-        }
-        let mut out = String::with_capacity(xml.len() + value.len());
-        out.push_str(&xml[..v_start]);
-        out.push_str(value);
-        out.push_str(&xml[v_end..]);
-        Ok(out)
-    } else {
-        if self_close {
-            return Err(ModError::Precondition(format!(
-                "XML path '{path}' is self-closing; cannot replace inner text"
-            )));
-        }
-        let Some(rel_close) = xml[tag_end..].find("</") else {
-            return Err(ModError::Patch("missing closing XML tag".into()));
-        };
-        let text_end = tag_end + rel_close;
-        let current = &xml[tag_end..text_end];
-        if let Some(exp) = expect {
-            if current != exp {
-                return Err(ModError::Precondition(format!(
-                    "XML {path} text expected {:?}, found {:?}",
-                    exp, current
-                )));
-            }
-        }
-        let mut out = String::with_capacity(xml.len() + value.len());
-        out.push_str(&xml[..tag_end]);
-        out.push_str(value);
-        out.push_str(&xml[text_end..]);
-        Ok(out)
-    }
+    String::from_utf8(writer.into_inner().into_inner())
+        .map_err(|e| ModError::Patch(format!("XML output not UTF-8: {e}")))
 }
 
-fn find_tag_end(s: &str) -> Option<usize> {
-    let mut in_quote: Option<char> = None;
-    for (idx, ch) in s.char_indices() {
-        match in_quote {
-            Some(q) if ch == q => in_quote = None,
-            Some(_) => {}
-            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
-            None if ch == '>' => return Some(idx),
-            None => {}
+fn rewrite_start_attr(
+    src: &quick_xml::events::BytesStart<'_>,
+    attr_name: &str,
+    new_value: &str,
+    expect: Option<&str>,
+    path: &str,
+) -> ModResult<quick_xml::events::BytesStart<'static>> {
+    use quick_xml::events::BytesStart;
+    let tag_name = src.name().as_ref().to_string();
+    let mut out = BytesStart::new(tag_name);
+    let mut found = false;
+
+    for attr_res in src.attributes() {
+        let attr = attr_res.map_err(|e| ModError::Patch(format!("XML attribute error: {e}")))?;
+        let key_str = attr.key.as_ref();
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|e| ModError::Patch(format!("XML attribute decode error: {e}")))?;
+        if key_str == attr_name {
+            if let Some(exp) = expect {
+                if val.as_ref() != exp {
+                    return Err(ModError::Precondition(format!(
+                        "XML {path}@{attr_name} expected {:?}, found {:?}",
+                        exp,
+                        val.as_ref()
+                    )));
+                }
+            }
+            out.push_attribute((key_str, new_value));
+            found = true;
+        } else {
+            out.push_attribute((key_str, val.as_ref()));
         }
     }
-    None
+    if !found {
+        return Err(ModError::Precondition(format!(
+            "attribute '{attr_name}' missing on XML path '{path}'"
+        )));
+    }
+    Ok(out.into_owned())
 }
 
 fn apply_json_path_patch(
@@ -359,18 +480,22 @@ fn apply_json_path_patch(
     }
     let mut cur = doc;
     for seg in &parts[..parts.len() - 1] {
-        cur = if let Ok(idx) = seg.parse::<usize>() {
+        cur = if cur.is_object() {
+            cur.get_mut(*seg)
+        } else if let Ok(idx) = seg.parse::<usize>() {
             cur.get_mut(idx)
         } else {
-            cur.get_mut(*seg)
+            None
         }
         .ok_or_else(|| ModError::Precondition(format!("JSON path segment '{seg}' not found")))?;
     }
     let last = parts.last().unwrap();
-    let slot = if let Ok(idx) = last.parse::<usize>() {
+    let slot = if cur.is_object() {
+        cur.get_mut(*last)
+    } else if let Ok(idx) = last.parse::<usize>() {
         cur.get_mut(idx)
     } else {
-        cur.get_mut(*last)
+        None
     }
     .ok_or_else(|| ModError::Precondition(format!("JSON target '{last}' not found")))?;
 
@@ -383,4 +508,85 @@ fn apply_json_path_patch(
     }
     *slot = new_value;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vicevi_assets::metadata::gxt::TextTable;
+
+    #[test]
+    fn xml_patch_supports_intermediate_index_exact_attr_escape_and_comments() {
+        let xml = r#"<?xml version="1.0"?>
+<!-- header comment -->
+<Root>
+  <Items>
+    <Item valid="true" id='a'><fMass>100</fMass></Item>
+    <Item valid="true" id='b'><fMass>200</fMass></Item>
+  </Items>
+  <Raw><![CDATA[<keep/>]]></Raw>
+</Root>"#;
+
+        let out1 = apply_xml_path_patch(
+            xml,
+            "Root/Items/Item[1]/fMass",
+            None,
+            "350 & <fast>",
+            Some("200"),
+        )
+        .unwrap();
+        assert!(out1.contains("<!-- header comment -->"));
+        assert!(out1.contains("<![CDATA[<keep/>]]>"));
+        assert!(out1.contains("<fMass>100</fMass>"));
+        assert!(out1.contains("<fMass>350 &amp; &lt;fast&gt;</fMass>"));
+
+        // Exact attribute match must not confuse `id` with `valid`.
+        let out2 =
+            apply_xml_path_patch(xml, "Root/Items/Item[1]", Some("id"), "b2", Some("b")).unwrap();
+        assert!(out2.contains("valid=\"true\""));
+        assert!(out2.contains("id=\"b2\""));
+        assert!(
+            apply_xml_path_patch(xml, "Root/Items/Item[1]", Some("id"), "x", Some("wrong"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn json_numeric_object_key_and_gxt_missing_expect() {
+        let mut doc = serde_json::json!({ "123": { "speed": 10 }, "arr": [1, 2] });
+        apply_json_path_patch(
+            &mut doc,
+            "123/speed",
+            serde_json::json!(42),
+            Some(&serde_json::json!(10)),
+        )
+        .unwrap();
+        apply_json_path_patch(
+            &mut doc,
+            "arr/1",
+            serde_json::json!(99),
+            Some(&serde_json::json!(2)),
+        )
+        .unwrap();
+        assert_eq!(doc["123"]["speed"], 42);
+        assert_eq!(doc["arr"][1], 99);
+
+        let tbl = TextTable {
+            groups: 1,
+            string_pages: 1,
+            entries: vec![],
+        };
+        let raw = tbl.to_bytes().unwrap();
+        let err = apply_op(
+            &raw,
+            &PatchOp::Gxt {
+                key: "MISSING_KEY".into(),
+                value: "hi".into(),
+                expect: Some("old".into()),
+            },
+            "strings.zmt",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModError::Precondition(_)));
+    }
 }

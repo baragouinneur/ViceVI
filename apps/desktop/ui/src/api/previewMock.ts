@@ -1,4 +1,5 @@
 import type {
+  ArchiveHeaderInfo,
   ArchiveRow,
   AssetPreview,
   ChangeSetState,
@@ -12,6 +13,7 @@ import type {
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
+  KeySourceStatus,
   PendingUpdate,
   PlatformKind,
   ProfileStoreData,
@@ -20,6 +22,7 @@ import type {
   SearchResultPage,
   StagedChange,
   UpdateCheckResult,
+  VerifyReport,
 } from "../types/vicevi";
 import { bytesToBase64 } from "../utils/format";
 
@@ -40,16 +43,16 @@ function isPreviewUpdateSimulated(): boolean {
 
 function makeSimulatedPendingUpdate(): PendingUpdate {
   return {
-    version: "0.3.1",
-    current_version: "0.3.0",
-    file_path: "/cache/updates/ViceVI_0.3.1_x64-setup.exe",
-    file_name: "ViceVI_0.3.1_x64-setup.exe",
+    version: "0.4.1",
+    current_version: __APP_VERSION__,
+    file_path: "/cache/updates/ViceVI_0.4.1_x64-setup.exe",
+    file_name: "ViceVI_0.4.1_x64-setup.exe",
     sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     bytes_written: 18_420_000,
     install_mode: "windows_nsis",
     auto_apply_supported: true,
     release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
-    release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.3.1",
+    release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.1",
     downloaded_at: "2026-12-27T18:00:00Z",
   };
 }
@@ -994,6 +997,7 @@ export const previewMock = {
       exe_path: `${gameDir}/game_scarlett_master.exe`,
       external_tables_path: null,
       external_keys_path: null,
+      max_nested_depth: 8,
       created_at: new Date().toISOString(),
       last_opened_at: new Date().toISOString(),
       last_indexed_at: null,
@@ -1002,6 +1006,112 @@ export const previewMock = {
     state.profiles.last_active_profile_id = prof.id;
     return structuredClone(prof);
   },
+
+  removeProfile: async (profileId: string, _deleteData: boolean): Promise<boolean> => {
+    const idx = state.profiles.profiles.findIndex((p) => p.id === profileId);
+    if (idx === -1) return false;
+    state.profiles.profiles.splice(idx, 1);
+    if (state.profiles.last_active_profile_id === profileId) {
+      state.profiles.last_active_profile_id = state.profiles.profiles[0]?.id ?? null;
+    }
+    return true;
+  },
+
+  updateProfileSettings: async (
+    profileId: string,
+    externalTablesPath?: string | null,
+    externalKeysPath?: string | null,
+    maxNestedDepth?: number
+  ): Promise<GameProfile> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    if (!prof) throw new Error(`Profile '${profileId}' not found`);
+    if (externalTablesPath !== undefined) prof.external_tables_path = externalTablesPath;
+    if (externalKeysPath !== undefined) prof.external_keys_path = externalKeysPath;
+    if (maxNestedDepth !== undefined) prof.max_nested_depth = Math.max(1, Math.min(16, maxNestedDepth));
+    return structuredClone(prof);
+  },
+
+  getKeySourceStatus: async (profileId: string): Promise<KeySourceStatus> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    if (prof?.external_tables_path && prof?.external_keys_path) {
+      return {
+        source: "external-tables-keys",
+        has_decrypt_support: true,
+        detail: "External tables.bin / keys.bin",
+      };
+    }
+    if (prof?.platform === "synthetic_demo") {
+      return {
+        source: "cached-exe",
+        has_decrypt_support: true,
+        detail: "Cached PE64 key material",
+      };
+    }
+    return {
+      source: "none",
+      has_decrypt_support: false,
+      detail: "No decryption keys available",
+    };
+  },
+
+  verifyArchiveIntegrity: async (
+    _profileId: string,
+    archiveVirtualPath: string,
+    deep: boolean
+  ): Promise<VerifyReport> => ({
+    archive: archiveVirtualPath,
+    entry_count: 14,
+    nested_count: 1,
+    signature_status: "valid",
+    toc_encrypted: false,
+    unknown_columns: [],
+    issues: deep
+      ? [
+          {
+            severity: "warning",
+            scope: archiveVirtualPath,
+            message: "UI Preview mode: synthetic integrity verification passed.",
+          },
+        ]
+      : [],
+  }),
+
+  getArchiveInfo: async (
+    _profileId: string,
+    archiveVirtualPath: string
+  ): Promise<ArchiveHeaderInfo> => ({
+    archive_virtual_path: archiveVirtualPath,
+    archive_id_hex: "0x000000001234abcd",
+    platform_tag_hex: "0x7a00",
+    front_size: 4096,
+    toc_end: 3584,
+    trailing_block_len: 0,
+    entry_count: 14,
+    nested_count: 1,
+    resource_count: 5,
+    encrypted_entry_count: 0,
+    column_count: 6,
+    trailer_column_count: 1,
+    index_width: 2,
+    flags: 7,
+    toc_cipher: 0,
+    toc_encrypted: false,
+    type_set_hash_hex: "0x00000000",
+    types_present: [0, 32, 64, 111],
+    columns: [
+      { hash_hex: "0x73bcb72dce74f11f", name: "name64", value_count: 14, stride: 8, is_trailer: false, known: true },
+      { hash_hex: "0xb7076b6245d35fb5", name: "joaat", value_count: 14, stride: 4, is_trailer: false, known: true },
+      { hash_hex: "0x33f70dfaf2c50989", name: "loc_24", value_count: 9, stride: 24, is_trailer: false, known: true },
+      { hash_hex: "0xba180afb232d1b4b", name: "loc_resource", value_count: 5, stride: 20, is_trailer: false, known: true },
+      { hash_hex: "0xb6f5bdb2c66da2e9", name: "digest", value_count: 14, stride: 8, is_trailer: true, known: true },
+    ],
+    unknown_columns_hex: [],
+    section_b_chunk_ids: [6, 9],
+    unpreserved_section_b_chunks: [],
+    signature_status: "valid",
+    can_rebuild_safely: true,
+    rebuild_refusals: [],
+  }),
 
   launchDevSandbox: async (targetDir?: string, _reset?: boolean): Promise<GameProfile> => {
     const existing = state.profiles.profiles.find((x) => x.platform === "synthetic_demo");
@@ -1191,7 +1301,9 @@ export const previewMock = {
     entryName64Hex: string,
     _typeId: number,
     hexOffset = 0,
-    bypassStaged = false
+    bypassStaged = false,
+    _textureOffset?: number,
+    _textureLimit?: number
   ): Promise<AssetPreview> => {
     const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
     if (!entry) {
@@ -1444,6 +1556,7 @@ export const previewMock = {
     lines_read: 1240,
     entries_added: 38,
     mismatched_hashes: 0,
+    entries_updated: 4,
   }),
 
   getEditWorkspace: async (): Promise<ChangeSetState> => structuredClone(state.editState),
@@ -1530,6 +1643,8 @@ export const previewMock = {
       enabled: true,
       load_order: state.mods.length,
       installed_at: new Date().toISOString(),
+      target_archives: ["common.rpf"],
+      patch_count: 1,
     };
     state.mods.push(mod);
     return structuredClone(mod);
@@ -1542,6 +1657,16 @@ export const previewMock = {
     const m = state.mods.find((x) => x.id === modId);
     if (!m) return false;
     m.enabled = enabled;
+    return true;
+  },
+
+  uninstallMod: async (_profileId: string, modId: string): Promise<boolean> => {
+    const idx = state.mods.findIndex((x) => x.id === modId);
+    if (idx === -1) return false;
+    state.mods.splice(idx, 1);
+    state.mods.forEach((m, i) => {
+      m.load_order = i;
+    });
     return true;
   },
 
@@ -1715,20 +1840,20 @@ export const previewMock = {
     const isOfficial = !repo?.trim() || repo.trim().toLowerCase() === "baragouinneur/vicevi";
     if (simulated && isOfficial) {
       return {
-        current_version: "0.3.0",
-        latest_version: "0.3.1",
+        current_version: __APP_VERSION__,
+        latest_version: "0.4.1",
         update_available: true,
         status: "update_available",
-        message: "Update available: v0.3.1 (installed: v0.3.0).",
-        release_name: "ViceVI v0.3.1",
+        message: `Update available: v0.4.1 (installed: v${__APP_VERSION__}).`,
+        release_name: "ViceVI v0.4.1",
         release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
         published_at: "2026-12-27T18:00:00Z",
-        release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.3.1",
+        release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.1",
         download_url:
-          "https://github.com/baragouinneur/ViceVI/releases/download/v0.3.1/ViceVI_0.3.1_x64-setup.exe",
-        download_name: "ViceVI_0.3.1_x64-setup.exe",
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.1/ViceVI_0.4.1_x64-setup.exe",
+        download_name: "ViceVI_0.4.1_x64-setup.exe",
         checksums_url:
-          "https://github.com/baragouinneur/ViceVI/releases/download/v0.3.1/SHA256SUMS.txt",
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.1/SHA256SUMS.txt",
         is_official_repo: true,
         checked_repo: repo?.trim() || "baragouinneur/ViceVI",
         install_mode: "windows_nsis",
@@ -1736,13 +1861,13 @@ export const previewMock = {
       };
     }
     return {
-      current_version: "0.3.0",
-      latest_version: "0.3.0",
+      current_version: __APP_VERSION__,
+      latest_version: __APP_VERSION__,
       update_available: false,
       status: "up_to_date",
       message: repo?.trim()
-        ? `ViceVI v0.3.0 is up to date (UI Preview — ${repo.trim()}).`
-        : "ViceVI v0.3.0 is up to date (baragouinneur/ViceVI).",
+        ? `ViceVI v${__APP_VERSION__} is up to date (UI Preview — ${repo.trim()}).`
+        : `ViceVI v${__APP_VERSION__} is up to date (baragouinneur/ViceVI).`,
       release_name: null,
       release_notes: null,
       published_at: null,
@@ -1773,14 +1898,14 @@ export const previewMock = {
       const pending = makeSimulatedPendingUpdate();
       return {
         status: "ready" as const,
-        message: "Update v0.3.1 downloaded and SHA-256 verified.",
+        message: "Update v0.4.1 downloaded and SHA-256 verified.",
         install_mode: "windows_nsis" as const,
         pending,
       };
     }
     return {
       status: "up_to_date" as const,
-      message: "ViceVI v0.3.0 is up to date (baragouinneur/ViceVI).",
+      message: `ViceVI v${__APP_VERSION__} is up to date (baragouinneur/ViceVI).`,
       install_mode: "windows_nsis" as const,
       pending: null,
     };
@@ -1789,7 +1914,7 @@ export const previewMock = {
   applyUpdateAndRestart: async () => ({
     restarting: true,
     action: "nsis_silent",
-    message: "UI Preview: simulated silent NSIS update & relaunch for v0.3.1.",
+    message: "UI Preview: simulated silent NSIS update & relaunch for v0.4.1.",
   }),
 
   revealInFileManager: async (

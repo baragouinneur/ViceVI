@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import { Download, Edit2, Check, X, Layers, Box, GitCompareArrows } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { AssetPreview, EntryRow, ExportedAudioStream } from "../types/vicevi";
@@ -10,11 +10,14 @@ import {
   storageFormLabel,
 } from "../utils/format";
 import { AudioInspector } from "./inspector/AudioInspector";
-import { ModelInspector } from "./inspector/ModelInspector";
 import { RawHexInspector } from "./inspector/RawHexInspector";
 import { TextureInspector } from "./inspector/TextureInspector";
 import { TextMetadataInspector } from "./inspector/TextMetadataInspector";
 import { TextTableInspector } from "./inspector/TextTableInspector";
+
+const LazyModelInspector = React.lazy(() =>
+  import("./inspector/ModelInspector").then((m) => ({ default: m.ModelInspector }))
+);
 
 interface InspectorPaneProps {
   entry: EntryRow | null;
@@ -34,6 +37,7 @@ interface InspectorPaneProps {
     sourceFilePath: string,
     allowAutoResize: boolean
   ) => Promise<void>;
+  onPageTextures?: (newOffset: number) => void;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
   onActiveTextureIndexChange?: (idx: number) => void;
@@ -59,6 +63,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onStageTextEdit,
   onExportTextureDds,
   onReplaceTexture,
+  onPageTextures,
   onReplaceAudioWav,
   onReplaceRawBin,
   onActiveTextureIndexChange,
@@ -69,7 +74,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onOpenExpandedModel,
   onOpenModManager,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
 
@@ -87,7 +92,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
 
   if (!entry) {
     return (
-      <aside className="pane-right" aria-label="Asset Inspector">
+      <aside className="pane-right" aria-label={t("inspector.information")}>
         <div className="pane-right-scroll">
           <div className="empty-state" style={{ marginTop: 40 }}>
             <Box size={28} color="var(--subtle)" />
@@ -115,9 +120,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   };
 
   return (
-    <aside className="pane-right" id="inspector-pane" aria-label="Asset Inspector">
+    <aside className="pane-right" id="inspector-pane" aria-label={t("inspector.information")}>
       <div className="pane-right-scroll">
-        {/* Entry Header */}
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
             {renaming ? (
@@ -129,10 +133,21 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                   onChange={(e) => setLabelDraft(e.target.value)}
                   autoFocus
                 />
-                <button type="submit" className="btn-icon btn-icon-sm" title="Save custom label">
+                <button
+                  type="submit"
+                  className="btn-icon btn-icon-sm"
+                  title={t("inspector.saveLabel")}
+                  aria-label={t("inspector.saveLabel")}
+                >
                   <Check size={13} color="var(--green)" />
                 </button>
-                <button type="button" className="btn-icon btn-icon-sm" onClick={() => setRenaming(false)} title="Cancel">
+                <button
+                  type="button"
+                  className="btn-icon btn-icon-sm"
+                  onClick={() => setRenaming(false)}
+                  title={t("common.cancel")}
+                  aria-label={t("common.cancel")}
+                >
                   <X size={13} />
                 </button>
               </form>
@@ -149,6 +164,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                   className="btn-icon btn-icon-bare"
                   style={{ width: 22, height: 22 }}
                   title={t("ctx.renameLabel")}
+                  aria-label={t("ctx.renameLabel")}
                   onClick={() => {
                     setLabelDraft(entry.display_name);
                     setRenaming(true);
@@ -159,11 +175,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
               </div>
             )}
             <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-              {badge} · {formatBytes(entry.decoded_size)}
+              {badge} · {formatBytes(entry.decoded_size, locale)}
             </span>
           </div>
           <span className={`pill pill-mono ${coveragePill}`} id="inspector-ext">
-            {coverageLabel(entry.spec_coverage)}
+            {coverageLabel(entry.spec_coverage, locale)}
           </span>
         </div>
 
@@ -181,7 +197,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
             }}
           >
             <span className="mono" style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
-              Staged · mods/workspace/
+              {t("inspector.stagedPath")}
             </span>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenDiff}>
               <GitCompareArrows size={12} />
@@ -190,33 +206,43 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
           </div>
         )}
 
-        {/* Dynamic Preview Payload */}
         {loading && (
           <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
-            Decoding asset payload…
+            {t("inspector.decoding")}
           </div>
         )}
 
         {!loading && preview?.payload.type === "textures" && (
           <TextureInspector
             textures={preview.payload.textures}
+            totalTextures={preview.payload.total_textures}
+            offset={preview.payload.offset}
             editable={preview.editable}
             warnings={preview.warnings}
             dragActive={dragActive}
             onExportDds={onExportTextureDds}
             onReplaceTexture={onReplaceTexture}
+            onPageTextures={onPageTextures}
             onActiveIndexChange={onActiveTextureIndexChange}
             onAutoResizeChange={onTextureAutoResizeChange}
           />
         )}
 
         {!loading && preview?.payload.type === "model" && (
-          <ModelInspector
-            filename={entry.display_name}
-            summary={preview.payload.summary}
-            glbBase64={preview.payload.glb_base64}
-            onRequestExpand={onOpenExpandedModel}
-          />
+          <Suspense
+            fallback={
+              <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
+                {t("inspector.loading3d")}
+              </div>
+            }
+          >
+            <LazyModelInspector
+              filename={entry.display_name}
+              summary={preview.payload.summary}
+              glbBase64={preview.payload.glb_base64}
+              onRequestExpand={onOpenExpandedModel}
+            />
+          </Suspense>
         )}
 
         {!loading && preview?.payload.type === "text" && (
@@ -258,31 +284,30 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
           />
         )}
 
-        {/* Shared Information Card */}
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>Information</span>
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>{t("inspector.information")}</span>
           <div className="kv-card">
             <div className="kv-row">
-              <span className="kv-key">Category</span>
-              <span className="kv-val">{assetKindLabel(entry.asset_kind)}</span>
+              <span className="kv-key">{t("inspector.category")}</span>
+              <span className="kv-val">{assetKindLabel(entry.asset_kind, locale)}</span>
             </div>
             <div className="kv-row">
-              <span className="kv-key">Schema</span>
+              <span className="kv-key">{t("inspector.schema")}</span>
               <span className={`pill ${coveragePill}`} style={{ padding: "1px 6px", fontSize: 10.5 }}>
-                {coverageLabel(entry.spec_coverage)}
+                {coverageLabel(entry.spec_coverage, locale)}
               </span>
             </div>
             <div className="kv-row">
-              <span className="kv-key">Storage</span>
-              <span className="kv-val">{storageFormLabel(entry.storage_form)}</span>
+              <span className="kv-key">{t("inspector.storage")}</span>
+              <span className="kv-val">{storageFormLabel(entry.storage_form, locale)}</span>
             </div>
             <div className="kv-row">
-              <span className="kv-key">Decoded Size</span>
-              <span className="kv-val mono tabular">{formatBytes(entry.decoded_size)}</span>
+              <span className="kv-key">{t("inspector.decodedSize")}</span>
+              <span className="kv-val mono tabular">{formatBytes(entry.decoded_size, locale)}</span>
             </div>
             <div className="kv-row">
-              <span className="kv-key">Stored Size</span>
-              <span className="kv-val mono tabular">{formatBytes(entry.stored_size)}</span>
+              <span className="kv-key">{t("inspector.storedSize")}</span>
+              <span className="kv-val mono tabular">{formatBytes(entry.stored_size, locale)}</span>
             </div>
             <div className="kv-row">
               <span className="kv-key">Murmur3-64</span>
@@ -295,14 +320,13 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
               </div>
             )}
             <div className="kv-row">
-              <span className="kv-key">Name Source</span>
+              <span className="kv-key">{t("inspector.nameSource")}</span>
               <span className="kv-val mono" style={{ fontSize: 11 }}>{entry.name_source}</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Bottom Primary & Contextual Actions */}
       <div className="pane-right-footer" style={{ flexDirection: "row", gap: 8 }}>
         <button type="button" className="btn btn-primary" style={{ flex: 1, height: 34 }} onClick={onExtract}>
           <Download size={13} />
@@ -312,12 +336,12 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
         {preview?.payload.type === "model" ? (
           <button type="button" className="btn btn-secondary" style={{ height: 34 }} onClick={onOpenExpandedModel}>
             <Box size={13} />
-            <span>3D Viewer</span>
+            <span>{t("model.expand")}</span>
           </button>
         ) : (
           <button type="button" className="btn btn-secondary" style={{ height: 34 }} onClick={onOpenModManager}>
             <Layers size={13} />
-            <span>Mods</span>
+            <span>{t("toolbar.mods")}</span>
           </button>
         )}
       </div>

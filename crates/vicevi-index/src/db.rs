@@ -140,6 +140,13 @@ impl IndexDb {
                 VALUES('delete', old.id, old.display_name, old.virtual_path, COALESCE(old.extension,''), old.name64_hex, COALESCE(old.joaat_hex,''));
             END;
 
+            CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+                INSERT INTO entries_fts(entries_fts, rowid, display_name, virtual_path, extension, name64_hex, joaat_hex)
+                VALUES('delete', old.id, old.display_name, old.virtual_path, COALESCE(old.extension,''), old.name64_hex, COALESCE(old.joaat_hex,''));
+                INSERT INTO entries_fts(rowid, display_name, virtual_path, extension, name64_hex, joaat_hex)
+                VALUES (new.id, new.display_name, new.virtual_path, COALESCE(new.extension,''), new.name64_hex, COALESCE(new.joaat_hex,''));
+            END;
+
             CREATE TABLE IF NOT EXISTS custom_labels (
                 hash64_hex TEXT PRIMARY KEY,
                 joaat_hex  TEXT,
@@ -320,12 +327,22 @@ impl EntrySortField {
             (Self::Name, SortDir::Desc) => "ORDER BY LOWER(e.display_name) DESC, e.id DESC",
             (Self::Kind, SortDir::Asc) => "ORDER BY e.asset_kind ASC, LOWER(e.display_name) ASC",
             (Self::Kind, SortDir::Desc) => "ORDER BY e.asset_kind DESC, LOWER(e.display_name) ASC",
-            (Self::Coverage, SortDir::Asc) => "ORDER BY e.spec_coverage ASC, LOWER(e.display_name) ASC",
-            (Self::Coverage, SortDir::Desc) => "ORDER BY e.spec_coverage DESC, LOWER(e.display_name) ASC",
-            (Self::Storage, SortDir::Asc) => "ORDER BY e.storage_form ASC, LOWER(e.display_name) ASC",
-            (Self::Storage, SortDir::Desc) => "ORDER BY e.storage_form DESC, LOWER(e.display_name) ASC",
+            (Self::Coverage, SortDir::Asc) => {
+                "ORDER BY e.spec_coverage ASC, LOWER(e.display_name) ASC"
+            }
+            (Self::Coverage, SortDir::Desc) => {
+                "ORDER BY e.spec_coverage DESC, LOWER(e.display_name) ASC"
+            }
+            (Self::Storage, SortDir::Asc) => {
+                "ORDER BY e.storage_form ASC, LOWER(e.display_name) ASC"
+            }
+            (Self::Storage, SortDir::Desc) => {
+                "ORDER BY e.storage_form DESC, LOWER(e.display_name) ASC"
+            }
             (Self::Size, SortDir::Asc) => "ORDER BY e.decoded_size ASC, LOWER(e.display_name) ASC",
-            (Self::Size, SortDir::Desc) => "ORDER BY e.decoded_size DESC, LOWER(e.display_name) ASC",
+            (Self::Size, SortDir::Desc) => {
+                "ORDER BY e.decoded_size DESC, LOWER(e.display_name) ASC"
+            }
         }
     }
 }
@@ -397,15 +414,26 @@ impl IndexDb {
     }
 
     pub fn stats(&self) -> IndexResult<(i64, i64, i64)> {
-        let archives: i64 = self.conn.query_row("SELECT COUNT(*) FROM archives", [], |r| r.get(0))?;
-        let entries: i64 = self.conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
-        let failed: i64 = self
+        let archives: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM archives WHERE status != 'ok'", [], |r| r.get(0))?;
+            .query_row("SELECT COUNT(*) FROM archives", [], |r| r.get(0))?;
+        let entries: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
+        let failed: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM archives WHERE status != 'ok'",
+            [],
+            |r| r.get(0),
+        )?;
         Ok((archives, entries, failed))
     }
 
-    pub fn set_custom_label(&self, hash64_hex: &str, joaat_hex: Option<&str>, label: &str) -> IndexResult<()> {
+    pub fn set_custom_label(
+        &self,
+        hash64_hex: &str,
+        joaat_hex: Option<&str>,
+        label: &str,
+    ) -> IndexResult<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO custom_labels(hash64_hex, joaat_hex, label) VALUES (?1, ?2, ?3)",
             params![hash64_hex.to_ascii_lowercase(), joaat_hex.map(|s| s.to_ascii_lowercase()), label],
@@ -423,8 +451,84 @@ impl IndexDb {
         Ok(out)
     }
 
+    /// Re-resolve entry display names against `names` inside a single transaction.
+    /// Fires the `entries_au` trigger so FTS5 search immediately reflects newly imported dictionaries.
+    pub fn refresh_resolved_names(
+        &mut self,
+        names: &vicevi_names::NameRegistry,
+        platform: vicevi_crypto::PlatformKind,
+    ) -> IndexResult<usize> {
+        let profile = vicevi_crypto::PlatformProfile::for_kind(platform);
+        type RefreshRow = (i64, String, String, String, Option<String>, i64, String);
+        let rows: Vec<RefreshRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id, a.virtual_path, e.display_name, e.name64_hex, e.joaat_hex, e.type_id, e.name_source
+                 FROM entries e
+                 JOIN archives a ON a.id = e.archive_id",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut updates: Vec<(i64, String, String, String)> = Vec::new();
+        for (id, arch_vpath, cur_name, n64_hex, j_hex, type_id, cur_src) in rows {
+            let Ok(h64) = u64::from_str_radix(
+                n64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            ) else {
+                continue;
+            };
+            let joaat = j_hex.as_deref().and_then(|s| {
+                u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
+            });
+            let resolved = names.resolve(h64, joaat, type_id as u8, &profile);
+            let new_src = match resolved.source {
+                vicevi_names::NameSource::CustomLabel => "custom_label",
+                vicevi_names::NameSource::Harvested => "harvested",
+                vicevi_names::NameSource::Dictionary => "dictionary",
+                vicevi_names::NameSource::Unresolved => "unresolved",
+            };
+            if cur_src == "custom_label" && new_src != "custom_label" {
+                continue;
+            }
+            if resolved.is_resolved && (resolved.display_name != cur_name || new_src != cur_src) {
+                let new_vpath = format!("{arch_vpath}/{}", resolved.display_name);
+                updates.push((id, resolved.display_name, new_vpath, new_src.to_string()));
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let count = updates.len();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE entries SET display_name = ?1, virtual_path = ?2, name_source = ?3 WHERE id = ?4",
+            )?;
+            for (id, dname, vpath, src) in updates {
+                stmt.execute(params![dname, vpath, src, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Delete archive rows for top-level files that no longer exist on disk.
-    pub fn prune_missing_disk_archives(&mut self, valid_disk_paths: &std::collections::HashSet<String>) -> IndexResult<usize> {
+    pub fn prune_missing_disk_archives(
+        &mut self,
+        valid_disk_paths: &std::collections::HashSet<String>,
+    ) -> IndexResult<usize> {
         let rows = self.list_archives()?;
         let mut removed = 0usize;
         let tx = self.conn.transaction()?;
@@ -494,7 +598,8 @@ mod sort_tests {
 
     #[test]
     fn paged_archive_entries_sort_by_all_columns() {
-        let db_path = std::env::temp_dir().join(format!("vicevi_sort_test_{}.sqlite", uuid::Uuid::new_v4()));
+        let db_path =
+            std::env::temp_dir().join(format!("vicevi_sort_test_{}.sqlite", uuid::Uuid::new_v4()));
         let mut db = IndexDb::open(&db_path).unwrap();
         let mk = |idx: i64, name: &str, kind: &str, size: i64| NewEntryRecord {
             entry_index: idx,

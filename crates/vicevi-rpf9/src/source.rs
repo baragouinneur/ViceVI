@@ -15,9 +15,9 @@ pub trait ArchiveSource: Send + Sync {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> RpfResult<()>;
 
     fn read_vec_at(&self, offset: u64, len: usize) -> RpfResult<Vec<u8>> {
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or_else(|| RpfError::Bounds(format!("offset {offset} + len {len} overflows u64")))?;
+        let end = offset.checked_add(len as u64).ok_or_else(|| {
+            RpfError::Bounds(format!("offset {offset} + len {len} overflows u64"))
+        })?;
         if end > self.len() {
             return Err(RpfError::Bounds(format!(
                 "read [{offset}..{end}) exceeds archive length {}",
@@ -159,10 +159,9 @@ impl ArchiveSource for MemorySource {
         let end = start
             .checked_add(buf.len())
             .ok_or_else(|| RpfError::Bounds("memory read overflow".into()))?;
-        let slice = self
-            .data
-            .get(start..end)
-            .ok_or_else(|| RpfError::Bounds(format!("memory read [{start}..{end}) out of bounds")))?;
+        let slice = self.data.get(start..end).ok_or_else(|| {
+            RpfError::Bounds(format!("memory read [{start}..{end}) out of bounds"))
+        })?;
         buf.copy_from_slice(slice);
         Ok(())
     }

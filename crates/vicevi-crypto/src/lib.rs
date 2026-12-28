@@ -8,8 +8,8 @@ pub mod platform;
 pub mod table_aes;
 
 pub use cipher::{
-    cbc_decrypt, cbc_encrypt, ctr_stripes, stripe_ranges, verify_rsa2048_double_sha256,
-    ByteRange, FileCipherParams,
+    cbc_decrypt, cbc_encrypt, ctr_stripes, stripe_ranges, verify_rsa2048_double_sha256, ByteRange,
+    FileCipherParams,
 };
 pub use exe_scanner::{scan_pe64_key_material, DiscoveredKeyMaterial};
 pub use external::{
@@ -18,8 +18,7 @@ pub use external::{
 };
 pub use platform::{PlatformKind, PlatformProfile, TilingKind, XBOX_SERIES_EXT_LOW};
 pub use table_aes::{
-    KeyBlob, TableSet, KEY_BLOB_SIZE, KEY_MAGIC_DECRYPT, KEY_MAGIC_ENCRYPT,
-    TABLE_SET_SIZE,
+    KeyBlob, TableSet, KEY_BLOB_SIZE, KEY_MAGIC_DECRYPT, KEY_MAGIC_ENCRYPT, TABLE_SET_SIZE,
 };
 
 use std::collections::HashMap;
@@ -116,7 +115,9 @@ impl KeyProvider for NoKeyProvider {
         })
     }
     fn toc_iv(&self, _descriptor: u8) -> CryptoResult<[u8; 16]> {
-        Err(CryptoError::Unavailable("no TOC IV without key provider".into()))
+        Err(CryptoError::Unavailable(
+            "no TOC IV without key provider".into(),
+        ))
     }
     fn rsa_public_key_der(&self, key_id: u32) -> CryptoResult<&[u8]> {
         Err(CryptoError::MissingRsaKey(key_id))
@@ -227,26 +228,29 @@ impl KeyProvider for MemoryKeyProvider {
     }
 
     fn decrypt_key(&self, key_id: u32) -> CryptoResult<&KeyBlob> {
-        self.decrypt_keys.get(&key_id).ok_or(CryptoError::MissingKey {
-            key_id,
-            flags: 0,
-            decrypt: true,
-        })
+        self.decrypt_keys
+            .get(&key_id)
+            .ok_or(CryptoError::MissingKey {
+                key_id,
+                flags: 0,
+                decrypt: true,
+            })
     }
 
     fn encrypt_key(&self, key_id: u32) -> CryptoResult<&KeyBlob> {
-        self.encrypt_keys.get(&key_id).ok_or(CryptoError::MissingKey {
-            key_id,
-            flags: 0,
-            decrypt: false,
-        })
+        self.encrypt_keys
+            .get(&key_id)
+            .ok_or(CryptoError::MissingKey {
+                key_id,
+                flags: 0,
+                decrypt: false,
+            })
     }
 
     fn toc_iv(&self, descriptor: u8) -> CryptoResult<[u8; 16]> {
-        self.toc_ivs
-            .get(&descriptor)
-            .copied()
-            .ok_or_else(|| CryptoError::Unavailable(format!("TOC IV missing for descriptor {descriptor}")))
+        self.toc_ivs.get(&descriptor).copied().ok_or_else(|| {
+            CryptoError::Unavailable(format!("TOC IV missing for descriptor {descriptor}"))
+        })
     }
 
     fn rsa_public_key_der(&self, key_id: u32) -> CryptoResult<&[u8]> {

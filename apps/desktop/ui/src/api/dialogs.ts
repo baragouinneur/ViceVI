@@ -8,7 +8,7 @@ export interface FileFilter {
 
 export async function pickFolderDialog(title: string, defaultPath?: string): Promise<string | null> {
   if (!isTauriRuntime()) {
-    const entered = window.prompt(title, defaultPath ?? "D:\\Games\\Grand Theft Auto VI");
+    const entered = window.prompt(title, defaultPath ?? "");
     return entered && entered.trim() ? entered.trim() : null;
   }
   const selected = await tauriOpen({

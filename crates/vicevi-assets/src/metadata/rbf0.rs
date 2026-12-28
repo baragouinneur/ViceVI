@@ -37,8 +37,7 @@ pub fn rbf0_to_xml(data: &[u8]) -> AssetResult<String> {
     writer
         .write_event(Event::End(BytesEnd::new("rbf")))
         .map_err(|e| AssetError::Xml(e.to_string()))?;
-    String::from_utf8(writer.into_inner().into_inner())
-        .map_err(|e| AssetError::Xml(e.to_string()))
+    String::from_utf8(writer.into_inner().into_inner()).map_err(|e| AssetError::Xml(e.to_string()))
 }
 
 /// Convert ViceVI/RBF0 XML back to binary `RBF0`.
@@ -64,9 +63,9 @@ pub fn xml_to_rbf0(xml: &str) -> AssetResult<Vec<u8>> {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "version" {
                             let val = a.value.as_ref();
-                            let v: u16 = val
-                                .parse()
-                                .map_err(|_| AssetError::InvalidFormat("invalid RBF0 version".into()))?;
+                            let v: u16 = val.parse().map_err(|_| {
+                                AssetError::InvalidFormat("invalid RBF0 version".into())
+                            })?;
                             if v != 1 {
                                 return Err(AssetError::WriteRefused(format!(
                                     "unsupported RBF0 version {v}; only version 1 or unversioned is supported"
@@ -169,7 +168,9 @@ fn write_elem_open(
             emit_token(out, 6, &k, names);
             let b = clean.as_bytes();
             if b.len() > u16::MAX as usize {
-                return Err(AssetError::WriteRefused("RBF0 string attr > 65535 bytes".into()));
+                return Err(AssetError::WriteRefused(
+                    "RBF0 string attr > 65535 bytes".into(),
+                ));
             }
             out.extend_from_slice(&(b.len() as u16).to_le_bytes());
             out.extend_from_slice(b);
@@ -237,7 +238,9 @@ fn read_node(
     }
     let (ty, id) = read_token(data, cur, names)?;
     if ty == 0x0F {
-        return Err(AssetError::InvalidFormat(format!("unexpected RBF0 control token 0x{id:04X}")));
+        return Err(AssetError::InvalidFormat(format!(
+            "unexpected RBF0 control token 0x{id:04X}"
+        )));
     }
     let name = names
         .get(id as usize)
@@ -287,11 +290,13 @@ fn read_node(
                     6 => {
                         let len = u16_le(data, *cur)? as usize;
                         *cur += 2;
-                        let s = std::str::from_utf8(
-                            data.get(*cur..*cur + len)
-                                .ok_or_else(|| AssetError::InvalidFormat("RBF0 str truncated".into()))?,
-                        )
-                        .map_err(|_| AssetError::InvalidFormat("RBF0 str invalid utf-8".into()))?;
+                        let s =
+                            std::str::from_utf8(data.get(*cur..*cur + len).ok_or_else(|| {
+                                AssetError::InvalidFormat("RBF0 str truncated".into())
+                            })?)
+                            .map_err(|_| {
+                                AssetError::InvalidFormat("RBF0 str invalid utf-8".into())
+                            })?;
                         *cur += len;
                         if s.starts_with("int:")
                             || s.starts_with("float:")
@@ -340,9 +345,15 @@ fn read_node(
                     } else {
                         let mut bstart = BytesStart::new("rbf-bytes");
                         bstart.push_attribute(("len", len.to_string().as_str()));
-                        writer.write_event(Event::Start(bstart)).map_err(|e| AssetError::Xml(e.to_string()))?;
-                        writer.write_event(Event::Text(BytesText::new(&hex::encode(raw)))).map_err(|e| AssetError::Xml(e.to_string()))?;
-                        writer.write_event(Event::End(BytesEnd::new("rbf-bytes"))).map_err(|e| AssetError::Xml(e.to_string()))?;
+                        writer
+                            .write_event(Event::Start(bstart))
+                            .map_err(|e| AssetError::Xml(e.to_string()))?;
+                        writer
+                            .write_event(Event::Text(BytesText::new(&hex::encode(raw))))
+                            .map_err(|e| AssetError::Xml(e.to_string()))?;
+                        writer
+                            .write_event(Event::End(BytesEnd::new("rbf-bytes")))
+                            .map_err(|e| AssetError::Xml(e.to_string()))?;
                     }
                 } else {
                     read_node(data, cur, wide, names, writer, depth + 1)?;
@@ -365,12 +376,16 @@ fn read_node(
             let mut el = BytesStart::new(name.as_str());
             let vs = format!("int:{v}");
             el.push_attribute(("value", vs.as_str()));
-            writer.write_event(Event::Empty(el)).map_err(|e| AssetError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Empty(el))
+                .map_err(|e| AssetError::Xml(e.to_string()))?;
         }
         2 | 3 => {
             let mut el = BytesStart::new(name.as_str());
             el.push_attribute(("value", if ty == 2 { "bool:true" } else { "bool:false" }));
-            writer.write_event(Event::Empty(el)).map_err(|e| AssetError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Empty(el))
+                .map_err(|e| AssetError::Xml(e.to_string()))?;
         }
         4 => {
             let f = if wide {
@@ -385,21 +400,33 @@ fn read_node(
             let mut el = BytesStart::new(name.as_str());
             let fs = format!("float:{f}");
             el.push_attribute(("value", fs.as_str()));
-            writer.write_event(Event::Empty(el)).map_err(|e| AssetError::Xml(e.to_string()))?;
+            writer
+                .write_event(Event::Empty(el))
+                .map_err(|e| AssetError::Xml(e.to_string()))?;
         }
-        other => return Err(AssetError::InvalidFormat(format!("unsupported RBF0 node type {other}"))),
+        other => {
+            return Err(AssetError::InvalidFormat(format!(
+                "unsupported RBF0 node type {other}"
+            )))
+        }
     }
     Ok(())
 }
 
 fn u16_le(b: &[u8], o: usize) -> AssetResult<u16> {
     Ok(u16::from_le_bytes(
-        b.get(o..o + 2).ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u16".into()))?.try_into().unwrap(),
+        b.get(o..o + 2)
+            .ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u16".into()))?
+            .try_into()
+            .unwrap(),
     ))
 }
 fn u32_le(b: &[u8], o: usize) -> AssetResult<u32> {
     Ok(u32::from_le_bytes(
-        b.get(o..o + 4).ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u32".into()))?.try_into().unwrap(),
+        b.get(o..o + 4)
+            .ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u32".into()))?
+            .try_into()
+            .unwrap(),
     ))
 }
 fn i32_le(b: &[u8], o: usize) -> AssetResult<i32> {
@@ -407,7 +434,10 @@ fn i32_le(b: &[u8], o: usize) -> AssetResult<i32> {
 }
 fn u64_le(b: &[u8], o: usize) -> AssetResult<u64> {
     Ok(u64::from_le_bytes(
-        b.get(o..o + 8).ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u64".into()))?.try_into().unwrap(),
+        b.get(o..o + 8)
+            .ok_or_else(|| AssetError::InvalidFormat("RBF0 EOF u64".into()))?
+            .try_into()
+            .unwrap(),
     ))
 }
 fn i64_le(b: &[u8], o: usize) -> AssetResult<i64> {

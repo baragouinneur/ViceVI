@@ -8,7 +8,9 @@
 //! 3. ViceVI's synthetic marker block (`VICEVI_KEYMAT_V1`) when scanning our zero-copyright
 //!    synthetic PE64 test executables — strictly separated so real executables scan by shape.
 
-use crate::table_aes::{KeyBlob, TableSet, KEY_BLOB_SIZE, KEY_MAGIC_DECRYPT, KEY_MAGIC_ENCRYPT, TABLE_SET_SIZE};
+use crate::table_aes::{
+    KeyBlob, TableSet, KEY_BLOB_SIZE, KEY_MAGIC_DECRYPT, KEY_MAGIC_ENCRYPT, TABLE_SET_SIZE,
+};
 use crate::{CryptoError, CryptoResult, TOC_KEY_ALT, TOC_KEY_DEFAULT};
 use std::collections::HashMap;
 use std::fs;
@@ -64,15 +66,17 @@ fn parse_pe64(data: &[u8]) -> CryptoResult<PeLayout> {
     if data.len() < 0x40 || &data[0..2] != b"MZ" {
         return Err(CryptoError::PeScan("missing MZ DOS header".into()));
     }
-    let pe_off = rd32(data, 0x3C)
-        .ok_or_else(|| CryptoError::PeScan("truncated e_lfanew".into()))? as usize;
+    let pe_off =
+        rd32(data, 0x3C).ok_or_else(|| CryptoError::PeScan("truncated e_lfanew".into()))? as usize;
     if data.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
         return Err(CryptoError::PeScan("missing PE signature".into()));
     }
     let num_sections = rd16(data, pe_off + 6)
-        .ok_or_else(|| CryptoError::PeScan("truncated COFF header".into()))? as usize;
+        .ok_or_else(|| CryptoError::PeScan("truncated COFF header".into()))?
+        as usize;
     let opt_size = rd16(data, pe_off + 20)
-        .ok_or_else(|| CryptoError::PeScan("truncated optional header size".into()))? as usize;
+        .ok_or_else(|| CryptoError::PeScan("truncated optional header size".into()))?
+        as usize;
     let opt_off = pe_off + 24;
     let opt_magic = rd16(data, opt_off)
         .ok_or_else(|| CryptoError::PeScan("truncated optional header".into()))?;
@@ -351,8 +355,8 @@ fn parse_synthetic_manifest(buf: &[u8]) -> CryptoResult<DiscoveredKeyMaterial> {
     let encrypt_tables = Some(TableSet::from_bytes(enc_tables_slice)?);
     c += TABLE_SET_SIZE;
 
-    let num_ivs = rd32(buf, c)
-        .ok_or_else(|| CryptoError::PeScan("truncated iv count".into()))? as usize;
+    let num_ivs =
+        rd32(buf, c).ok_or_else(|| CryptoError::PeScan("truncated iv count".into()))? as usize;
     c += 4;
     let mut toc_ivs = HashMap::new();
     for _ in 0..num_ivs {
@@ -368,8 +372,8 @@ fn parse_synthetic_manifest(buf: &[u8]) -> CryptoResult<DiscoveredKeyMaterial> {
         c += 17;
     }
 
-    let num_dec = rd32(buf, c)
-        .ok_or_else(|| CryptoError::PeScan("truncated dec key count".into()))? as usize;
+    let num_dec =
+        rd32(buf, c).ok_or_else(|| CryptoError::PeScan("truncated dec key count".into()))? as usize;
     c += 4;
     let mut decrypt_keys = HashMap::new();
     for _ in 0..num_dec {
@@ -382,8 +386,8 @@ fn parse_synthetic_manifest(buf: &[u8]) -> CryptoResult<DiscoveredKeyMaterial> {
         c += 4 + KEY_BLOB_SIZE;
     }
 
-    let num_enc = rd32(buf, c)
-        .ok_or_else(|| CryptoError::PeScan("truncated enc key count".into()))? as usize;
+    let num_enc =
+        rd32(buf, c).ok_or_else(|| CryptoError::PeScan("truncated enc key count".into()))? as usize;
     c += 4;
     let mut encrypt_keys = HashMap::new();
     for _ in 0..num_enc {
@@ -396,8 +400,8 @@ fn parse_synthetic_manifest(buf: &[u8]) -> CryptoResult<DiscoveredKeyMaterial> {
         c += 4 + KEY_BLOB_SIZE;
     }
 
-    let num_rsa = rd32(buf, c)
-        .ok_or_else(|| CryptoError::PeScan("truncated rsa count".into()))? as usize;
+    let num_rsa =
+        rd32(buf, c).ok_or_else(|| CryptoError::PeScan("truncated rsa count".into()))? as usize;
     c += 4;
     let mut rsa_public_keys_der = HashMap::new();
     for _ in 0..num_rsa {

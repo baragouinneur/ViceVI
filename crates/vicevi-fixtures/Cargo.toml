@@ -23,3 +23,6 @@ tempfile.workspace = true
 tokio.workspace = true
 vicevi-index.workspace = true
 vicevi-mods.workspace = true
+
+[lints]
+workspace = true

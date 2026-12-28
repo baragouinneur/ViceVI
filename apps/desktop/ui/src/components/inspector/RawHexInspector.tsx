@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { AlertTriangle, ChevronLeft, ChevronRight, Copy, Check, Upload } from "lucide-react";
 import { pickFileDialog } from "../../api/dialogs";
+import { useI18n } from "../../i18n";
 import type { RawInspection } from "../../types/vicevi";
 import { formatBytes } from "../../utils/format";
 
@@ -15,6 +16,7 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
   onPageHex,
   onReplaceRawBin,
 }) => {
+  const { t, locale } = useI18n();
   const [copied, setCopied] = useState(false);
   const [replacing, setReplacing] = useState(false);
 
@@ -38,7 +40,7 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
 
   const handleReplace = async () => {
     if (!onReplaceRawBin) return;
-    const file = await pickFileDialog("Replace Raw Binary Payload (.bin)", [
+    const file = await pickFileDialog(t("raw.stageReplace"), [
       { name: "Binary / Raw Files", extensions: ["bin", "dat", "raw", "*"] },
     ]);
     if (!file) return;
@@ -61,7 +63,7 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
 
       <div className="kv-card">
         <div className="kv-row">
-          <span className="kv-key">Magic ASCII / Hex</span>
+          <span className="kv-key">{t("raw.magic")}</span>
           <span className="kv-val mono" style={{ fontSize: 11 }}>
             {info.magic_ascii || "—"} ({info.magic_hex.slice(0, 14)})
           </span>
@@ -81,7 +83,7 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
         </div>
         <div className="kv-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
-            <span className="kv-key">Shannon Entropy</span>
+            <span className="kv-key">{t("raw.entropy")}</span>
             <span className="mono tabular" style={{ color: entropyColor }}>
               {info.entropy_bits_per_byte.toFixed(2)} / 8.00 bits/B
             </span>
@@ -120,10 +122,10 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
           disabled={info.page_offset <= 0}
           onClick={() => onPageHex(Math.max(0, info.page_offset - info.page_len))}
         >
-          <ChevronLeft size={12} /> Prev
+          <ChevronLeft size={12} /> {t("common.prev")}
         </button>
         <span className="mono tabular" style={{ color: "var(--muted)" }}>
-          0x{info.page_offset.toString(16)} / {formatBytes(info.total_size)}
+          0x{info.page_offset.toString(16)} / {formatBytes(info.total_size, locale)}
         </span>
         <button
           type="button"
@@ -131,14 +133,14 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
           disabled={info.page_offset + info.page_len >= info.total_size}
           onClick={() => onPageHex(info.page_offset + info.page_len)}
         >
-          Next <ChevronRight size={12} />
+          {t("common.next")} <ChevronRight size={12} />
         </button>
       </div>
 
       {onReplaceRawBin && (
         <div className="dropzone-hint">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Stage raw binary replacement</span>
+            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{t("raw.stageReplace")}</span>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -146,7 +148,7 @@ export const RawHexInspector: React.FC<RawHexInspectorProps> = ({
               onClick={handleReplace}
             >
               <Upload size={12} />
-              <span>{replacing ? "Staging…" : "Replace .bin"}</span>
+              <span>{replacing ? t("tex.staging") : t("raw.replaceBin")}</span>
             </button>
           </div>
         </div>

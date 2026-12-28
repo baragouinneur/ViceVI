@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Edit3, Lock } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { computeLineDiff } from "../../utils/format";
+
+const PREVIEW_LINE_LIMIT = 200;
 
 interface TextMetadataInspectorProps {
   language: string;
@@ -52,18 +55,23 @@ export const TextMetadataInspector: React.FC<TextMetadataInspectorProps> = ({
   warnings,
   onStageEdit,
 }) => {
+  const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(content);
   const [busy, setBusy] = useState(false);
+  const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
     setDraft(content);
     setEditing(false);
+    setShowAll(false);
   }, [content]);
 
   const lines = useMemo(() => content.split(/\r?\n/), [content]);
   const diff = useMemo(() => computeLineDiff(content, draft), [content, draft]);
   const canEdit = editable && editMode;
+  const isTruncated = lines.length > PREVIEW_LINE_LIMIT;
+  const displayedLines = showAll ? lines : lines.slice(0, PREVIEW_LINE_LIMIT);
 
   const handleStage = async () => {
     setBusy(true);
@@ -81,7 +89,7 @@ export const TextMetadataInspector: React.FC<TextMetadataInspectorProps> = ({
         <div className="alert-banner alert-amber" style={{ padding: "8px 10px", fontSize: 11.5 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
             <Lock size={13} color="var(--amber)" style={{ flexShrink: 0 }} />
-            <span>{warnings?.[0] ?? "Read-only metadata view."}</span>
+            <span>{warnings?.[0] ?? t("text.readOnly")}</span>
           </div>
         </div>
       )}
@@ -90,19 +98,19 @@ export const TextMetadataInspector: React.FC<TextMetadataInspectorProps> = ({
         <div className="alert-banner alert-amber" style={{ padding: "7px 10px", fontSize: 11.5 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
             <AlertTriangle size={13} color="var(--amber)" style={{ flexShrink: 0 }} />
-            <span>Enable Edit Mode to stage sandbox edits.</span>
+            <span>{t("text.enableEdit")}</span>
           </div>
         </div>
       )}
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <span className="pill pill-neutral pill-mono">
-          {language.toUpperCase()} · {lines.length} lines
+          {language.toUpperCase()} · {lines.length} {t("text.lines")}
         </span>
 
         {canEdit && !editing && (
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(true)}>
-            <Edit3 size={12} /> Edit in Sandbox
+            <Edit3 size={12} /> {t("text.editInSandbox")}
           </button>
         )}
         {editing && (
@@ -131,7 +139,7 @@ export const TextMetadataInspector: React.FC<TextMetadataInspectorProps> = ({
                 setEditing(false);
               }}
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -139,19 +147,37 @@ export const TextMetadataInspector: React.FC<TextMetadataInspectorProps> = ({
               disabled={busy || draft === content}
               onClick={handleStage}
             >
-              <Check size={12} /> Stage Change
+              <Check size={12} /> {t("text.stageChange")}
             </button>
           </div>
         </>
       ) : (
-        <div className="code-box">
-          {lines.slice(0, 200).map((line, idx) => (
-            <div key={idx} className="code-line">
-              <span className="code-ln">{idx + 1}</span>
-              <span>{renderHighlightedLine(line, language)}</span>
+        <>
+          <div className="code-box">
+            {displayedLines.map((line, idx) => (
+              <div key={idx} className="code-line">
+                <span className="code-ln">{idx + 1}</span>
+                <span>{renderHighlightedLine(line, language)}</span>
+              </div>
+            ))}
+          </div>
+          {isTruncated && (
+            <div className="alert-banner alert-amber" style={{ padding: "6px 10px", fontSize: 11 }}>
+              <span>
+                {showAll
+                  ? `${lines.length} ${t("text.lines")}`
+                  : `${t("text.truncatedNotice")} ${lines.length}`}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowAll((v) => !v)}
+              >
+                {showAll ? t("text.collapse") : t("text.showAll")}
+              </button>
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   );

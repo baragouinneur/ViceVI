@@ -44,6 +44,9 @@ interface MenuBarProps {
   onToggleViewMode: () => void;
   onToggleRightPane: () => void;
   onRefreshIndex: () => void;
+  onImportHashDict?: () => void;
+  onVerifyArchiveIntegrity?: () => void;
+  onVerifyPreFlight?: () => void;
   onOpenShortcuts: () => void;
   onCheckForUpdates: () => void;
   onOpenAbout: () => void;
@@ -74,6 +77,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onToggleViewMode,
   onToggleRightPane,
   onRefreshIndex,
+  onImportHashDict,
+  onVerifyArchiveIntegrity,
+  onVerifyPreFlight,
   onOpenShortcuts,
   onCheckForUpdates,
   onOpenAbout,
@@ -181,11 +187,20 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       },
     ],
     Tools: [
-      { label: t("menu.importHashDict"), onClick: onOpenSettings },
+      {
+        label: t("menu.importHashDict"),
+        disabled: !hasProfile,
+        onClick: onImportHashDict ?? onOpenSettings,
+      },
+      {
+        label: t("menu.verifyArchiveIntegrity"),
+        disabled: !hasProfile,
+        onClick: onVerifyArchiveIntegrity,
+      },
       {
         label: t("menu.verifyPreFlight"),
         disabled: !hasProfile,
-        onClick: () => onChangeView("mods"),
+        onClick: onVerifyPreFlight ?? (() => onChangeView("mods")),
       },
       {
         label: t("menu.refreshReindex"),
@@ -196,7 +211,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       { label: t("menu.settings"), shortcut: "Ctrl+,", onClick: onOpenSettings },
     ],
     Help: [
-      { label: t("menu.shortcutsHint"), onClick: onOpenShortcuts },
+      { label: t("menu.shortcuts"), onClick: onOpenShortcuts },
       { label: t("menu.checkUpdates"), onClick: onCheckForUpdates },
       ...(pendingUpdate && onApplyPendingUpdate
         ? [
@@ -212,14 +227,14 @@ export const MenuBar: React.FC<MenuBarProps> = ({
           ]
         : []),
       { separator: true },
-      { label: t("menu.about"), onClick: onOpenAbout },
+      { label: `${t("menu.about")} v${__APP_VERSION__}`, onClick: onOpenAbout },
     ],
   };
 
   const keys: MenuKey[] = ["File", "Edit", "View", "Tools", "Help"];
 
   return (
-    <div className="desktop-menubar" ref={barRef} role="menubar" aria-label="Application menu">
+    <div className="desktop-menubar" ref={barRef} role="menubar" aria-label={t("menu.ariaMenu")}>
       <div className="menubar-items">
         {keys.map((key) => {
           const isOpen = openMenu === key;

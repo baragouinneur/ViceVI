@@ -28,12 +28,12 @@ pub struct DdsImage {
 /// `block_dim == 4` for BCn block-compressed formats, `1` for uncompressed pixel formats.
 pub fn dxgi_block_info(dxgi: u32) -> Option<(u32, usize)> {
     match dxgi {
-        70..=72 | 79..=81 => Some((4, 8)),  // BC1, BC4
-        73..=78 | 82..=84 | 94..=99 => Some((4, 16)), // BC2, BC3, BC5, BC6H, BC7
-        10 => Some((1, 8)),                 // R16G16B16A16_FLOAT
+        70..=72 | 79..=81 => Some((4, 8)),                // BC1, BC4
+        73..=78 | 82..=84 | 94..=99 => Some((4, 16)),     // BC2, BC3, BC5, BC6H, BC7
+        10 => Some((1, 8)),                               // R16G16B16A16_FLOAT
         24 | 27..=32 | 34 | 41 | 87..=93 => Some((1, 4)), // R10G10B10A2, R8G8B8A8, R16G16F, R32F, B8G8R8A8
-        49 | 53..=57 => Some((1, 2)),       // R8G8, R16
-        61 | 65 => Some((1, 1)),            // R8, A8
+        49 | 53..=57 => Some((1, 2)),                     // R8G8, R16
+        61 | 65 => Some((1, 1)),                          // R8, A8
         _ => None,
     }
 }
@@ -156,7 +156,10 @@ pub fn gfx10_mip_chain(
     let px = |i: u32| ((w >> i).max(1), (h >> i).max(1));
     let el = |i: u32| {
         let (lw, lh) = px(i);
-        (lw.div_ceil(block_dim) as usize, lh.div_ceil(block_dim) as usize)
+        (
+            lw.div_ceil(block_dim) as usize,
+            lh.div_ceil(block_dim) as usize,
+        )
     };
 
     // Determine tail start level (single-level textures still live in the tail only if flagged in stores).
@@ -239,7 +242,12 @@ pub fn gfx10_mip_chain(
 }
 
 /// Detile one Gfx10 mip level into tightly packed row-major elements.
-pub fn detile_level(tiled: &[u8], place: &MipPlacement, dxgi: u32, is_64k: bool) -> AssetResult<Vec<u8>> {
+pub fn detile_level(
+    tiled: &[u8],
+    place: &MipPlacement,
+    dxgi: u32,
+    is_64k: bool,
+) -> AssetResult<Vec<u8>> {
     let (block_dim, elem_bytes) = dxgi_block_info(dxgi)
         .ok_or_else(|| AssetError::Unverified(format!("unsupported DXGI {dxgi}")))?;
     let pattern = gfx10_pattern(elem_bytes, is_64k)?;
@@ -276,7 +284,13 @@ pub fn detile_level(tiled: &[u8], place: &MipPlacement, dxgi: u32, is_64k: bool)
 }
 
 /// Retile row-major elements back into a Gfx10 tiled buffer (preserving untouched tail regions in `dst`).
-pub fn retile_level(linear: &[u8], dst_tiled: &mut [u8], place: &MipPlacement, dxgi: u32, is_64k: bool) -> AssetResult<()> {
+pub fn retile_level(
+    linear: &[u8],
+    dst_tiled: &mut [u8],
+    place: &MipPlacement,
+    dxgi: u32,
+    is_64k: bool,
+) -> AssetResult<()> {
     let (block_dim, elem_bytes) = dxgi_block_info(dxgi)
         .ok_or_else(|| AssetError::Unverified(format!("unsupported DXGI {dxgi}")))?;
     let pattern = gfx10_pattern(elem_bytes, is_64k)?;
@@ -286,10 +300,14 @@ pub fn retile_level(linear: &[u8], dst_tiled: &mut [u8], place: &MipPlacement, d
     let ew = place.w.div_ceil(block_dim) as usize;
     let eh = place.h.div_ceil(block_dim) as usize;
     if linear.len() != ew * eh * elem_bytes {
-        return Err(AssetError::InvalidFormat("linear mip buffer length mismatch".into()));
+        return Err(AssetError::InvalidFormat(
+            "linear mip buffer length mismatch".into(),
+        ));
     }
     if dst_tiled.len() != total_elems * elem_bytes {
-        return Err(AssetError::InvalidFormat("destination tiled buffer length mismatch".into()));
+        return Err(AssetError::InvalidFormat(
+            "destination tiled buffer length mismatch".into(),
+        ));
     }
 
     let tpr = (place.pw_el / tw).max(1);
@@ -309,7 +327,15 @@ pub fn retile_level(linear: &[u8], dst_tiled: &mut [u8], place: &MipPlacement, d
 
 /// Decode linear DXGI blocks/pixels into 8-bit RGBA.
 pub fn decode_blocks_to_rgba(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<Vec<u8>> {
-    let npx = (w as usize) * (h as usize);
+    const MAX_TEX_DIM: u32 = 16384;
+    if w == 0 || h == 0 || w > MAX_TEX_DIM || h > MAX_TEX_DIM {
+        return Err(AssetError::InvalidFormat(format!(
+            "texture dimensions {w}x{h} outside allowed range (1..={MAX_TEX_DIM})"
+        )));
+    }
+    let npx = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| AssetError::InvalidFormat("texture pixel count overflow".into()))?;
     let mut argb_u32 = vec![0u32; npx];
     match dxgi {
         70..=72 => {
@@ -483,7 +509,9 @@ pub fn decode_png_rgba(bytes: &[u8]) -> AssetResult<(Vec<u8>, u32, u32)> {
         }
     };
     if rgba.len() != rgba_len {
-        return Err(AssetError::InvalidFormat("decoded PNG byte length mismatch".into()));
+        return Err(AssetError::InvalidFormat(
+            "decoded PNG byte length mismatch".into(),
+        ));
     }
     Ok((rgba, w, h))
 }
@@ -557,7 +585,9 @@ pub fn encode_png_channel(rgba: &[u8], w: u32, h: u32, view: ChannelView) -> Ass
 pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<Vec<u8>> {
     let npx = (w as usize) * (h as usize);
     if rgba.len() != npx * 4 {
-        return Err(AssetError::InvalidFormat("RGBA buffer length mismatch".into()));
+        return Err(AssetError::InvalidFormat(
+            "RGBA buffer length mismatch".into(),
+        ));
     }
     match dxgi {
         27..=32 => Ok(rgba.to_vec()),
@@ -613,11 +643,28 @@ fn encode_bc1_block(pixels: &[[u8; 4]; 16]) -> [u8; 8] {
         [
             p0,
             p1,
-            [(2 * p0[0] + p1[0]) / 3, (2 * p0[1] + p1[1]) / 3, (2 * p0[2] + p1[2]) / 3],
-            [(p0[0] + 2 * p1[0]) / 3, (p0[1] + 2 * p1[1]) / 3, (p0[2] + 2 * p1[2]) / 3],
+            [
+                (2 * p0[0] + p1[0]) / 3,
+                (2 * p0[1] + p1[1]) / 3,
+                (2 * p0[2] + p1[2]) / 3,
+            ],
+            [
+                (p0[0] + 2 * p1[0]) / 3,
+                (p0[1] + 2 * p1[1]) / 3,
+                (p0[2] + 2 * p1[2]) / 3,
+            ],
         ]
     } else {
-        [p0, p1, [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2], [0, 0, 0]]
+        [
+            p0,
+            p1,
+            [
+                (p0[0] + p1[0]) / 2,
+                (p0[1] + p1[1]) / 2,
+                (p0[2] + p1[2]) / 2,
+            ],
+            [0, 0, 0],
+        ]
     };
 
     let mut idx_bits = 0u32;
@@ -724,7 +771,9 @@ fn encode_bc3(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
 /// Write a DX10-header DDS file carrying all supplied mip levels (largest first).
 pub fn encode_dds_dx10(levels: &[Vec<u8>], w: u32, h: u32, dxgi: u32) -> AssetResult<Vec<u8>> {
     if levels.is_empty() {
-        return Err(AssetError::InvalidFormat("DDS requires at least 1 mip level".into()));
+        return Err(AssetError::InvalidFormat(
+            "DDS requires at least 1 mip level".into(),
+        ));
     }
     let mut out = Vec::with_capacity(148 + levels.iter().map(Vec::len).sum::<usize>());
     let put = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
@@ -772,11 +821,23 @@ pub fn parse_dds(bytes: &[u8]) -> AssetResult<DdsImage> {
     let u32le = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
     let h = u32le(12);
     let w = u32le(16);
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(AssetError::InvalidFormat(format!(
+            "DDS dimensions {w}x{h} outside allowed range"
+        )));
+    }
     let mips = u32le(28).max(1);
+    if mips > 16 {
+        return Err(AssetError::InvalidFormat(format!(
+            "DDS mip count {mips} exceeds maximum (16)"
+        )));
+    }
     let fourcc = &bytes[84..88];
     let (dxgi, mut cursor) = if fourcc == b"DX10" {
         if bytes.len() < 148 {
-            return Err(AssetError::InvalidFormat("truncated DX10 DDS header".into()));
+            return Err(AssetError::InvalidFormat(
+                "truncated DX10 DDS header".into(),
+            ));
         }
         (u32le(128), 148usize)
     } else if fourcc == b"DXT1" {
@@ -795,7 +856,10 @@ pub fn parse_dds(bytes: &[u8]) -> AssetResult<DdsImage> {
     for i in 0..mips {
         let lw = (w >> i).max(1);
         let lh = (h >> i).max(1);
-        let len = (lw.div_ceil(block_dim) as usize) * (lh.div_ceil(block_dim) as usize) * elem_bytes;
+        let len = (lw.div_ceil(block_dim) as usize)
+            .checked_mul(lh.div_ceil(block_dim) as usize)
+            .and_then(|v| v.checked_mul(elem_bytes))
+            .ok_or_else(|| AssetError::InvalidFormat("DDS mip size overflow".into()))?;
         let end = cursor
             .checked_add(len)
             .ok_or_else(|| AssetError::InvalidFormat("DDS mip overflow".into()))?;
@@ -815,9 +879,16 @@ pub fn parse_dds(bytes: &[u8]) -> AssetResult<DdsImage> {
 }
 
 pub(crate) fn decompress_zlib_exact(src: &[u8], expected: usize) -> AssetResult<Vec<u8>> {
-    let mut dec = ZlibDecoder::new(src);
-    let mut out = Vec::with_capacity(expected);
-    dec.read_to_end(&mut out)
+    const MAX_ZLIB_BYTES: usize = 256 * 1024 * 1024;
+    if expected > MAX_ZLIB_BYTES {
+        return Err(AssetError::Codec(format!(
+            "zlib expected size {expected} exceeds safety limit ({MAX_ZLIB_BYTES})"
+        )));
+    }
+    let dec = ZlibDecoder::new(src);
+    let mut out = Vec::with_capacity(expected.min(16 * 1024 * 1024));
+    dec.take((expected as u64).saturating_add(1))
+        .read_to_end(&mut out)
         .map_err(|e| AssetError::Codec(format!("zlib inflate error: {e}")))?;
     if out.len() != expected {
         return Err(AssetError::Codec(format!(
@@ -849,5 +920,18 @@ mod tests {
         assert_eq!(resized.len(), 8 * 8 * 4);
         assert_eq!(resized[0..4], rgba[0..4]);
         assert_eq!(resized[(8 * 8 - 1) * 4..], rgba[(4 * 4 - 1) * 4..]);
+    }
+
+    #[test]
+    fn decompress_zlib_exact_rejects_bomb_and_excess_dims() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 64 * 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(decompress_zlib_exact(&compressed, 1024).is_err());
+        assert!(decode_blocks_to_rgba(&[], 0, 16, 28).is_err());
+        assert!(decode_blocks_to_rgba(&[], 32768, 32768, 28).is_err());
     }
 }

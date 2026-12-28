@@ -2,12 +2,31 @@
 //! resource memory block simulation, chunk round-trip encoding, and optional deep decode.
 
 use crate::chunks::{resource_memory_blocks, RESOURCE_LEAD_BYTES};
-use crate::hash::entry_stored_digest;
+use crate::hash::DigestHasher;
 use crate::header::HEADER_SIZE;
 use crate::read::Archive;
-use crate::toc::StorageForm;
+use crate::toc::{Entry, StorageForm};
+use crate::RpfResult;
 use serde::{Deserialize, Serialize};
 use vicevi_crypto::{verify_rsa2048_double_sha256, KeyProvider};
+
+const DIGEST_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Stream an entry's raw stored bytes through `DigestHasher` in 64 KiB chunks (O(1) RAM).
+pub fn compute_entry_stored_digest_streaming(archive: &Archive, entry: &Entry) -> RpfResult<u64> {
+    let mut hasher = DigestHasher::new();
+    let mut buf = vec![0u8; DIGEST_STREAM_CHUNK_BYTES];
+    let mut rem = entry.location.stored_size;
+    let mut off = entry.location.offset;
+    while rem > 0 {
+        let take = rem.min(DIGEST_STREAM_CHUNK_BYTES as u64) as usize;
+        archive.source.read_exact_at(off, &mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        off = off.saturating_add(take as u64);
+        rem -= take as u64;
+    }
+    Ok(hasher.finish())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyIssue {
@@ -43,7 +62,9 @@ pub fn verify_resource_placement(
 ) -> Result<(), String> {
     let blocks = resource_memory_blocks(virtual_word, physical_word);
     if blocks.is_empty() {
-        return Err(format!("entry {entry_index}: resource has zero memory blocks"));
+        return Err(format!(
+            "entry {entry_index}: resource has zero memory blocks"
+        ));
     }
     let mut b_idx = 0usize;
     let mut b_pos = 0u64;
@@ -76,11 +97,7 @@ pub fn verify_resource_placement(
 }
 
 /// Verify an open archive and optionally recurse into nested archives and decompress payloads.
-pub fn verify_archive(
-    archive: &Archive,
-    keys: &dyn KeyProvider,
-    deep: bool,
-) -> VerifyReport {
+pub fn verify_archive(archive: &Archive, keys: &dyn KeyProvider, deep: bool) -> VerifyReport {
     let mut issues = Vec::new();
     let header = archive.header();
     let toc = &archive.toc;
@@ -129,7 +146,7 @@ pub fn verify_archive(
         "unsigned".to_string()
     };
 
-    // 2. Unknown columns warning (blocks unsafe rebuilds later).
+    // 2. Unknown / unpreserved columns & Section B chunk warnings (blocks unsafe rebuilds later).
     let unknown_columns: Vec<String> = toc
         .unknown_columns
         .iter()
@@ -145,6 +162,46 @@ pub fn verify_archive(
             ),
         });
     }
+    if toc.has_array_columns {
+        issues.push(VerifyIssue {
+            severity: "warning".into(),
+            scope: "toc".into(),
+            message: "archive contains out-of-line array TOC columns; rebuilds will be refused"
+                .into(),
+        });
+    }
+    if toc.has_extra_inline_columns {
+        issues.push(VerifyIssue {
+            severity: "warning".into(),
+            scope: "toc".into(),
+            message: "archive contains extra inline TOC columns; rebuilds will be refused".into(),
+        });
+    }
+    if toc.has_group_tag_column {
+        issues.push(VerifyIssue {
+            severity: "warning".into(),
+            scope: "toc".into(),
+            message: "archive contains group_tag TOC column; rebuilds will be refused".into(),
+        });
+    }
+    if !toc.unpreserved_section_b_chunks.is_empty() {
+        issues.push(VerifyIssue {
+            severity: "warning".into(),
+            scope: "toc".into(),
+            message: format!(
+                "archive contains unpreserved Section B chunk(s) {:?}; rebuilds will be refused",
+                toc.unpreserved_section_b_chunks
+            ),
+        });
+    }
+    if toc.has_cipher_column {
+        issues.push(VerifyIssue {
+            severity: "warning".into(),
+            scope: "toc".into(),
+            message: "archive contains CTR-encrypted file cipher column; rebuilds will be refused"
+                .into(),
+        });
+    }
 
     // 3. Per-entry checks: bounds, 4 KiB placement, chunk round-trip, resource map, digest & deep read.
     let mut nested_count = 0usize;
@@ -152,7 +209,10 @@ pub fn verify_archive(
 
     for entry in archive.entries() {
         let scope = format!("entry[{}/0x{:016x}]", entry.index, entry.name64);
-        let end = entry.location.offset.saturating_add(entry.location.stored_size);
+        let end = entry
+            .location
+            .offset
+            .saturating_add(entry.location.stored_size);
         if entry.location.offset < header.front_size as u64 {
             issues.push(VerifyIssue {
                 severity: "error".into(),
@@ -167,7 +227,10 @@ pub fn verify_archive(
             issues.push(VerifyIssue {
                 severity: "error".into(),
                 scope: scope.clone(),
-                message: format!("entry extent [{}, {}) exceeds file length {}", entry.location.offset, end, file_len),
+                message: format!(
+                    "entry extent [{}, {}) exceeds file length {}",
+                    entry.location.offset, end, file_len
+                ),
             });
             continue;
         }
@@ -206,7 +269,9 @@ pub fn verify_archive(
                     message: "resource stored size < 16 lead bytes".into(),
                 });
             }
-            if let (Some(vw), Some(pw)) = (entry.location.virtual_word, entry.location.physical_word) {
+            if let (Some(vw), Some(pw)) =
+                (entry.location.virtual_word, entry.location.physical_word)
+            {
                 if let Err(msg) = verify_resource_placement(entry.index, vw, pw, &entry.chunks) {
                     issues.push(VerifyIssue {
                         severity: "error".into(),
@@ -218,7 +283,8 @@ pub fn verify_archive(
         }
 
         // Nested archive recursion.
-        if entry.is_nested_rpf() {
+        let is_nested = entry.is_nested_rpf();
+        if is_nested {
             nested_count += 1;
             match archive.open_nested(entry, keys) {
                 Ok(nested) => {
@@ -241,9 +307,8 @@ pub fn verify_archive(
 
         if deep {
             if let Some(expected_digest) = entry.digest {
-                match archive.read_raw_stored(entry) {
-                    Ok(raw) => {
-                        let actual = entry_stored_digest(&raw);
+                match compute_entry_stored_digest_streaming(archive, entry) {
+                    Ok(actual) => {
                         if actual != expected_digest {
                             issues.push(VerifyIssue {
                                 severity: "error".into(),
@@ -263,12 +328,15 @@ pub fn verify_archive(
                     }
                 }
             }
-            if let Err(e) = archive.read_entry(entry, keys) {
-                issues.push(VerifyIssue {
-                    severity: "error".into(),
-                    scope: scope.clone(),
-                    message: format!("deep decode failed: {e}"),
-                });
+            // Nested RPFs are already recursively verified zero-copy above; avoid buffering them into RAM.
+            if !is_nested {
+                if let Err(e) = archive.read_entry(entry, keys) {
+                    issues.push(VerifyIssue {
+                        severity: "error".into(),
+                        scope: scope.clone(),
+                        message: format!("deep decode failed: {e}"),
+                    });
+                }
             }
         }
     }

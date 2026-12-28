@@ -4535,7 +4535,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vicevi-assets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "fast-bcpack",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-crypto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "directories",
@@ -4594,7 +4594,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "jiff",
@@ -4620,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-fixtures"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "rand",
@@ -4640,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "hex",
@@ -4649,6 +4649,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
@@ -4661,10 +4662,11 @@ dependencies = [
 
 [[package]]
 name = "vicevi-mods"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "jiff",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "sha2",
@@ -4680,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-names"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "serde",
@@ -4692,7 +4694,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-rpf9"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hex",

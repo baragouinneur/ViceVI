@@ -31,7 +31,6 @@ function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
   const m = a.length;
   const n = b.length;
 
-  // Bounded LCS for crisp, responsive diffing up to 1500 lines; fallback linear diff for huge files.
   if (m * n > 1_200_000) {
     const out: DiffLine[] = [];
     const maxLen = Math.max(m, n);
@@ -90,15 +89,13 @@ function previewToText(preview: AssetPreview | null): string | null {
   if (!preview) return null;
   if (preview.payload.type === "text") return preview.payload.content;
   if (preview.payload.type === "text_table") {
-    return preview.payload.entries
-      .map((e) => `${e.hash_hex} = ${e.text}`)
-      .join("\n");
+    return preview.payload.entries.map((e) => `${e.hash_hex} = ${e.text}`).join("\n");
   }
   return null;
 }
 
 export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, target, onClose }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [originalPreview, setOriginalPreview] = useState<AssetPreview | null>(null);
@@ -209,23 +206,33 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
     setSliderPct(Math.max(2, Math.min(98, Math.round(pct))));
   };
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (draggingRef.current) updateSliderFromClientX(e.clientX);
-    };
-    const onUp = () => {
-      draggingRef.current = false;
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, []);
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 10 : 5;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      setSliderPct((v) => Math.max(2, v - step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      setSliderPct((v) => Math.min(98, v + step));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setSliderPct(2);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setSliderPct(98);
+    }
+  };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={t("diff.title")}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("diff.title")}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="modal-card modal-wide" style={{ maxWidth: 980 }}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -260,7 +267,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
 
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {textDiff && (
-              <div className="segmented" role="group" aria-label="Text diff mode">
+              <div className="segmented" role="group" aria-label={t("diff.title")}>
                 <button
                   type="button"
                   className={`segmented-btn ${textMode === "split" ? "active" : ""}`}
@@ -280,7 +287,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
               </div>
             )}
             {isTextureDiff && (
-              <div className="segmented" role="group" aria-label="Texture diff mode">
+              <div className="segmented" role="group" aria-label={t("diff.slider")}>
                 <button
                   type="button"
                   className={`segmented-btn ${texMode === "slider" ? "active" : ""}`}
@@ -394,15 +401,33 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                   <div
                     ref={sliderBoxRef}
                     className="diff-tex-slider preview-checker"
-                    onMouseDown={(e) => {
+                    role="slider"
+                    tabIndex={0}
+                    aria-label={t("diff.sliderAria")}
+                    aria-valuemin={2}
+                    aria-valuemax={98}
+                    aria-valuenow={sliderPct}
+                    onKeyDown={handleSliderKeyDown}
+                    onPointerDown={(e) => {
                       draggingRef.current = true;
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
                       updateSliderFromClientX(e.clientX);
+                    }}
+                    onPointerMove={(e) => {
+                      if (draggingRef.current) updateSliderFromClientX(e.clientX);
+                    }}
+                    onPointerUp={(e) => {
+                      draggingRef.current = false;
+                      e.currentTarget.releasePointerCapture?.(e.pointerId);
+                    }}
+                    onPointerCancel={() => {
+                      draggingRef.current = false;
                     }}
                   >
                     {stagedTex.png_base64 && (
                       <img
                         src={`data:image/png;base64,${stagedTex.png_base64}`}
-                        alt="Staged texture"
+                        alt={t("diff.staged")}
                         className="diff-tex-img"
                         draggable={false}
                       />
@@ -414,7 +439,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                       >
                         <img
                           src={`data:image/png;base64,${origTex.png_base64}`}
-                          alt="Original texture"
+                          alt={t("diff.original")}
                           className="diff-tex-img"
                           draggable={false}
                         />
@@ -442,7 +467,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                       {origTex.png_base64 && (
                         <img
                           src={`data:image/png;base64,${origTex.png_base64}`}
-                          alt="Original texture"
+                          alt={t("diff.original")}
                           style={{ maxWidth: "100%", maxHeight: 340, objectFit: "contain" }}
                         />
                       )}
@@ -457,7 +482,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                       {stagedTex.png_base64 && (
                         <img
                           src={`data:image/png;base64,${stagedTex.png_base64}`}
-                          alt="Staged texture"
+                          alt={t("diff.staged")}
                           style={{ maxWidth: "100%", maxHeight: 340, objectFit: "contain" }}
                         />
                       )}
@@ -484,8 +509,8 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                   {originalPreview?.payload.type === "raw" && (
                     <>
                       <div className="kv-row">
-                        <span className="kv-key">Size</span>
-                        <span className="kv-val mono">{formatBytes(originalPreview.payload.info.total_size)}</span>
+                        <span className="kv-key">{t("diff.size")}</span>
+                        <span className="kv-val mono">{formatBytes(originalPreview.payload.info.total_size, locale)}</span>
                       </div>
                       <div className="kv-row">
                         <span className="kv-key">SHA-256</span>
@@ -502,8 +527,8 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                   {stagedPreview?.payload.type === "raw" && (
                     <>
                       <div className="kv-row">
-                        <span className="kv-key">Size</span>
-                        <span className="kv-val mono">{formatBytes(stagedPreview.payload.info.total_size)}</span>
+                        <span className="kv-key">{t("diff.size")}</span>
+                        <span className="kv-val mono">{formatBytes(stagedPreview.payload.info.total_size, locale)}</span>
                       </div>
                       <div className="kv-row">
                         <span className="kv-key">SHA-256</span>

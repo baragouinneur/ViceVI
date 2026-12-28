@@ -15,9 +15,7 @@ use vicevi_index::{
     run_index, search_entries, IndexConfig, IndexDb, IndexHandle, IndexState, NoopProgressSink,
     ProfileStatus, ProfileStore, SearchQuery,
 };
-use vicevi_mods::{
-    sha256_hex, EditWorkspace, ModManager, ModManifest, ModMeta, ModPatch, PatchOp,
-};
+use vicevi_mods::{sha256_hex, EditWorkspace, ModManager, ModManifest, ModMeta, ModPatch, PatchOp};
 use vicevi_names::NameRegistry;
 use vicevi_rpf9::{name64, verify_archive, Archive};
 
@@ -39,14 +37,22 @@ async fn full_end_to_end_pipeline() {
     for rel in &fx.archives {
         let arch = Archive::open_file(&game_dir.join(rel), keys.as_ref()).expect("open failed");
         let rep = verify_archive(&arch, keys.as_ref(), true);
-        assert_eq!(rep.signature_status, "valid", "{rel} signature should be valid");
+        assert_eq!(
+            rep.signature_status, "valid",
+            "{rel} signature should be valid"
+        );
         assert!(rep.is_ok(), "{rel} verify issues: {:?}", rep.issues);
     }
 
     // 3. Verify asset decoders on every synthetic archive.
     let data_arch = Archive::open_file(&game_dir.join("data.rpf"), keys.as_ref()).unwrap();
     let psin_raw = data_arch
-        .read_entry(data_arch.find_entry_by_name64(name64("meta/demo_config")).unwrap(), keys.as_ref())
+        .read_entry(
+            data_arch
+                .find_entry_by_name64(name64("meta/demo_config"))
+                .unwrap(),
+            keys.as_ref(),
+        )
         .unwrap();
     let psin = PsinContainer::parse(&psin_raw).unwrap();
     assert_eq!(psin.nodes.len(), 1);
@@ -54,20 +60,32 @@ async fn full_end_to_end_pipeline() {
     assert!(psin.to_xml(None).contains("42.5"));
 
     let rbf_raw = data_arch
-        .read_entry(data_arch.find_entry_by_name64(name64("meta/ui_config")).unwrap(), keys.as_ref())
+        .read_entry(
+            data_arch
+                .find_entry_by_name64(name64("meta/ui_config"))
+                .unwrap(),
+            keys.as_ref(),
+        )
         .unwrap();
     let rbf_xml = rbf0_to_xml(&rbf_raw).unwrap();
     assert!(rbf_xml.contains("ViceVI Demo"));
 
     let gxt_raw = data_arch
-        .read_entry(data_arch.find_entry_by_name64(name64("lang/american_demo")).unwrap(), keys.as_ref())
+        .read_entry(
+            data_arch
+                .find_entry_by_name64(name64("lang/american_demo"))
+                .unwrap(),
+            keys.as_ref(),
+        )
         .unwrap();
     let gxt = TextTable::parse(&gxt_raw).unwrap();
     assert_eq!(gxt.entries.len(), 2);
     assert!(gxt.entries.iter().any(|e| e.text == "Welcome to ViceVI!"));
 
     let tex_arch = Archive::open_file(&game_dir.join("textures.rpf"), keys.as_ref()).unwrap();
-    let ztd_entry = tex_arch.find_entry_by_name64(name64("textures/demo_checker")).unwrap();
+    let ztd_entry = tex_arch
+        .find_entry_by_name64(name64("textures/demo_checker"))
+        .unwrap();
     let ztd_raw = tex_arch.read_entry(ztd_entry, keys.as_ref()).unwrap();
     let v_sz = (ztd_entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
     let ztd = ZtdDictionary::parse(&ztd_raw, v_sz).unwrap();
@@ -83,7 +101,9 @@ async fn full_end_to_end_pipeline() {
     assert_eq!(ttpf_rgba, rgba);
 
     let mod_arch = Archive::open_file(&game_dir.join("models.rpf"), keys.as_ref()).unwrap();
-    let zdr_entry = mod_arch.find_entry_by_name64(name64("models/demo_pyramid")).unwrap();
+    let zdr_entry = mod_arch
+        .find_entry_by_name64(name64("models/demo_pyramid"))
+        .unwrap();
     let zdr_raw = mod_arch.read_entry(zdr_entry, keys.as_ref()).unwrap();
     let zv = (zdr_entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
     let mesh = decode_drawable_or_dict(&zdr_raw, zv, false).unwrap();
@@ -94,7 +114,12 @@ async fn full_end_to_end_pipeline() {
 
     let aud_arch = Archive::open_file(&game_dir.join("audio.rpf"), keys.as_ref()).unwrap();
     let pcm_raw = aud_arch
-        .read_entry(aud_arch.find_entry_by_name64(name64("audio/demo_tone.awc")).unwrap(), keys.as_ref())
+        .read_entry(
+            aud_arch
+                .find_entry_by_name64(name64("audio/demo_tone.awc"))
+                .unwrap(),
+            keys.as_ref(),
+        )
         .unwrap();
     let awc = AwcContainer::parse(pcm_raw).unwrap();
     let (wav_bytes, ext) = awc.export_stream(0).unwrap();
@@ -102,7 +127,12 @@ async fn full_end_to_end_pipeline() {
     assert!(wav_bytes.starts_with(b"RIFF"));
 
     let opus_raw = aud_arch
-        .read_entry(aud_arch.find_entry_by_name64(name64("audio/demo_opus.awc")).unwrap(), keys.as_ref())
+        .read_entry(
+            aud_arch
+                .find_entry_by_name64(name64("audio/demo_opus.awc"))
+                .unwrap(),
+            keys.as_ref(),
+        )
         .unwrap();
     let awc_op = AwcContainer::parse(opus_raw).unwrap();
     let (ogg_bytes, op_ext) = awc_op.export_stream(0).unwrap();
@@ -111,8 +141,13 @@ async fn full_end_to_end_pipeline() {
 
     // 4. Profile management + SQLite async indexing + incremental skip + fuzzy search.
     let mut store = ProfileStore::load_from(data_dir.clone()).unwrap();
-    let profile = store.add_profile("demo".into(), game_dir.clone(), None).unwrap();
-    assert!(matches!(store.validate(&profile).status, ProfileStatus::Valid));
+    let profile = store
+        .add_profile("demo".into(), game_dir.clone(), None)
+        .unwrap();
+    assert!(matches!(
+        store.validate(&profile).status,
+        ProfileStatus::Valid
+    ));
 
     let mut names = NameRegistry::new();
     names.import_dictionary_file(&fx.dictionary_path).unwrap();
@@ -170,7 +205,9 @@ async fn full_end_to_end_pipeline() {
     let mut ws = EditWorkspace::open(&profile_dir).unwrap();
     ws.set_edit_mode(true).unwrap();
     let common_arch = Archive::open_file(&game_dir.join("common.rpf"), keys.as_ref()).unwrap();
-    let h_entry = common_arch.find_entry_by_name64(name64("data/handling.meta")).unwrap();
+    let h_entry = common_arch
+        .find_entry_by_name64(name64("data/handling.meta"))
+        .unwrap();
     let h_orig = common_arch.read_entry(h_entry, keys.as_ref()).unwrap();
     let h_sha = sha256_hex(&h_orig);
 
@@ -209,7 +246,7 @@ async fn full_end_to_end_pipeline() {
             description: "Faster demo car".into(),
             author: "tester".into(),
             target_archive: "common.rpf".into(),
-            },
+        },
         patch: vec![ModPatch {
             path: "data/handling.meta".into(),
             archive: None,
@@ -237,14 +274,20 @@ async fn full_end_to_end_pipeline() {
     assert_eq!(preflight.conflicts[0].resolution, "auto_merge_structural");
 
     // Safety refusal if targeting game_dir without confirmation.
-    assert!(mgr.deploy(&game_dir, &game_dir, keys.as_ref(), false).is_err());
+    assert!(mgr
+        .deploy(&game_dir, &game_dir, keys.as_ref(), false)
+        .is_err());
 
-    let receipt = mgr.deploy(&game_dir, &mods_out, keys.as_ref(), false).unwrap();
+    let receipt = mgr
+        .deploy(&game_dir, &mods_out, keys.as_ref(), false)
+        .unwrap();
     let patched_arch = Archive::open_file(&mods_out.join("common.rpf"), keys.as_ref()).unwrap();
     let patched_xml = String::from_utf8(
         patched_arch
             .read_entry(
-                patched_arch.find_entry_by_name64(name64("data/handling.meta")).unwrap(),
+                patched_arch
+                    .find_entry_by_name64(name64("data/handling.meta"))
+                    .unwrap(),
                 keys.as_ref(),
             )
             .unwrap(),
@@ -258,15 +301,23 @@ async fn full_end_to_end_pipeline() {
     assert!(orig_xml.contains("1450.000000"));
 
     // Rollback cleans deployed file.
+    drop(patched_arch);
     assert!(mgr.rollback(&receipt.id).unwrap());
     assert!(!mods_out.join("common.rpf").exists());
 
-    // Moved-directory detection.
+    // Moved-directory detection (release all open handles into game_dir for Windows).
+    drop((data_arch, tex_arch, ttpf, mod_arch, aud_arch, common_arch));
     let moved = tmp.path().join("moved_game");
     std::fs::rename(&game_dir, &moved).unwrap();
-    assert!(matches!(store.validate(&profile).status, ProfileStatus::MovedOrMissing));
+    assert!(matches!(
+        store.validate(&profile).status,
+        ProfileStatus::MovedOrMissing
+    ));
     let relinked = store.relink_profile(&profile.id, moved).unwrap();
-    assert!(matches!(store.validate(&relinked).status, ProfileStatus::Valid));
+    assert!(matches!(
+        store.validate(&relinked).status,
+        ProfileStatus::Valid
+    ));
 }
 
 #[test]
@@ -320,7 +371,10 @@ fn hostile_corrupt_archives_fail_cleanly_without_panicking() {
     // Also test corrupt PSIN / TTPF / AWC / ZTD / RBF0 fail without panicking.
     assert!(PsinContainer::parse(b"PSIN\xff\xff\xff\xff").is_err());
     assert!(TtpfStore::from_bytes(b"RDS5\x01\x00\x00\x00".to_vec()).is_err());
-    assert!(AwcContainer::parse(b"ADAT\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00".to_vec()).is_err());
+    assert!(
+        AwcContainer::parse(b"ADAT\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00".to_vec())
+            .is_err()
+    );
     assert!(ZtdDictionary::parse(&[0u8; 16], 16).is_err());
     assert!(rbf0_to_xml(b"RBF0\xff\xff").is_err());
 }

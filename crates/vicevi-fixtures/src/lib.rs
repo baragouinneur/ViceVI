@@ -25,8 +25,8 @@ use vicevi_assets::texture::ztd::ZtdDictionary;
 use vicevi_crypto::exe_scanner::{encode_synthetic_manifest, DiscoveredKeyMaterial};
 use vicevi_crypto::{KeyBlob, MemoryKeyProvider, TableSet, TOC_KEY_ALT, TOC_KEY_DEFAULT};
 use vicevi_rpf9::{
-    build_rpf9_bytes, encode_chunks, encode_resource_payload, joaat, name64,
-    RebuildCryptoOptions, WriteItem,
+    build_rpf9_bytes, encode_chunks, encode_resource_payload, joaat, name64, RebuildCryptoOptions,
+    WriteItem,
 };
 
 #[derive(Debug, Error)]
@@ -158,7 +158,12 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     };
 
     // --- 1. common.rpf (encrypted + signed, chunked files, raw deflate, nested RPF9) ---
-    let sub_item = raw_item("sub/greeting.txt", 0xFF, b"Hello from nested synthetic RPF9!\n", false);
+    let sub_item = raw_item(
+        "sub/greeting.txt",
+        0xFF,
+        b"Hello from nested synthetic RPF9!\n",
+        false,
+    );
     let nested_bytes = build_rpf9_bytes(0x9001, 0x7A00, vec![sub_item], &keys, None)?;
     let nested_item = WriteItem {
         name64: name64("nested/sub_archive"),
@@ -266,7 +271,10 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     text_tbl.set_label("QUIT_BTN", "Exit".into());
     let gxt_virt = text_tbl.to_bytes()?;
     let gxt_item = resource_item("lang/american_demo", 111, &gxt_virt, &[], true)?;
-    let unknown_blob = vec![0xDEu8, 0xAD, 0x00, 0xFF, 0x77, 0x88, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22];
+    let unknown_blob = vec![
+        0xDEu8, 0xAD, 0x00, 0xFF, 0x77, 0x88, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11,
+        0x22,
+    ];
 
     let data_bytes = build_rpf9_bytes(
         0x1002,
@@ -296,15 +304,18 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
             }
         }
     }
-    let (ztd_virt, ztd_phys) = ZtdDictionary::build_synthetic("demo_checker", w as u16, h as u16, 28, &rgba)?;
+    let (ztd_virt, ztd_phys) =
+        ZtdDictionary::build_synthetic("demo_checker", w as u16, h as u16, 28, &rgba)?;
     let ztd_item = resource_item("textures/demo_checker", 5, &ztd_virt, &ztd_phys, false)?;
-    let textures_bytes = build_rpf9_bytes(0x1003, 0x7A00, vec![ztd_item], &keys, Some(&crypto_opts))?;
+    let textures_bytes =
+        build_rpf9_bytes(0x1003, 0x7A00, vec![ztd_item], &keys, Some(&crypto_opts))?;
     fs::write(out_dir.join("textures.rpf"), textures_bytes)?;
 
     let (places, total_sz) = gfx10_mip_chain(28, w, h, 1, false, 0)?;
     let mut tiled = vec![0u8; total_sz as usize];
     retile_level(&rgba, &mut tiled, &places[0], 28, false)?;
-    let ttpf_bytes = TtpfStore::build_stored_store(&[(name64("demo_checker"), w, h, 1, 28, tiled)])?;
+    let ttpf_bytes =
+        TtpfStore::build_stored_store(&[(name64("demo_checker"), w, h, 1, 28, tiled)])?;
     fs::write(out_dir.join("data/ttdb/demo.ttpf"), ttpf_bytes)?;
 
     // --- 4. models.rpf (.zdr synthetic pyramid) ---
@@ -386,7 +397,11 @@ fn resource_item(
 ) -> FixtureResult<WriteItem> {
     let (stored, chunks) = encode_resource_payload(virt, phys, 2)?;
     let vw = (virt.len() as u32) | 1;
-    let pw = if phys.is_empty() { 0 } else { (phys.len() as u32) | 1 };
+    let pw = if phys.is_empty() {
+        0
+    } else {
+        (phys.len() as u32) | 1
+    };
     Ok(WriteItem {
         name64: name64(name),
         joaat: with_joaat.then(|| joaat(name.as_bytes())),

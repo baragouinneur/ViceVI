@@ -78,6 +78,8 @@ impl NameRegistry {
     }
 
     /// Insert a verified name into the dictionary layer.
+    /// Also hashes the extension-stripped stem when the input ends with a known extension
+    /// so typed RPF9 entries (which store hashes without extensions) resolve cleanly.
     pub fn insert_dictionary_name(&mut self, name: &str) {
         let stem = normalize_stem(name);
         if stem.is_empty() {
@@ -86,7 +88,19 @@ impl NameRegistry {
         let h64 = name64(&stem);
         let j = joaat(stem.as_bytes());
         self.dict_name64.entry(h64).or_insert_with(|| stem.clone());
-        self.dict_joaat.entry(j).or_insert(stem);
+        self.dict_joaat.entry(j).or_insert_with(|| stem.clone());
+        if let Some((no_ext, ext)) = stem.rsplit_once('.') {
+            if !no_ext.is_empty() && !ext.contains('/') {
+                let s_h64 = name64(no_ext);
+                let s_j = joaat(no_ext.as_bytes());
+                self.dict_name64
+                    .entry(s_h64)
+                    .or_insert_with(|| no_ext.to_string());
+                self.dict_joaat
+                    .entry(s_j)
+                    .or_insert_with(|| no_ext.to_string());
+            }
+        }
     }
 
     /// Insert a locally harvested name (derived strictly from user's own game files).
@@ -104,7 +118,14 @@ impl NameRegistry {
     }
 
     /// Set or clear a custom user label (highest precedence).
-    pub fn set_custom_label(&mut self, hash64: u64, joaat_hash: Option<u32>, label: Option<String>) {
+    /// `custom_name64` is authoritative; clearing only removes `custom_joaat` when it holds
+    /// the same label so colliding 32-bit JOAAT entries do not clobber each other.
+    pub fn set_custom_label(
+        &mut self,
+        hash64: u64,
+        joaat_hash: Option<u32>,
+        label: Option<String>,
+    ) {
         match label {
             Some(l) if !l.trim().is_empty() => {
                 let trimmed = l.trim().to_string();
@@ -114,9 +135,17 @@ impl NameRegistry {
                 }
             }
             _ => {
-                self.custom_name64.remove(&hash64);
+                let removed = self.custom_name64.remove(&hash64);
                 if let Some(j) = joaat_hash {
-                    self.custom_joaat.remove(&j);
+                    if let Some(old_label) = removed {
+                        if self
+                            .custom_joaat
+                            .get(&j)
+                            .is_some_and(|cur| cur == &old_label)
+                        {
+                            self.custom_joaat.remove(&j);
+                        }
+                    }
                 }
             }
         }
@@ -125,15 +154,29 @@ impl NameRegistry {
     /// Import a dictionary file (supports plain lines, `.tsv`, `.tsv.gz`, or `0xhash=name`).
     /// Validates explicit hash prefixes when provided; rejects mismatched claims cleanly.
     pub fn import_dictionary_file(&mut self, path: &Path) -> NameResult<ImportStats> {
+        use std::io::Read;
+        const MAX_DICTIONARY_BYTES: u64 = 128 * 1024 * 1024;
+
         let file = File::open(path)?;
         let is_gz = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
         if is_gz {
-            let dec = GzDecoder::new(file);
-            self.import_reader(BufReader::new(dec))
+            let dec = GzDecoder::new(file).take(MAX_DICTIONARY_BYTES + 1);
+            let mut limited = Vec::new();
+            std::io::BufReader::new(dec).read_to_end(&mut limited)?;
+            if (limited.len() as u64) > MAX_DICTIONARY_BYTES {
+                return Err(NameError::InvalidLine {
+                    line: 0,
+                    reason: format!(
+                        "decompressed dictionary exceeds safety limit ({} MiB)",
+                        MAX_DICTIONARY_BYTES / (1024 * 1024)
+                    ),
+                });
+            }
+            self.import_reader(BufReader::new(std::io::Cursor::new(limited)))
         } else {
-            self.import_reader(BufReader::new(file))
+            self.import_reader(BufReader::new(file.take(MAX_DICTIONARY_BYTES)))
         }
     }
 
@@ -151,25 +194,33 @@ impl NameRegistry {
                 let name = rhs.trim();
                 let stem = normalize_stem(name);
                 if let Ok(expected) = parse_hex_u64(lhs.trim()) {
-                    if expected > u32::MAX as u64 {
-                        if name64(&stem) != expected {
-                            stats.mismatched_hashes += 1;
-                            continue;
-                        }
-                    } else if joaat(stem.as_bytes()) != expected as u32
-                        && name64(&stem) != expected
-                    {
+                    if !hash_matches_stem(expected, &stem) {
                         stats.mismatched_hashes += 1;
                         continue;
                     }
                 }
                 stem
             } else if let Some((col1, col2)) = trimmed.split_once('\t') {
-                // Handle either `name\tsource` or `hash\tname`.
-                if parse_hex_u64(col1.trim()).is_ok() {
-                    normalize_stem(col2.trim())
+                let c1 = col1.trim();
+                let c2 = col2.trim();
+                // Treat col1 as hash only when explicitly prefixed `0x...` OR an exact 8/16-hex digest matching col2.
+                if c1.starts_with("0x") || c1.starts_with("0X") {
+                    let stem = normalize_stem(c2);
+                    match parse_hex_u64(c1) {
+                        Ok(expected) if !hash_matches_stem(expected, &stem) => {
+                            stats.mismatched_hashes += 1;
+                            continue;
+                        }
+                        Ok(_) => stem,
+                        Err(_) => normalize_stem(c1),
+                    }
+                } else if matches!(c1.len(), 8 | 16)
+                    && c1.bytes().all(|b| b.is_ascii_hexdigit())
+                    && parse_hex_u64(c1).is_ok_and(|h| hash_matches_stem(h, &normalize_stem(c2)))
+                {
+                    normalize_stem(c2)
                 } else {
-                    normalize_stem(col1.trim())
+                    normalize_stem(c1)
                 }
             } else {
                 normalize_stem(trimmed)
@@ -318,10 +369,7 @@ impl NameRegistry {
 /// Normalize a candidate name: lowercase ASCII, forward slashes, strip leading `./` or `/`.
 /// Preserves extension for untyped files (`setup2.xml`), callers strip typed extensions when needed.
 pub fn normalize_stem(input: &str) -> String {
-    let mut s = input
-        .trim()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
+    let mut s = input.trim().replace('\\', "/").to_ascii_lowercase();
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_string();
     }
@@ -332,6 +380,14 @@ fn format_with_ext(stem: &str, ext: Option<&str>) -> String {
     match ext {
         Some(e) if !stem.ends_with(&format!(".{e}")) => format!("{stem}.{e}"),
         _ => stem.to_string(),
+    }
+}
+
+fn hash_matches_stem(expected: u64, stem: &str) -> bool {
+    if expected > u32::MAX as u64 {
+        name64(stem) == expected
+    } else {
+        joaat(stem.as_bytes()) == expected as u32 || name64(stem) == expected
     }
 }
 
@@ -386,13 +442,15 @@ mod tests {
         assert_eq!(r.display_name, format!("0x{h64:016x}"));
 
         // Dictionary import with validation (1 good, 1 mismatched)
-        let dict = format!(
-            "# comment\n0x{h64:016x}=data/version.txt\n0xdeadbeefdeadbeef=wrong_name\n"
-        );
+        let dict =
+            format!("# comment\n0x{h64:016x}=data/version.txt\n0xdeadbeefdeadbeef=wrong_name\n");
         let stats = reg.import_reader(dict.as_bytes()).unwrap();
         assert_eq!(stats.entries_added, 1);
         assert_eq!(stats.mismatched_hashes, 1);
-        assert_eq!(reg.resolve(h64, Some(hj), 0xFF, &p).source, NameSource::Dictionary);
+        assert_eq!(
+            reg.resolve(h64, Some(hj), 0xFF, &p).source,
+            NameSource::Dictionary
+        );
 
         // Local harvest overrides dictionary
         let mut t64 = HashSet::new();
@@ -409,5 +467,34 @@ mod tests {
         let res2 = reg.resolve(h64, Some(hj), 0xFF, &p);
         assert_eq!(res2.display_name, "my_version_label");
         assert_eq!(res2.source, NameSource::CustomLabel);
+    }
+
+    #[test]
+    fn tsv_hex_word_typed_ext_and_custom_joaat_isolation() {
+        let p = PlatformProfile::xbox_series();
+        let mut reg = NameRegistry::new();
+        let valid_h64 = name64("textures/road");
+        let tsv = format!(
+            "cafe\tsource_column\n0x{valid_h64:016x}\ttextures/road\n0xdeadbeefdeadbeef\tbad_entry\ntextures/hero.ztd\n"
+        );
+        let stats = reg.import_reader(tsv.as_bytes()).unwrap();
+        assert_eq!(stats.mismatched_hashes, 1);
+        assert!(reg.resolve(name64("cafe"), None, 0xFF, &p).is_resolved);
+        assert!(
+            !reg.resolve(name64("source_column"), None, 0xFF, &p)
+                .is_resolved
+        );
+        assert_eq!(
+            reg.resolve(name64("textures/hero"), None, 5, &p)
+                .display_name,
+            "textures/hero.ztd"
+        );
+
+        // Clearing label A must not clear label B sharing the same JOAAT hash.
+        let shared_j = 0x1234_5678u32;
+        reg.set_custom_label(1, Some(shared_j), Some("label_a".into()));
+        reg.set_custom_label(2, Some(shared_j), Some("label_b".into()));
+        reg.set_custom_label(1, Some(shared_j), None);
+        assert_eq!(reg.resolve_hash_only(shared_j), Some("label_b"));
     }
 }

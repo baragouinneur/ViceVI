@@ -62,13 +62,28 @@ pub struct AwcContainer {
 }
 
 fn rd16(b: &[u8], o: usize) -> AssetResult<u16> {
-    Ok(u16::from_le_bytes(b.get(o..o + 2).ok_or_else(|| AssetError::InvalidFormat("AWC EOF u16".into()))?.try_into().unwrap()))
+    Ok(u16::from_le_bytes(
+        b.get(o..o + 2)
+            .ok_or_else(|| AssetError::InvalidFormat("AWC EOF u16".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd32(b: &[u8], o: usize) -> AssetResult<u32> {
-    Ok(u32::from_le_bytes(b.get(o..o + 4).ok_or_else(|| AssetError::InvalidFormat("AWC EOF u32".into()))?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        b.get(o..o + 4)
+            .ok_or_else(|| AssetError::InvalidFormat("AWC EOF u32".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn rd64(b: &[u8], o: usize) -> AssetResult<u64> {
-    Ok(u64::from_le_bytes(b.get(o..o + 8).ok_or_else(|| AssetError::InvalidFormat("AWC EOF u64".into()))?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        b.get(o..o + 8)
+            .ok_or_else(|| AssetError::InvalidFormat("AWC EOF u64".into()))?
+            .try_into()
+            .unwrap(),
+    ))
 }
 
 impl AwcContainer {
@@ -80,18 +95,41 @@ impl AwcContainer {
         let n = rd32(&data, 8)? as usize;
         let header_end = rd32(&data, 12)? as usize;
         if header_end > data.len() {
-            return Err(AssetError::InvalidFormat("AWC header_end exceeds file size".into()));
+            return Err(AssetError::InvalidFormat(
+                "AWC header_end exceeds file size".into(),
+            ));
         }
 
         let mut cur = 16usize;
         if (flags & 0x40_0000) != 0 {
-            cur += 4;
+            cur = cur
+                .checked_add(4)
+                .ok_or_else(|| AssetError::InvalidFormat("AWC header offset overflow".into()))?;
         }
         if (flags & 0x01_0000) != 0 {
-            cur += n * 2;
+            let extra = n
+                .checked_mul(2)
+                .ok_or_else(|| AssetError::InvalidFormat("AWC stream count overflow".into()))?;
+            cur = cur
+                .checked_add(extra)
+                .ok_or_else(|| AssetError::InvalidFormat("AWC header offset overflow".into()))?;
         }
         if (flags & 0x20_0000) != 0 {
-            cur += 4 + n * 4;
+            let extra = n
+                .checked_mul(4)
+                .and_then(|v| v.checked_add(4))
+                .ok_or_else(|| AssetError::InvalidFormat("AWC stream count overflow".into()))?;
+            cur = cur
+                .checked_add(extra)
+                .ok_or_else(|| AssetError::InvalidFormat("AWC header offset overflow".into()))?;
+        }
+        let stream_table_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| AssetError::InvalidFormat("AWC stream table overflow".into()))?;
+        if cur > header_end || stream_table_bytes > header_end - cur {
+            return Err(AssetError::InvalidFormat(
+                "AWC stream table truncated".into(),
+            ));
         }
 
         let mut stream_meta = Vec::with_capacity(n);
@@ -103,11 +141,14 @@ impl AwcContainer {
 
         let mut streams = Vec::with_capacity(n);
         for (idx, (id, tag_count)) in stream_meta.into_iter().enumerate() {
+            let tag_bytes = tag_count
+                .checked_mul(8)
+                .ok_or_else(|| AssetError::InvalidFormat("AWC tag count overflow".into()))?;
+            if cur > header_end || tag_bytes > header_end - cur {
+                return Err(AssetError::InvalidFormat("AWC tag table truncated".into()));
+            }
             let mut tags = Vec::with_capacity(tag_count);
             for _ in 0..tag_count {
-                if cur + 8 > header_end {
-                    return Err(AssetError::InvalidFormat("AWC tag table truncated".into()));
-                }
                 let tw = rd64(&data, cur)?;
                 cur += 8;
                 let tag_type = (tw >> 56) as u8;
@@ -132,7 +173,11 @@ impl AwcContainer {
                     loop_start = rd32(&data, fo + 4)? as i32;
                     sample_rate = rd16(&data, fo + 8)?;
                     let second_cnt = rd32(&data, fo + 0x0C)?;
-                    samples = if second_cnt > 0 { second_cnt } else { first_cnt };
+                    samples = if second_cnt > 0 {
+                        second_cnt
+                    } else {
+                        first_cnt
+                    };
                     codec = data[fo + 0x1C];
                 }
             }
@@ -195,7 +240,9 @@ impl AwcContainer {
         if stream.codec == CODEC_PCM16 {
             if let Some(pcm) = self.tag_bytes(stream, TAG_DATA) {
                 let samples: Vec<i16> = pcm
-                    .as_chunks::<2>().0.iter()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| i16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 return compute_waveform(&samples, bins);
@@ -204,7 +251,9 @@ impl AwcContainer {
         // Use embedded 0x36 peaks tag if present.
         if let Some(peaks) = self.tag_bytes(stream, TAG_PEAKS) {
             let vals: Vec<f32> = peaks
-                .as_chunks::<2>().0.iter()
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]) as f32 / 65535.0)
                 .collect();
             if !vals.is_empty() {
@@ -240,13 +289,19 @@ impl AwcContainer {
                         wr.write_sample(i16::from_le_bytes([c[0], c[1]]))
                             .map_err(|e| AssetError::Codec(e.to_string()))?;
                     }
-                    wr.finalize().map_err(|e| AssetError::Codec(e.to_string()))?;
+                    wr.finalize()
+                        .map_err(|e| AssetError::Codec(e.to_string()))?;
                 }
                 Ok((cur.into_inner(), "wav"))
             }
             CODEC_OPUS => {
                 let packets = extract_opus_packets(data);
-                let ogg_bytes = mux_ogg_opus(stream.id, stream.sample_rate as u32, OPUS_PRE_SKIP, &packets)?;
+                let ogg_bytes = mux_ogg_opus(
+                    stream.id,
+                    stream.sample_rate as u32,
+                    OPUS_PRE_SKIP,
+                    &packets,
+                )?;
                 Ok((ogg_bytes, "opus"))
             }
             CODEC_XMA2 => {
@@ -274,7 +329,9 @@ impl AwcContainer {
                     "Fourier IR (codec 0x02) WAV export requires overlap-add IFFT verification on real samples".into(),
                 ))
             }
-            other => Err(AssetError::Unverified(format!("unsupported AWC codec 0x{other:02X}"))),
+            other => Err(AssetError::Unverified(format!(
+                "unsupported AWC codec 0x{other:02X}"
+            ))),
         }
     }
 
@@ -285,7 +342,9 @@ impl AwcContainer {
             .map_err(|e| AssetError::Codec(format!("invalid WAV: {e}")))?;
         let spec = reader.spec();
         if spec.channels != 1 {
-            return Err(AssetError::WriteRefused("AWC stream replacement expects mono WAV".into()));
+            return Err(AssetError::WriteRefused(
+                "AWC stream replacement expects mono WAV".into(),
+            ));
         }
         let samples: Vec<i16> = reader
             .samples::<i16>()
@@ -303,12 +362,21 @@ impl AwcContainer {
                 for s in &samples {
                     pcm.extend_from_slice(&s.to_le_bytes());
                 }
-                build_single_or_multi_awc(&self.streams, &self.raw, index, pcm, spec.sample_rate as u16, samples.len() as u32, CODEC_PCM16)
+                build_single_or_multi_awc(
+                    &self.streams,
+                    &self.raw,
+                    index,
+                    pcm,
+                    spec.sample_rate as u16,
+                    samples.len() as u32,
+                    CODEC_PCM16,
+                )
             }
             CODEC_OPUS => {
                 // Encode 48 kHz mono PCM to 20 ms (960-sample) Opus frames packed in 2 KiB pages.
-                let mut encoder = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Audio)
-                    .map_err(|e| AssetError::Codec(format!("Opus init error: {e}")))?;
+                let mut encoder =
+                    opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Audio)
+                        .map_err(|e| AssetError::Codec(format!("Opus init error: {e}")))?;
                 let frame_size = 960usize;
                 let mut pages = Vec::new();
                 let mut page = Vec::with_capacity(OPUS_PAGE_SIZE);
@@ -336,7 +404,15 @@ impl AwcContainer {
                     page.resize(OPUS_PAGE_SIZE, 0);
                     pages.extend_from_slice(&page);
                 }
-                build_single_or_multi_awc(&self.streams, &self.raw, index, pages, 48000, samples.len() as u32, CODEC_OPUS)
+                build_single_or_multi_awc(
+                    &self.streams,
+                    &self.raw,
+                    index,
+                    pages,
+                    48000,
+                    samples.len() as u32,
+                    CODEC_OPUS,
+                )
             }
             other => Err(AssetError::WriteRefused(format!(
                 "replacing AWC codec 0x{other:02X} is not supported"
@@ -472,14 +548,24 @@ fn build_single_or_multi_awc(
                 f
             } else {
                 let start = t.offset as usize;
-                let end = (start + t.size as usize).min(old_raw.len());
-                old_raw[start..end].to_vec()
+                let end = start
+                    .checked_add(t.size as usize)
+                    .ok_or_else(|| AssetError::InvalidFormat("AWC tag slice overflow".into()))?;
+                let slice = old_raw.get(start..end).ok_or_else(|| {
+                    AssetError::InvalidFormat("AWC tag payload out of bounds".into())
+                })?;
+                slice.to_vec()
             };
             let align = if t.tag_type == TAG_DATA { 16 } else { 4 };
             let pad_to = out.len().next_multiple_of(align);
             out.resize(pad_to, 0);
-            let off = out.len() as u32;
-            let sz = payload.len() as u32;
+            let off = out.len();
+            let sz = payload.len();
+            if off >= (1 << 28) || sz >= (1 << 28) {
+                return Err(AssetError::InvalidFormat(
+                    "AWC tag offset or size exceeds 28-bit limit (256 MiB)".into(),
+                ));
+            }
             out.extend_from_slice(&payload);
             tags_out.push(((t.tag_type as u64) << 56) | ((sz as u64) << 28) | (off as u64));
         }
@@ -519,7 +605,12 @@ fn extract_opus_packets(data: &[u8]) -> Vec<Vec<u8>> {
     packets
 }
 
-fn mux_ogg_opus(serial: u32, input_rate: u32, pre_skip: u16, packets: &[Vec<u8>]) -> AssetResult<Vec<u8>> {
+fn mux_ogg_opus(
+    serial: u32,
+    input_rate: u32,
+    pre_skip: u16,
+    packets: &[Vec<u8>],
+) -> AssetResult<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     {
         let mut writer = PacketWriter::new(&mut out);
@@ -586,8 +677,25 @@ fn resample_peaks(peaks: &[f32], bins: usize) -> Vec<f32> {
     (0..bins)
         .map(|i| {
             let s = (i as f32 * step) as usize;
-            let e = (((i + 1) as f32 * step) as usize).max(s + 1).min(peaks.len());
+            let e = (((i + 1) as f32 * step) as usize)
+                .max(s + 1)
+                .min(peaks.len());
             peaks[s..e].iter().copied().fold(0.0f32, f32::max)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_stream_count_rejected_before_alloc() {
+        let mut buf = vec![0u8; 16];
+        buf[0..4].copy_from_slice(b"ADAT");
+        buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        buf[12..16].copy_from_slice(&16u32.to_le_bytes());
+        assert!(AwcContainer::parse(buf).is_err());
+    }
 }

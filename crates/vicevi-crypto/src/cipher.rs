@@ -53,7 +53,11 @@ pub fn stripe_ranges(len: usize, p: &FileCipherParams) -> Vec<ByteRange> {
             let mut pos = p.head;
             while pos < tail_start as u64 {
                 let s = pos as usize;
-                let e = pos.saturating_add(p.enc).min(tail_start as u64) as usize;
+                let e = if p.skip == 0 {
+                    tail_start
+                } else {
+                    pos.saturating_add(p.enc).min(tail_start as u64) as usize
+                };
                 if e > s {
                     out.push(ByteRange { start: s, end: e });
                 }
@@ -135,7 +139,12 @@ pub fn cbc_encrypt(
 
 /// Striped AES-256-CTR transform (alg `0x11`). Symmetric for encrypt & decrypt.
 /// The 128-bit big-endian counter tracks `base_iv + (byte_offset / 16)`.
-pub fn ctr_stripes(tables: &TableSet, enc_key: &KeyBlob, params: &FileCipherParams, data: &mut [u8]) {
+pub fn ctr_stripes(
+    tables: &TableSet,
+    enc_key: &KeyBlob,
+    params: &FileCipherParams,
+    data: &mut [u8],
+) {
     let base_ctr = u128::from_be_bytes(params.iv);
     let ranges = stripe_ranges(data.len(), params);
     let mut cached_block_idx = u64::MAX;
@@ -253,5 +262,51 @@ mod tests {
 
         assert!(verify_rsa2048_double_sha256(&pub_der, &sig, &[r1, r2]).unwrap());
         assert!(!verify_rsa2048_double_sha256(&pub_der, &sig, &[b"tampered", r2]).unwrap());
+    }
+
+    #[test]
+    fn stripe_ranges_skip_zero_covers_continuous_middle() {
+        let p = FileCipherParams {
+            key_id: 2,
+            alg: 0x11,
+            iv: [0; 16],
+            head: 0,
+            enc: 16,
+            skip: 0,
+            tail: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            stripe_ranges(256, &p),
+            vec![ByteRange { start: 0, end: 256 }]
+        );
+
+        let p2 = FileCipherParams {
+            head: 16,
+            enc: 16,
+            skip: 0,
+            tail: 32,
+            ..p
+        };
+        assert_eq!(
+            stripe_ranges(256, &p2),
+            vec![
+                ByteRange { start: 0, end: 16 },
+                ByteRange {
+                    start: 16,
+                    end: 256
+                },
+            ]
+        );
+
+        let p_none = FileCipherParams {
+            head: 0,
+            enc: 0,
+            skip: 32,
+            tail: 0,
+            ..p
+        };
+        assert!(stripe_ranges(256, &p_none).is_empty());
+        assert!(stripe_ranges(0, &p).is_empty());
     }
 }

@@ -1483,7 +1483,7 @@
   background: var(--accent-soft);
 }
 
-/* ─── v0.3.0 Additions: Context Menu, Sidebar Bookmarks, Diff Compare Modal ─── */
+/* ─── Context Menu, Sidebar Bookmarks, Diff Compare Modal ─── */
 .context-menu {
   position: fixed;
   min-width: 224px;
