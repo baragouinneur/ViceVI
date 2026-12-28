@@ -301,10 +301,12 @@ async fn full_end_to_end_pipeline() {
     assert!(orig_xml.contains("1450.000000"));
 
     // Rollback cleans deployed file.
+    drop(patched_arch);
     assert!(mgr.rollback(&receipt.id).unwrap());
     assert!(!mods_out.join("common.rpf").exists());
 
-    // Moved-directory detection.
+    // Moved-directory detection (release all open handles into game_dir for Windows).
+    drop((data_arch, tex_arch, ttpf, mod_arch, aud_arch, common_arch));
     let moved = tmp.path().join("moved_game");
     std::fs::rename(&game_dir, &moved).unwrap();
     assert!(matches!(

@@ -467,7 +467,9 @@ pub fn patch_in_place(
     if let Some(parent) = dst_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src_path, dst_path)?;
+    if src_path != dst_path {
+        fs::copy(src_path, dst_path)?;
+    }
     let mut f = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -717,6 +719,7 @@ pub fn rebuild_archive(
         }
     }
 
+    drop(reopened);
     tmp.persist(out_path).map_err(|e| RpfError::Io(e.error))?;
     Ok(())
 }

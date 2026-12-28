@@ -486,10 +486,32 @@ impl ModManager {
                     backups.push((src_path.clone(), bkp_file, orig_hash));
                 }
 
-                if plan.can_patch_in_place {
-                    patch_in_place(&src_path, &dst_path, &archive, &edits)?;
+                if same_dir {
+                    let stage_dst = dst_path.with_file_name(format!(
+                        ".{}.vicevi-stage",
+                        dst_path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    let write_res = if plan.can_patch_in_place {
+                        patch_in_place(&src_path, &stage_dst, &archive, &edits)
+                    } else {
+                        rebuild_archive(&archive, &edits, &stage_dst, keys, None)
+                    };
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_file(&stage_dst);
+                        return Err(e.into());
+                    }
+                    drop(archive);
+                    if let Err(e) = fs::rename(&stage_dst, &dst_path) {
+                        let _ = fs::remove_file(&stage_dst);
+                        return Err(e.into());
+                    }
                 } else {
-                    rebuild_archive(&archive, &edits, &dst_path, keys, None)?;
+                    if plan.can_patch_in_place {
+                        patch_in_place(&src_path, &dst_path, &archive, &edits)?;
+                    } else {
+                        rebuild_archive(&archive, &edits, &dst_path, keys, None)?;
+                    }
+                    drop(archive);
                 }
 
                 // Track written file immediately so partial failures roll it back.
@@ -836,6 +858,7 @@ mod security_tests {
         let after = Archive::open_file(&arch_path, &NoKeyProvider).unwrap();
         let entry = after.find_entry_by_name64(h_xml).unwrap();
         assert_eq!(after.read_entry(entry, &NoKeyProvider).unwrap(), new_xml);
+        drop(after);
 
         assert!(mgr.rollback(&receipt.id).unwrap());
         let restored = Archive::open_file(&arch_path, &NoKeyProvider).unwrap();
@@ -844,6 +867,7 @@ mod security_tests {
             restored.read_entry(entry2, &NoKeyProvider).unwrap(),
             orig_xml
         );
+        drop(restored);
 
         // 3. Uninstall removes package cleanly.
         assert!(mgr.uninstall_mod(&installed.id).unwrap());
