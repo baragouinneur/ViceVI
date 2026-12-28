@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import { pickFolderDialog } from "../api/dialogs";
+import { useI18n } from "../i18n";
 import type {
   DetectedInstallation,
   GameProfile,
@@ -28,11 +29,9 @@ interface OnboardingViewProps {
   onRescan: () => void;
   onOpenProfile: (profileId: string) => void;
   onAddProfile: (name: string, gameDir: string, platform: PlatformKind) => Promise<void>;
-  onCreateDemo?: (name: string, targetDir: string) => Promise<void>;
   onLaunchDevSandbox: (targetDir?: string, reset?: boolean) => Promise<void>;
   onSkip: () => Promise<void>;
   onRelinkProfile: (profileId: string, newDir: string) => Promise<void>;
-  onOpenExplorerDirect?: () => void;
 }
 
 function PlatformIcon({ platform }: { platform: PlatformKind }) {
@@ -53,16 +52,29 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   onSkip,
   onRelinkProfile,
 }) => {
+  const { t, locale } = useI18n();
   const [selectedId, setSelectedId] = useState<string | null>(
     activeProfileId ?? profiles[0]?.id ?? null
   );
   const [platform, setPlatform] = useState<PlatformKind>("xbox_series");
   const [profileName, setProfileName] = useState("My GTA VI Profile");
-  const [gameDir, setGameDir] = useState("D:\\Games\\Grand Theft Auto VI");
+  const [gameDir, setGameDir] = useState("");
   const [demoDir, setDemoDir] = useState("");
   const [relinkTarget, setRelinkTarget] = useState<GameProfile | null>(null);
   const [relinkPath, setRelinkPath] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!relinkTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setRelinkTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [relinkTarget]);
 
   const missingProfile = useMemo(
     () =>
@@ -123,20 +135,19 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
       <main className="onboarding-body">
         <div className="onboarding-container">
           <div className="onboarding-grid">
-            {/* Left Column: Detected & Saved Installations (Screen 01) */}
             <section style={{ display: "flex", flexDirection: "column", gap: 14 }} aria-labelledby="profiles-heading">
               <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                   <h1 id="profiles-heading" style={{ margin: 0, fontSize: 21, fontWeight: 700, letterSpacing: "-0.02em" }}>
-                    Detected &amp; Saved Installations
+                    {t("onboarding.title")}
                   </h1>
                   <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
-                    Select a RAGE 9 game archive profile to mount into the virtual filesystem.
+                    {t("onboarding.subtitle")}
                   </p>
                 </div>
                 <button type="button" className="btn btn-secondary" onClick={onRescan} disabled={busy}>
                   <RefreshCw size={13} />
-                  <span>Rescan</span>
+                  <span>{t("onboarding.rescan")}</span>
                 </button>
               </div>
 
@@ -145,8 +156,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                   <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                     <AlertTriangle size={16} color="var(--amber)" style={{ flexShrink: 0 }} />
                     <span style={{ fontSize: 12, color: "var(--amber)" }} className="truncate">
-                      1 saved installation directory was moved or is unreachable:{" "}
-                      <span className="mono">{missingProfile.game_dir}</span>
+                      {t("onboarding.movedAlert")} <span className="mono">{missingProfile.game_dir}</span>
                     </span>
                   </div>
                   <button
@@ -159,7 +169,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                     }}
                   >
                     <FolderOpen size={12} />
-                    <span>Relink Folder</span>
+                    <span>{t("onboarding.relinkFolder")}</span>
                   </button>
                 </div>
               )}
@@ -167,11 +177,11 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               {profiles.length === 0 ? (
                 <div className="card">
                   <div className="empty-state" style={{ padding: "28px 16px" }}>
-                    <p style={{ margin: 0 }}>No profiles yet. Add a folder on the right or launch the Dev Sandbox.</p>
+                    <p style={{ margin: 0 }}>{t("onboarding.noProfiles")}</p>
                   </div>
                 </div>
               ) : (
-                <div role="radiogroup" aria-label="Game profiles" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div role="radiogroup" aria-label={t("settings.profilesTitle")} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {profiles.map((prof) => {
                     const v = validations[prof.id];
                     const isReady = !v || v.status === "valid";
@@ -210,10 +220,10 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                                   <span className={`status-dot ${isReady ? "dot-green" : "dot-amber"}`} style={{ width: 6, height: 6 }} />
                                   <span>
                                     {isReady
-                                      ? `${isDemo ? "Demo" : "Valid"} · ${v ? v.rpf_count : 0} RPF9`
+                                      ? `${isDemo ? t("onboarding.statusDemo") : t("onboarding.statusValid")} · ${v ? v.rpf_count : 0} RPF9`
                                       : v.status === "missing_executable"
-                                        ? "No Exe"
-                                        : "Moved / Missing"}
+                                        ? t("onboarding.statusNoExe")
+                                        : t("onboarding.statusMissing")}
                                   </span>
                                 </span>
                                 <span className={`pill pill-mono ${isDemo ? "pill-purple" : "pill-neutral"}`}>
@@ -236,7 +246,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               {detected.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 4 }}>
                   <span style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 500 }}>
-                    Newly Detected Locations ({detected.length})
+                    {t("onboarding.newlyDetected")} ({detected.length})
                   </span>
                   {detected.map((d) => (
                     <div
@@ -257,9 +267,9 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        onClick={() => onAddProfile(`GTA VI (${platformLabel(d.platform)})`, d.path, d.platform)}
+                        onClick={() => onAddProfile(`GTA VI (${platformLabel(d.platform, locale)})`, d.path, d.platform)}
                       >
-                        <Plus size={12} /> Add
+                        <Plus size={12} /> {t("common.add")}
                       </button>
                     </div>
                   ))}
@@ -268,7 +278,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, paddingTop: 6 }}>
                 <span className="mono truncate" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {effectiveSelected ? `Active: ${effectiveSelected.name}` : "No profile selected"}
+                  {effectiveSelected ? `${t("onboarding.active")} ${effectiveSelected.name}` : t("onboarding.noneSelected")}
                 </span>
                 <button
                   type="button"
@@ -277,35 +287,34 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                   disabled={!effectiveSelected || busy}
                   onClick={() => effectiveSelected && onOpenProfile(effectiveSelected.id)}
                 >
-                  <span>Open Explorer</span>
+                  <span>{t("onboarding.openExplorer")}</span>
                   <ArrowRight size={14} />
                 </button>
               </div>
             </section>
 
-            {/* Right Stack: Add Custom Installation + Quick Start Without Game Files (Screen 01) */}
             <div className="onboarding-stack">
               <form className="card" onSubmit={handleManualAdd} aria-labelledby="manual-heading">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <h2 id="manual-heading" style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>
-                    Add Custom Installation
+                    {t("onboarding.addCustom")}
                   </h2>
                   <FolderPlus size={15} color="var(--muted)" />
                 </div>
 
                 <div className="form-field">
-                  <label className="form-label" htmlFor="manual-profile-name">Profile Name</label>
+                  <label className="form-label" htmlFor="manual-profile-name">{t("onboarding.profileName")}</label>
                   <input
                     id="manual-profile-name"
                     className="text-input"
                     value={profileName}
                     onChange={(e) => setProfileName(e.target.value)}
-                    placeholder="e.g. GTA VI — Dev Build"
+                    placeholder={t("onboarding.profilePlaceholder")}
                   />
                 </div>
 
                 <div className="form-field">
-                  <label className="form-label" htmlFor="manual-folder-input">Game Directory</label>
+                  <label className="form-label" htmlFor="manual-folder-input">{t("onboarding.gameDirectory")}</label>
                   <div style={{ display: "flex", gap: 6 }}>
                     <input
                       id="manual-folder-input"
@@ -313,25 +322,25 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                       style={{ flex: 1, fontSize: 12 }}
                       value={gameDir}
                       onChange={(e) => setGameDir(e.target.value)}
-                      placeholder="D:\Games\Grand Theft Auto VI"
+                      placeholder={t("onboarding.dirPlaceholder")}
                     />
                     <button
                       type="button"
                       className="btn btn-secondary"
                       onClick={async () => {
-                        const chosen = await pickFolderDialog("Select GTA VI Game Folder", gameDir);
+                        const chosen = await pickFolderDialog(t("onboarding.gameDirectory"), gameDir || undefined);
                         if (chosen) setGameDir(chosen);
                       }}
                     >
                       <FolderOpen size={13} />
-                      <span>Browse</span>
+                      <span>{t("common.browse")}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="form-field">
-                  <span className="form-label">Platform</span>
-                  <div className="segmented grid-3" role="group" aria-label="Target platform">
+                  <span className="form-label">{t("onboarding.platform")}</span>
+                  <div className="segmented grid-3" role="group" aria-label={t("onboarding.platform")}>
                     {(
                       [
                         ["xbox_series", "Xbox Series"],
@@ -354,24 +363,24 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
 
                 <button type="submit" className="btn btn-secondary btn-full" disabled={busy || !gameDir.trim()}>
                   <Plus size={14} />
-                  <span>Add Profile</span>
+                  <span>{t("onboarding.addProfileBtn")}</span>
                 </button>
               </form>
 
               <section className="card" aria-labelledby="demo-heading">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <h2 id="demo-heading" style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>
-                    Quick Start Without Game Files
+                    {t("onboarding.quickStart")}
                   </h2>
                   <Zap size={15} color="var(--accent)" />
                 </div>
 
                 <p style={{ margin: 0, fontSize: 12, color: "var(--muted)", lineHeight: 1.5 }}>
-                  Explore the ViceVI workbench, inspect sample RPF9 structures, and test texture, 3D, and audio viewers without local retail dumps.
+                  {t("onboarding.quickStartDesc")}
                 </p>
 
                 <div className="form-field">
-                  <label className="form-label" htmlFor="demo-dir-input">Sandbox Directory (optional)</label>
+                  <label className="form-label" htmlFor="demo-dir-input">{t("onboarding.sandboxDir")}</label>
                   <div style={{ display: "flex", gap: 6 }}>
                     <input
                       id="demo-dir-input"
@@ -379,17 +388,17 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                       style={{ flex: 1, fontSize: 11.5 }}
                       value={demoDir}
                       onChange={(e) => setDemoDir(e.target.value)}
-                      placeholder="Auto (AppData/dev-sandbox)"
+                      placeholder={t("onboarding.sandboxDirPlaceholder")}
                     />
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={async () => {
-                        const chosen = await pickFolderDialog("Choose Dev Sandbox Directory", demoDir || undefined);
+                        const chosen = await pickFolderDialog(t("onboarding.sandboxDir"), demoDir || undefined);
                         if (chosen) setDemoDir(chosen);
                       }}
                     >
-                      Browse
+                      {t("common.browse")}
                     </button>
                   </div>
                 </div>
@@ -403,7 +412,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                     onClick={handleLaunchDevSandbox}
                   >
                     <FlaskConical size={13} color="var(--accent)" />
-                    <span>Launch Dev Sandbox</span>
+                    <span>{t("onboarding.launchSandbox")}</span>
                   </button>
                   <button
                     type="button"
@@ -412,7 +421,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                     disabled={busy}
                     onClick={handleSkip}
                   >
-                    <span>Skip to Explorer (Empty)</span>
+                    <span>{t("onboarding.skipEmpty")}</span>
                   </button>
                 </div>
               </section>
@@ -422,20 +431,28 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
       </main>
 
       {relinkTarget && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Relink game folder">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("onboarding.relinkTitle")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRelinkTarget(null);
+          }}
+        >
           <form className="modal-card" onSubmit={handleConfirmRelink}>
             <div className="modal-header">
-              <strong>Relink Profile Folder</strong>
+              <strong>{t("onboarding.relinkTitle")}</strong>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRelinkTarget(null)}>
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
             <div className="modal-body">
               <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)" }}>
-                Point <strong>{relinkTarget.name}</strong> to its new installation directory. Existing bookmarks and labels will be preserved.
+                {t("onboarding.relinkDesc")} (<strong>{relinkTarget.name}</strong>)
               </p>
               <div className="form-field">
-                <label className="form-label" htmlFor="relink-dir-input">New Directory Path</label>
+                <label className="form-label" htmlFor="relink-dir-input">{t("onboarding.newDirPath")}</label>
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     id="relink-dir-input"
@@ -449,21 +466,21 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                     type="button"
                     className="btn btn-secondary"
                     onClick={async () => {
-                      const chosen = await pickFolderDialog("Relink Game Directory", relinkPath);
+                      const chosen = await pickFolderDialog(t("onboarding.relinkTitle"), relinkPath);
                       if (chosen) setRelinkPath(chosen);
                     }}
                   >
-                    Browse
+                    {t("common.browse")}
                   </button>
                 </div>
               </div>
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn-secondary" onClick={() => setRelinkTarget(null)}>
-                Cancel
+                {t("common.cancel")}
               </button>
               <button type="submit" className="btn btn-primary" disabled={busy || !relinkPath.trim()}>
-                Save Relink
+                {t("onboarding.saveRelink")}
               </button>
             </div>
           </form>

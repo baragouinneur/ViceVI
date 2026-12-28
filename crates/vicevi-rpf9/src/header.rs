@@ -58,7 +58,8 @@ impl Header {
             return Err(RpfError::InvalidMagic);
         }
         let u16le = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
-        let u32le = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let u32le =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         let u64le = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
 
         let front_size = u32le(0x04);

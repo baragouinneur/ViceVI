@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { X } from "lucide-react";
 import { pickFolderDialog, saveFileDialog } from "./api/dialogs";
 import { isTauriRuntime, setPreviewSandboxMode, viceviApi } from "./api/vicevi";
+import { ArchiveInspectModal, type ArchiveInspectTab } from "./components/ArchiveInspectModal";
 import { DiffCompareModal, type DiffTarget } from "./components/DiffCompareModal";
 import { ExplorerEmptyState } from "./components/ExplorerEmptyState";
-import { ExplorerView } from "./components/ExplorerView";
-import { ModelInspector } from "./components/inspector/ModelInspector";
+import { ExplorerView, type SearchFilters } from "./components/ExplorerView";
 import { MenuBar } from "./components/MenuBar";
 import { ModManagerView } from "./components/ModManagerView";
 import { OnboardingView } from "./components/OnboardingView";
@@ -14,6 +14,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
 import { TopToolbar } from "./components/TopToolbar";
 import { archiveBookmarkKey, useBookmarks, type BookmarkItem } from "./hooks/useBookmarks";
+import { useI18n } from "./i18n";
 import type {
   AppView,
   ArchiveRow,
@@ -28,6 +29,7 @@ import type {
   GameProfile,
   IndexProgress,
   InstalledMod,
+  KeySourceStatus,
   PendingUpdate,
   PlatformKind,
   ProfileValidation,
@@ -35,8 +37,11 @@ import type {
   SortDir,
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
-import { useI18n } from "./i18n";
 import viceviLogo from "./assets/vicevi-logo.png";
+
+const LazyModelInspector = React.lazy(() =>
+  import("./components/inspector/ModelInspector").then((m) => ({ default: m.ModelInspector }))
+);
 
 interface ToastMessage {
   id: number;
@@ -45,15 +50,18 @@ interface ToastMessage {
 }
 
 const PAGE_SIZE = 500;
+const SEARCH_PAGE_SIZE = 250;
 const AUTO_UPDATE_STORAGE_KEY = "vicevi.autoUpdate";
+const EMPTY_SEARCH_FILTERS: SearchFilters = { extension: "", assetKind: "", specCoverage: "" };
 
 export function App() {
-  const [skipMode, setSkipMode] = useState(false);
-  const previewMode = !isTauriRuntime() || skipMode;
+  const previewMode = !isTauriRuntime();
+  const { t } = useI18n();
 
   const [view, setView] = useState<AppView>("onboarding");
   const [profiles, setProfiles] = useState<GameProfile[]>([]);
   const [activeProfile, setActiveProfile] = useState<GameProfile | null>(null);
+  const [keySourceStatus, setKeySourceStatus] = useState<KeySourceStatus | null>(null);
   const [validations, setValidations] = useState<Record<string, ProfileValidation>>({});
   const [detected, setDetected] = useState<DetectedInstallation[]>([]);
 
@@ -70,7 +78,9 @@ export function App() {
   const [sortDir, setSortDir] = useState<SortDir>("asc");
 
   const [searchText, setSearchText] = useState("");
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>(EMPTY_SEARCH_FILTERS);
   const [searchResult, setSearchResult] = useState<SearchResultPage | null>(null);
+  const [searchHasMore, setSearchHasMore] = useState(false);
   const [selectedEntry, setSelectedEntry] = useState<EntryRow | null>(null);
   const [selectedEntryIds, setSelectedEntryIds] = useState<Set<number>>(new Set());
   const lastClickedEntryIdRef = useRef<number | null>(null);
@@ -81,9 +91,11 @@ export function App() {
   const [viewMode, setViewMode] = useState<"list" | "grid">("list");
   const [rightPaneOpen, setRightPaneOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialFocus, setSettingsInitialFocus] = useState<"dict" | "updates" | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<{ archivePath: string; tab: ArchiveInspectTab } | null>(null);
   const [expandedModelOpen, setExpandedModelOpen] = useState(false);
   const [installModSignal, setInstallModSignal] = useState(0);
   const [exportModSignal, setExportModSignal] = useState(0);
@@ -111,7 +123,6 @@ export function App() {
     edit_mode_enabled: false,
     changes: [],
   });
-  const { t } = useI18n();
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [preflight, setPreflight] = useState<DeployPreflight | null>(null);
   const [receipts, setReceipts] = useState<DeployReceipt[]>([]);
@@ -131,8 +142,22 @@ export function App() {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
     window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
+      setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 4500);
+  }, []);
+
+  const refreshKeySourceStatus = useCallback(async (profileId: string) => {
+    try {
+      const status = await viceviApi.getKeySourceStatus(profileId);
+      setKeySourceStatus(status);
+    } catch {
+      setKeySourceStatus(null);
+    }
+  }, []);
+
+  const openSettings = useCallback((focus: "dict" | "updates" | null = null) => {
+    setSettingsInitialFocus(focus);
+    setSettingsOpen(true);
   }, []);
 
   const handleToggleAutoUpdate = useCallback((enabled: boolean) => {
@@ -181,19 +206,22 @@ export function App() {
   const refreshProfileData = useCallback(
     async (profile: GameProfile) => {
       try {
-        const [archList, editWs, modList, pf, recList, status] = await Promise.all([
+        setMaxNestedDepth(profile.max_nested_depth ?? 8);
+        const [archList, editWs, modList, pf, recList, status, keyStatus] = await Promise.all([
           viceviApi.listArchives(profile.id).catch(() => []),
           viceviApi.getEditWorkspace(profile.id).catch(() => ({ edit_mode_enabled: false, changes: [] })),
           viceviApi.listMods(profile.id).catch(() => []),
           viceviApi.checkDeploy(profile.id).catch(() => null),
           viceviApi.listDeployReceipts(profile.id).catch(() => []),
           viceviApi.getIndexStatus(profile.id).catch(() => null),
+          viceviApi.getKeySourceStatus(profile.id).catch(() => null),
         ]);
         setArchives(archList);
         setEditState(editWs);
         setMods(modList);
         setPreflight(pf);
         setReceipts(recList);
+        setKeySourceStatus(keyStatus);
         if (status) setProgress(status);
 
         const defaultArch =
@@ -204,12 +232,15 @@ export function App() {
         if (defaultArch) {
           setArchiveHistory([defaultArch]);
           setHistoryIndex(0);
+        } else {
+          setArchiveHistory([]);
+          setHistoryIndex(-1);
         }
       } catch (err) {
-        pushToast("error", `Failed loading profile data: ${String(err)}`);
+        pushToast("error", `${t("toast.loadProfileFailed")} ${String(err)}`);
       }
     },
-    [pushToast]
+    [pushToast, t]
   );
 
   const loadProfilesAndDetect = useCallback(async () => {
@@ -239,11 +270,14 @@ export function App() {
         if (isTauriRuntime() && vMap[active.id]?.status === "valid") {
           setView("explorer");
         }
+      } else {
+        setActiveProfile(null);
+        setKeySourceStatus(null);
       }
     } catch (err) {
-      pushToast("error", `Initialization failed: ${String(err)}`);
+      pushToast("error", `${t("toast.initFailed")} ${String(err)}`);
     }
-  }, [pushToast, refreshProfileData]);
+  }, [pushToast, refreshProfileData, t]);
 
   useEffect(() => {
     void loadProfilesAndDetect();
@@ -272,7 +306,6 @@ export function App() {
     };
   }, [loadProfilesAndDetect]);
 
-  // Silent background auto-update check & ready listener (VS Code / Discord style)
   useEffect(() => {
     let active = true;
     let unlistenUpdate: (() => void) | undefined;
@@ -308,7 +341,7 @@ export function App() {
             }
           })
           .catch(() => {
-            // Silent failure on startup (offline or dev build without official repo lock).
+            // Silent failure on startup
           });
       }, delayMs);
     }
@@ -320,7 +353,6 @@ export function App() {
     };
   }, [autoUpdateEnabled]);
 
-  // Load paged & sorted entries whenever selected archive or sort changes
   useEffect(() => {
     if (!activeProfile || !selectedArchivePath) {
       setEntries([]);
@@ -345,12 +377,12 @@ export function App() {
         lastClickedEntryIdRef.current = first?.id ?? null;
       })
       .catch((err) => {
-        if (!cancelled) pushToast("error", `Entry load failed: ${String(err)}`);
+        if (!cancelled) pushToast("error", `${t("toast.entryLoadFailed")} ${String(err)}`);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeProfile, selectedArchivePath, sortBy, sortDir, pushToast]);
+  }, [activeProfile, selectedArchivePath, sortBy, sortDir, pushToast, t]);
 
   const handleLoadMore = useCallback(async () => {
     if (!activeProfile || !selectedArchivePath || loadingMore || !hasMore) return;
@@ -368,11 +400,11 @@ export function App() {
       setTotalInArchive(page.total_in_archive);
       setHasMore(page.has_more);
     } catch (err) {
-      pushToast("error", `Failed loading more entries: ${String(err)}`);
+      pushToast("error", `${t("toast.entryLoadFailed")} ${String(err)}`);
     } finally {
       setLoadingMore(false);
     }
-  }, [activeProfile, selectedArchivePath, loadingMore, hasMore, entries.length, sortBy, sortDir, pushToast]);
+  }, [activeProfile, selectedArchivePath, loadingMore, hasMore, entries.length, sortBy, sortDir, pushToast, t]);
 
   const handleChangeSort = useCallback((field: EntrySortField) => {
     setSortBy((prevField) => {
@@ -386,7 +418,7 @@ export function App() {
   }, []);
 
   const loadPreview = useCallback(
-    async (entry: EntryRow | null, hexOffset = 0) => {
+    async (entry: EntryRow | null, hexOffset = 0, textureOffset?: number) => {
       if (!activeProfile || !entry) {
         setPreview(null);
         return;
@@ -398,17 +430,20 @@ export function App() {
           entry.archive_path,
           entry.name64_hex,
           entry.type_id,
-          hexOffset
+          hexOffset,
+          false,
+          textureOffset,
+          textureOffset !== undefined ? 64 : undefined
         );
         setPreview(res);
       } catch (err) {
-        pushToast("error", `Preview failed: ${String(err)}`);
+        pushToast("error", `${t("toast.previewFailed")} ${String(err)}`);
         setPreview(null);
       } finally {
         setPreviewLoading(false);
       }
     },
-    [activeProfile, pushToast]
+    [activeProfile, pushToast, t]
   );
 
   useEffect(() => {
@@ -418,6 +453,7 @@ export function App() {
   const navigateArchive = useCallback(
     (virtualPath: string) => {
       setSearchResult(null);
+      setSearchHasMore(false);
       setSelectedArchivePath(virtualPath);
       const label = virtualPath.split("/").pop() || virtualPath;
       recordRecent({
@@ -484,59 +520,96 @@ export function App() {
           entryName64Hex,
           typeId
         );
-        pushToast("success", `Revealed: ${path}`);
+        pushToast("success", `${t("toast.revealed")} ${path}`);
       } catch (err) {
-        pushToast("error", `Could not open OS file manager: ${String(err)}`);
+        pushToast("error", `${t("toast.revealFailed")} ${String(err)}`);
       }
     },
-    [activeProfile, pushToast]
+    [activeProfile, pushToast, t]
   );
 
   const handleCopyText = useCallback(
     async (value: string, label: string) => {
       try {
         await navigator.clipboard.writeText(value);
-        pushToast("success", `Copied ${label}: ${value}`);
+        pushToast("success", `${t("toast.copied")} ${label}: ${value}`);
       } catch {
         pushToast("warn", `${label}: ${value}`);
       }
     },
-    [pushToast]
+    [pushToast, t]
   );
 
   const handleOpenProfile = useCallback(
     async (profileId: string) => {
       try {
         setPreviewSandboxMode(false);
-        setSkipMode(false);
         const prof = await viceviApi.setActiveProfile(profileId);
         setActiveProfile(prof);
         await refreshProfileData(prof);
         setView("explorer");
-        pushToast("success", `Opened profile: ${prof.name}`);
+        pushToast("success", `${t("toast.openedProfile")} ${prof.name}`);
       } catch (err) {
         pushToast("error", String(err));
       }
     },
-    [refreshProfileData, pushToast]
+    [refreshProfileData, pushToast, t]
   );
 
   const handleAddProfile = useCallback(
     async (name: string, gameDir: string, platform: PlatformKind) => {
-      setPreviewSandboxMode(false);
-      setSkipMode(false);
-      const prof = await viceviApi.addProfile(name, gameDir, platform);
-      await loadProfilesAndDetect();
-      setActiveProfile(prof);
-      await refreshProfileData(prof);
-      setView("explorer");
-      pushToast("success", `Added profile: ${prof.name}`);
+      try {
+        setPreviewSandboxMode(false);
+        const prof = await viceviApi.addProfile(name, gameDir, platform);
+        await loadProfilesAndDetect();
+        setActiveProfile(prof);
+        await refreshProfileData(prof);
+        setView("explorer");
+        pushToast("success", `${t("toast.addedProfile")} ${prof.name}`);
+      } catch (err) {
+        pushToast("error", String(err));
+      }
     },
-    [loadProfilesAndDetect, refreshProfileData, pushToast]
+    [loadProfilesAndDetect, refreshProfileData, pushToast, t]
+  );
+
+  const handleRemoveProfile = useCallback(
+    async (profileId: string, deleteData: boolean) => {
+      try {
+        await viceviApi.removeProfile(profileId, deleteData);
+        pushToast("success", t("toast.profileDeleted"));
+        await loadProfilesAndDetect();
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+    },
+    [loadProfilesAndDetect, pushToast, t]
+  );
+
+  const handleSaveProfileSettings = useCallback(
+    async (settings: {
+      externalTablesPath: string | null;
+      externalKeysPath: string | null;
+      maxNestedDepth: number;
+    }) => {
+      if (!activeProfile) return;
+      const updated = await viceviApi.updateProfileSettings(
+        activeProfile.id,
+        settings.externalTablesPath,
+        settings.externalKeysPath,
+        settings.maxNestedDepth
+      );
+      setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setActiveProfile(updated);
+      setMaxNestedDepth(updated.max_nested_depth ?? settings.maxNestedDepth);
+      await refreshKeySourceStatus(updated.id);
+      pushToast("success", t("settings.settingsSaved"));
+    },
+    [activeProfile, refreshKeySourceStatus, pushToast, t]
   );
 
   const handleSelectGameFolder = useCallback(async () => {
-    const folder = await pickFolderDialog("Select GTA VI Game Installation Folder");
+    const folder = await pickFolderDialog(t("menu.openGameFolder"));
     if (!folder) return;
     try {
       const seg = folder.split(/[\\/]/).filter(Boolean).pop() ?? "Installation";
@@ -544,54 +617,60 @@ export function App() {
       await loadProfilesAndDetect();
       setActiveProfile(prof);
       setView("explorer");
-      pushToast("success", `Mounted ${prof.name} — starting archive scan…`);
+      pushToast("success", t("toast.mountedScan"));
       await viceviApi.startIndex(prof.id, false, maxNestedDepth);
       await refreshProfileData(prof);
     } catch (err) {
-      pushToast("error", `Failed opening game folder: ${String(err)}`);
+      pushToast("error", `${t("toast.openFolderFailed")} ${String(err)}`);
     }
-  }, [loadProfilesAndDetect, maxNestedDepth, refreshProfileData, pushToast]);
+  }, [loadProfilesAndDetect, maxNestedDepth, refreshProfileData, pushToast, t]);
 
   const handleSkipOnboarding = useCallback(async () => {
-    setSkipMode(false);
     setActiveProfile(null);
+    setKeySourceStatus(null);
     setArchives([]);
     setEntries([]);
     setSelectedEntry(null);
     setSelectedEntryIds(new Set());
     setPreview(null);
     setView("explorer");
-    pushToast("warn", "No game folder selected — pick a folder or launch Dev Sandbox anytime.");
-  }, [pushToast]);
+    pushToast("warn", t("toast.noFolderWarn"));
+  }, [pushToast, t]);
 
   const handleLaunchDevSandbox = useCallback(
     async (customDir?: string, reset = false) => {
       setPreviewSandboxMode(false);
-      setSkipMode(false);
       try {
         const prof = await viceviApi.launchDevSandbox(customDir, reset);
         await loadProfilesAndDetect();
         setActiveProfile(prof);
         await refreshProfileData(prof);
         setView("explorer");
-        pushToast("success", "Dev Sandbox ready: 5 RPF9 archives + 2 auto-merge test mods indexed");
+        pushToast("success", t("toast.sandboxReady"));
       } catch (err) {
-        pushToast("error", `Dev Sandbox failed: ${String(err)}`);
+        pushToast("error", `${t("toast.sandboxFailed")} ${String(err)}`);
       }
     },
-    [loadProfilesAndDetect, refreshProfileData, pushToast]
+    [loadProfilesAndDetect, refreshProfileData, pushToast, t]
   );
 
   const handleRelinkProfile = useCallback(
     async (profileId: string, newDir: string) => {
-      const updated = await viceviApi.relinkProfile(profileId, newDir);
-      const v = await viceviApi.validateProfile(updated.id);
-      setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      setValidations((prev) => ({ ...prev, [updated.id]: v }));
-      if (activeProfile?.id === updated.id) setActiveProfile(updated);
-      pushToast("success", `Relinked folder to ${newDir}`);
+      try {
+        const updated = await viceviApi.relinkProfile(profileId, newDir);
+        const v = await viceviApi.validateProfile(updated.id);
+        setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        setValidations((prev) => ({ ...prev, [updated.id]: v }));
+        if (activeProfile?.id === updated.id) {
+          setActiveProfile(updated);
+          await refreshKeySourceStatus(updated.id);
+        }
+        pushToast("success", `${t("toast.relinked")} ${newDir}`);
+      } catch (err) {
+        pushToast("error", String(err));
+      }
     },
-    [activeProfile, pushToast]
+    [activeProfile, refreshKeySourceStatus, pushToast, t]
   );
 
   const handleStartIndex = useCallback(
@@ -602,35 +681,67 @@ export function App() {
         setProgress(final);
         const archList = await viceviApi.listArchives(activeProfile.id);
         setArchives(archList);
-        pushToast("success", `Indexed ${final.entries_indexed} entries across ${final.archives_done} archives`);
+        pushToast("success", `${t("toast.indexed")}: ${final.entries_indexed} / ${final.archives_done}`);
       } catch (err) {
-        pushToast("error", `Indexing failed: ${String(err)}`);
+        pushToast("error", `${t("toast.indexFailed")} ${String(err)}`);
       }
     },
-    [activeProfile, maxNestedDepth, pushToast]
+    [activeProfile, maxNestedDepth, pushToast, t]
   );
 
-  const handleSearchSubmit = useCallback(async () => {
-    if (!activeProfile || view !== "explorer") return;
-    if (!searchText.trim()) {
-      setSearchResult(null);
-      return;
-    }
-    try {
-      const res = await viceviApi.searchEntries(activeProfile.id, {
-        text: searchText.trim(),
-        limit: 250,
-        sort_by: sortBy,
-        sort_dir: sortDir,
-      });
-      setSearchResult(res);
-      const first = res.items[0] ?? null;
-      setSelectedEntry(first);
-      setSelectedEntryIds(first ? new Set([first.id]) : new Set());
-    } catch (err) {
-      pushToast("error", `Search failed: ${String(err)}`);
-    }
-  }, [activeProfile, view, searchText, sortBy, sortDir, pushToast]);
+  const runSearch = useCallback(
+    async (offset = 0, filtersOverride?: SearchFilters) => {
+      if (!activeProfile || view !== "explorer") return;
+      const activeFilters = filtersOverride ?? searchFilters;
+      const hasFilters = Boolean(
+        activeFilters.extension.trim() || activeFilters.assetKind || activeFilters.specCoverage
+      );
+      if (!searchText.trim() && !hasFilters) {
+        setSearchResult(null);
+        setSearchHasMore(false);
+        return;
+      }
+      if (offset > 0) setLoadingMore(true);
+      try {
+        const res = await viceviApi.searchEntries(activeProfile.id, {
+          text: searchText.trim(),
+          extension: activeFilters.extension.trim() || null,
+          asset_kind: activeFilters.assetKind || null,
+          spec_coverage: activeFilters.specCoverage || null,
+          limit: SEARCH_PAGE_SIZE,
+          offset,
+          sort_by: sortBy,
+          sort_dir: sortDir,
+        });
+        setSearchHasMore(res.items.length >= SEARCH_PAGE_SIZE);
+        if (offset > 0) {
+          setSearchResult((prev) =>
+            prev
+              ? {
+                  ...res,
+                  items: [...prev.items, ...res.items],
+                  total_returned: prev.items.length + res.items.length,
+                }
+              : res
+          );
+        } else {
+          setSearchResult(res);
+          const first = res.items[0] ?? null;
+          setSelectedEntry(first);
+          setSelectedEntryIds(first ? new Set([first.id]) : new Set());
+        }
+      } catch (err) {
+        pushToast("error", `${t("toast.searchFailed")} ${String(err)}`);
+      } finally {
+        if (offset > 0) setLoadingMore(false);
+      }
+    },
+    [activeProfile, view, searchText, searchFilters, sortBy, sortDir, pushToast, t]
+  );
+
+  const handleSearchSubmit = useCallback(() => {
+    void runSearch(0);
+  }, [runSearch]);
 
   const handleToggleEditMode = useCallback(async () => {
     if (!activeProfile) return;
@@ -638,14 +749,11 @@ export function App() {
     try {
       const ws = await viceviApi.setEditMode(activeProfile.id, next);
       setEditState(ws);
-      pushToast(
-        next ? "warn" : "success",
-        next ? "Edit Mode ON — safe sandbox (mods/workspace/)" : "Edit Mode OFF — Read-Only"
-      );
+      pushToast(next ? "warn" : "success", next ? t("toast.editOn") : t("toast.editOff"));
     } catch (err) {
       pushToast("error", String(err));
     }
-  }, [activeProfile, editState.edit_mode_enabled, pushToast]);
+  }, [activeProfile, editState.edit_mode_enabled, pushToast, t]);
 
   const handleSelectEntry = useCallback(
     (entry: EntryRow, opts?: { ctrl?: boolean; shift?: boolean; visible?: EntryRow[] }) => {
@@ -691,7 +799,7 @@ export function App() {
     async (itemsToExtract: EntryRow[]) => {
       if (!activeProfile || itemsToExtract.length === 0) return;
       const destDir = await pickFolderDialog(
-        `Choose Output Folder for ${itemsToExtract.length} Entries`,
+        t("explorer.extractSelected"),
         `${activeProfile.game_dir}/extracted`
       );
       if (!destDir) return;
@@ -709,16 +817,16 @@ export function App() {
         if (res.errors.length > 0) {
           pushToast(
             "warn",
-            `Extracted ${res.extracted}/${itemsToExtract.length} entries (${res.errors.length} failed)`
+            `${t("toast.extracted")} ${res.extracted}/${itemsToExtract.length} (${res.errors.length})`
           );
         } else {
-          pushToast("success", `Extracted ${res.extracted} entries to ${res.dest_dir}`);
+          pushToast("success", `${t("toast.extracted")} ${res.extracted} → ${res.dest_dir}`);
         }
       } catch (err) {
-        pushToast("error", `Batch extract failed: ${String(err)}`);
+        pushToast("error", `${t("toast.batchFailed")} ${String(err)}`);
       }
     },
-    [activeProfile, pushToast]
+    [activeProfile, pushToast, t]
   );
 
   const handleExtract = useCallback(async () => {
@@ -732,7 +840,7 @@ export function App() {
     if (!selectedEntry) return;
     try {
       const chosen = await saveFileDialog(
-        `Extract ${selectedEntry.display_name}`,
+        selectedEntry.display_name,
         `${activeProfile.game_dir}/extracted/${selectedEntry.display_name}`
       );
       if (!chosen) return;
@@ -743,11 +851,11 @@ export function App() {
         selectedEntry.type_id,
         chosen
       );
-      pushToast("success", `Extracted ${selectedEntry.display_name} (${res.bytes_written} B)`);
+      pushToast("success", `${t("toast.extracted")} ${selectedEntry.display_name} (${res.bytes_written} B)`);
     } catch (err) {
-      pushToast("error", `Extract failed: ${String(err)}`);
+      pushToast("error", `${t("toast.extractFailed")} ${String(err)}`);
     }
-  }, [activeProfile, searchResult, entries, selectedEntryIds, selectedEntry, handleBatchExtract, pushToast]);
+  }, [activeProfile, searchResult, entries, selectedEntryIds, selectedEntry, handleBatchExtract, pushToast, t]);
 
   const handleExportTextureDds = useCallback(
     async (textureIndex: number) => {
@@ -761,12 +869,12 @@ export function App() {
           textureIndex
         );
         triggerDownloadBase64(bin.data_base64, bin.filename, bin.mime);
-        pushToast("success", `Exported DX10 DDS: ${bin.filename}`);
+        pushToast("success", `${t("toast.exportedDds")} ${bin.filename}`);
       } catch (err) {
-        pushToast("error", `DDS export failed: ${String(err)}`);
+        pushToast("error", `${t("toast.ddsFailed")} ${String(err)}`);
       }
     },
-    [activeProfile, selectedEntry, pushToast]
+    [activeProfile, selectedEntry, pushToast, t]
   );
 
   const handleReplaceTexture = useCallback(
@@ -785,19 +893,13 @@ export function App() {
         );
         setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
         await loadPreview(selectedEntry, 0);
-        if (res.auto_enabled_edit_mode) {
-          pushToast("warn", `Edit Mode enabled automatically — staged ${selectedEntry.display_name} in mods/workspace/`);
-        } else {
-          pushToast("success", `Staged texture replacement for ${selectedEntry.display_name}`);
-        }
-        if (res.warning) {
-          pushToast("warn", res.warning);
-        }
+        pushToast(res.auto_enabled_edit_mode ? "warn" : "success", res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk"));
+        if (res.warning) pushToast("warn", res.warning);
       } catch (err) {
         pushToast("error", String(err));
       }
     },
-    [activeProfile, selectedEntry, loadPreview, pushToast]
+    [activeProfile, selectedEntry, loadPreview, pushToast, t]
   );
 
   const handleReplaceAudioWav = useCallback(
@@ -815,16 +917,12 @@ export function App() {
         );
         setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
         await loadPreview(selectedEntry, 0);
-        if (res.auto_enabled_edit_mode) {
-          pushToast("warn", `Edit Mode enabled automatically — staged WAV replacement in mods/workspace/`);
-        } else {
-          pushToast("success", `Staged audio stream replacement for ${selectedEntry.display_name}`);
-        }
+        pushToast(res.auto_enabled_edit_mode ? "warn" : "success", res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk"));
       } catch (err) {
         pushToast("error", String(err));
       }
     },
-    [activeProfile, selectedEntry, loadPreview, pushToast]
+    [activeProfile, selectedEntry, loadPreview, pushToast, t]
   );
 
   const handleReplaceRawBin = useCallback(
@@ -841,49 +939,57 @@ export function App() {
         );
         setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
         await loadPreview(selectedEntry, 0);
-        if (res.auto_enabled_edit_mode) {
-          pushToast("warn", `Edit Mode enabled automatically — staged raw .bin in mods/workspace/`);
-        } else {
-          pushToast("success", `Staged raw binary replacement for ${selectedEntry.display_name}`);
-        }
+        pushToast(res.auto_enabled_edit_mode ? "warn" : "success", res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk"));
       } catch (err) {
         pushToast("error", String(err));
       }
     },
-    [activeProfile, selectedEntry, loadPreview, pushToast]
+    [activeProfile, selectedEntry, loadPreview, pushToast, t]
   );
 
   const handleStageTextEdit = async (newText: string) => {
     if (!activeProfile || !selectedEntry) return;
-    await viceviApi.stageTextEdit(
-      activeProfile.id,
-      selectedEntry.archive_path,
-      selectedEntry.display_name,
-      selectedEntry.name64_hex,
-      selectedEntry.type_id,
-      newText
-    );
-    const ws = await viceviApi.getEditWorkspace(activeProfile.id);
-    setEditState(ws);
-    await loadPreview(selectedEntry, 0);
-    pushToast("success", `Staged ${selectedEntry.display_name} in mods/workspace/`);
+    try {
+      await viceviApi.stageTextEdit(
+        activeProfile.id,
+        selectedEntry.archive_path,
+        selectedEntry.display_name,
+        selectedEntry.name64_hex,
+        selectedEntry.type_id,
+        newText
+      );
+      const ws = await viceviApi.getEditWorkspace(activeProfile.id);
+      setEditState(ws);
+      await loadPreview(selectedEntry, 0);
+      pushToast("success", t("toast.stagedOk"));
+    } catch (err) {
+      pushToast("error", String(err));
+    }
   };
 
   const handleRevertChange = async (archiveRelPath: string, changeId: string) => {
     if (!activeProfile) return;
-    await viceviApi.revertStagedChange(activeProfile.id, archiveRelPath, changeId);
-    setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
-    await loadPreview(selectedEntry, 0);
-    pushToast("success", "Reverted staged edit");
+    try {
+      await viceviApi.revertStagedChange(activeProfile.id, archiveRelPath, changeId);
+      setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
+      await loadPreview(selectedEntry, 0);
+      pushToast("success", t("toast.reverted"));
+    } catch (err) {
+      pushToast("error", String(err));
+    }
   };
 
   const handleRevertAll = useCallback(async () => {
     if (!activeProfile) return;
-    const ws = await viceviApi.revertAllStagedChanges(activeProfile.id);
-    setEditState(ws);
-    await loadPreview(selectedEntry, 0);
-    pushToast("success", "Cleared all staged edits");
-  }, [activeProfile, loadPreview, selectedEntry, pushToast]);
+    try {
+      const ws = await viceviApi.revertAllStagedChanges(activeProfile.id);
+      setEditState(ws);
+      await loadPreview(selectedEntry, 0);
+      pushToast("success", t("toast.revertedAll"));
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  }, [activeProfile, loadPreview, selectedEntry, pushToast, t]);
 
   const handleExportAsMod = async (
     modName: string,
@@ -893,41 +999,48 @@ export function App() {
     installIntoManager: boolean
   ) => {
     if (!activeProfile) return;
-    const dir = await viceviApi.exportStagedAsMod(
-      activeProfile.id,
-      modName,
-      version,
-      description,
-      outDir,
-      installIntoManager
-    );
-    setMods(await viceviApi.listMods(activeProfile.id));
-    setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-    pushToast("success", `Exported mod package to ${dir}`);
+    try {
+      const dir = await viceviApi.exportStagedAsMod(
+        activeProfile.id,
+        modName,
+        version,
+        description,
+        outDir,
+        installIntoManager
+      );
+      setMods(await viceviApi.listMods(activeProfile.id));
+      setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+      pushToast("success", `${t("toast.exportedMod")} ${dir}`);
+    } catch (err) {
+      pushToast("error", String(err));
+    }
   };
 
   const handleRenameLabel = async (newLabel: string) => {
     if (!activeProfile || !selectedEntry) return;
-    await viceviApi.setCustomLabel(
-      activeProfile.id,
-      selectedEntry.name64_hex,
-      selectedEntry.joaat_hex,
-      newLabel
-    );
-    setEntries((prev) =>
-      prev.map((e) =>
-        e.id === selectedEntry.id
-          ? { ...e, display_name: newLabel, name_source: "custom_label" }
-          : e
-      )
-    );
-    setSelectedEntry((prev) =>
-      prev ? { ...prev, display_name: newLabel, name_source: "custom_label" } : null
-    );
-    pushToast("success", `Saved custom label: ${newLabel}`);
+    try {
+      await viceviApi.setCustomLabel(
+        activeProfile.id,
+        selectedEntry.name64_hex,
+        selectedEntry.joaat_hex,
+        newLabel
+      );
+      setEntries((prev) =>
+        prev.map((e) =>
+          e.id === selectedEntry.id
+            ? { ...e, display_name: newLabel, name_source: "custom_label" }
+            : e
+        )
+      );
+      setSelectedEntry((prev) =>
+        prev ? { ...prev, display_name: newLabel, name_source: "custom_label" } : null
+      );
+      pushToast("success", `${t("toast.savedLabel")} ${newLabel}`);
+    } catch (err) {
+      pushToast("error", String(err));
+    }
   };
 
-  // Global desktop keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -935,15 +1048,29 @@ export function App() {
         target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
       const ctrl = e.ctrlKey || e.metaKey;
 
+      if (e.key === "Escape") {
+        if (shortcutsOpen) {
+          e.preventDefault();
+          setShortcutsOpen(false);
+        } else if (aboutOpen) {
+          e.preventDefault();
+          setAboutOpen(false);
+        } else if (expandedModelOpen) {
+          e.preventDefault();
+          setExpandedModelOpen(false);
+        }
+        return;
+      }
+
       if (ctrl && e.key.toLowerCase() === "o") {
         e.preventDefault();
         void handleSelectGameFolder();
       } else if (ctrl && e.shiftKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
-        setSettingsOpen(true);
+        openSettings(null);
       } else if (ctrl && e.key === ",") {
         e.preventDefault();
-        setSettingsOpen(true);
+        openSettings(null);
       } else if (e.key === "F6" && activeProfile) {
         e.preventDefault();
         void handleToggleEditMode();
@@ -967,9 +1094,20 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeProfile, view, searchResult, entries, handleSelectGameFolder, handleToggleEditMode, handleStartIndex]);
+  }, [
+    activeProfile,
+    view,
+    searchResult,
+    entries,
+    shortcutsOpen,
+    aboutOpen,
+    expandedModelOpen,
+    handleSelectGameFolder,
+    handleToggleEditMode,
+    handleStartIndex,
+    openSettings,
+  ]);
 
-  // Native Tauri OS Drag & Drop listener
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
@@ -989,17 +1127,22 @@ export function App() {
               const mod = await viceviApi.installModPackage(activeProfile.id, dropped);
               setMods(await viceviApi.listMods(activeProfile.id));
               setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-              pushToast("success", `Installed mod from drop: ${mod.name}`);
+              pushToast("success", `${t("toast.installedMod")} ${mod.name}`);
             } catch (err) {
-              pushToast("error", `Mod drop failed: ${String(err)}`);
+              pushToast("error", String(err));
             }
-          } else if (lower.endsWith(".txt") || lower.endsWith(".csv")) {
+          } else if (
+            lower.endsWith(".txt") ||
+            lower.endsWith(".csv") ||
+            lower.endsWith(".tsv") ||
+            lower.endsWith(".gz")
+          ) {
             setDroppedDictPath(dropped);
             try {
               const stats = await viceviApi.importNameDictionary(activeProfile.id, dropped);
-              pushToast("success", `Imported dictionary (+${stats.entries_added} hashes)`);
+              pushToast("success", `${t("toast.dictImported")} (+${stats.entries_added}, ${stats.entries_updated ?? 0})`);
             } catch (err) {
-              pushToast("error", `Dictionary import failed: ${String(err)}`);
+              pushToast("error", `${t("toast.dictFailed")} ${String(err)}`);
             }
           } else if ((lower.endsWith(".png") || lower.endsWith(".dds")) && preview?.payload.type === "textures") {
             await handleReplaceTexture(
@@ -1019,15 +1162,52 @@ export function App() {
     return () => {
       unlisten?.();
     };
-  }, [activeProfile, preview, handleReplaceTexture, handleReplaceAudioWav, pushToast]);
+  }, [activeProfile, preview, handleReplaceTexture, handleReplaceAudioWav, pushToast, t]);
 
   const breadcrumbs = useMemo(() => {
     if (!activeProfile) return [];
     if (view === "mods") return ["mods", "load_order.json"];
     if (!selectedArchivePath) return [];
-    const segs = selectedArchivePath.split("/");
-    return segs.length > 2 ? [segs[segs.length - 2], segs[segs.length - 1]] : segs;
+    return selectedArchivePath.split("/");
   }, [activeProfile, view, selectedArchivePath]);
+
+  const handleNavigateBreadcrumb = useCallback(
+    (idx: number) => {
+      if (view !== "explorer" || !selectedArchivePath) return;
+      const segs = selectedArchivePath.split("/");
+      const targetPath = segs.slice(0, idx + 1).join("/");
+      const match = archives.find((a) => a.virtual_path === targetPath);
+      if (match) {
+        navigateArchive(match.virtual_path);
+      } else {
+        setSearchResult(null);
+        setSearchHasMore(false);
+      }
+    },
+    [view, selectedArchivePath, archives, navigateArchive]
+  );
+
+  const handleUp = useCallback(() => {
+    if (!selectedArchivePath) return;
+    const parts = selectedArchivePath.split("/");
+    for (let i = parts.length - 1; i >= 1; i -= 1) {
+      const parent = parts.slice(0, i).join("/");
+      const match = archives.find((a) => a.virtual_path === parent);
+      if (match) {
+        navigateArchive(match.virtual_path);
+        return;
+      }
+    }
+  }, [selectedArchivePath, archives, navigateArchive]);
+
+  const canUp = useMemo(() => {
+    if (!selectedArchivePath || !selectedArchivePath.includes("/")) return false;
+    const parts = selectedArchivePath.split("/");
+    for (let i = parts.length - 1; i >= 1; i -= 1) {
+      if (archives.some((a) => a.virtual_path === parts.slice(0, i).join("/"))) return true;
+    }
+    return false;
+  }, [selectedArchivePath, archives]);
 
   const enabledModsCount = useMemo(() => mods.filter((m) => m.enabled).length, [mods]);
 
@@ -1048,10 +1228,13 @@ export function App() {
         applyingUpdate={applyingUpdate}
         onApplyPendingUpdate={() => void handleApplyPendingUpdate()}
         onOpenGameFolder={() => void handleSelectGameFolder()}
-        onManageProfiles={() => setSettingsOpen(true)}
+        onManageProfiles={() => openSettings(null)}
         onLaunchDevSandbox={() => void handleLaunchDevSandbox()}
-        onExportModPackage={() => setExportModSignal((n) => n + 1)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onExportModPackage={() => {
+          setView("explorer");
+          setExportModSignal((n) => n + 1);
+        }}
+        onOpenSettings={() => openSettings(null)}
         onExitApp={() => void viceviApi.exitApp()}
         onToggleEditMode={() => void handleToggleEditMode()}
         onRevertAllStaged={() => void handleRevertAll()}
@@ -1064,8 +1247,24 @@ export function App() {
         onToggleViewMode={() => setViewMode((m) => (m === "list" ? "grid" : "list"))}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
         onRefreshIndex={() => void handleStartIndex(false)}
+        onImportHashDict={() => openSettings("dict")}
+        onVerifyArchiveIntegrity={() => {
+          const arch = selectedArchivePath ?? archives[0]?.virtual_path;
+          if (arch) setInspectTarget({ archivePath: arch, tab: "integrity" });
+        }}
+        onVerifyPreFlight={() => {
+          if (!activeProfile) return;
+          setView("mods");
+          viceviApi
+            .checkDeploy(activeProfile.id)
+            .then((pf) => {
+              setPreflight(pf);
+              pushToast(pf.ok ? "success" : "warn", pf.ok ? t("toast.preflightOk") : t("toast.preflightIssues"));
+            })
+            .catch((err) => pushToast("error", String(err)));
+        }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
-        onCheckForUpdates={() => setSettingsOpen(true)}
+        onCheckForUpdates={() => openSettings("updates")}
         onOpenAbout={() => setAboutOpen(true)}
       />
 
@@ -1075,13 +1274,16 @@ export function App() {
         activeProfile={activeProfile}
         activeModsCount={enabledModsCount}
         breadcrumbs={breadcrumbs}
+        onNavigateBreadcrumb={handleNavigateBreadcrumb}
         canBack={historyIndex > 0}
         canForward={historyIndex >= 0 && historyIndex < archiveHistory.length - 1}
-        canUp={!!selectedArchivePath && selectedArchivePath.includes("/")}
+        canUp={canUp}
         onBack={() => {
           if (historyIndex > 0) {
             const ni = historyIndex - 1;
             setHistoryIndex(ni);
+            setSearchResult(null);
+            setSearchHasMore(false);
             setSelectedArchivePath(archiveHistory[ni]);
           }
         }}
@@ -1089,24 +1291,21 @@ export function App() {
           if (historyIndex < archiveHistory.length - 1) {
             const ni = historyIndex + 1;
             setHistoryIndex(ni);
+            setSearchResult(null);
+            setSearchHasMore(false);
             setSelectedArchivePath(archiveHistory[ni]);
           }
         }}
-        onUp={() => {
-          if (!selectedArchivePath) return;
-          const parts = selectedArchivePath.split("/");
-          if (parts.length > 1) {
-            const parent = parts.slice(0, -1).join("/");
-            const match = archives.find((a) => a.virtual_path === parent);
-            if (match) navigateArchive(match.virtual_path);
-          }
-        }}
+        onUp={handleUp}
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
         searchText={searchText}
-        onSearchChange={(t) => {
-          setSearchText(t);
-          if (!t.trim()) setSearchResult(null);
+        onSearchChange={(val) => {
+          setSearchText(val);
+          if (!val.trim() && !searchFilters.extension && !searchFilters.assetKind && !searchFilters.specCoverage) {
+            setSearchResult(null);
+            setSearchHasMore(false);
+          }
         }}
         onSearchSubmit={handleSearchSubmit}
         onExtract={() => void handleExtract()}
@@ -1117,7 +1316,7 @@ export function App() {
         onToggleEditMode={() => void handleToggleEditMode()}
         rightPaneOpen={rightPaneOpen}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings(null)}
         onSkipToExplorer={() => void handleSkipOnboarding()}
         hasPendingUpdate={!!pendingUpdate}
       />
@@ -1147,7 +1346,7 @@ export function App() {
             void handleAddProfile(`GTA VI — ${inst.source}`, inst.path, inst.platform)
           }
           onOpenSavedProfile={(id) => void handleOpenProfile(id)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettings(null)}
         />
       )}
 
@@ -1166,9 +1365,16 @@ export function App() {
           sortDir={sortDir}
           onChangeSort={handleChangeSort}
           searchResult={searchResult}
+          searchFilters={searchFilters}
+          onChangeSearchFilters={setSearchFilters}
+          onApplySearchFilters={() => void runSearch(0)}
+          onLoadMoreSearch={() => void runSearch(searchResult?.items.length ?? 0)}
+          searchHasMore={searchHasMore}
           onClearSearch={() => {
             setSearchResult(null);
+            setSearchHasMore(false);
             setSearchText("");
+            setSearchFilters(EMPTY_SEARCH_FILTERS);
           }}
           selectedEntry={selectedEntry}
           selectedEntryIds={selectedEntryIds}
@@ -1187,11 +1393,12 @@ export function App() {
           isFavorite={isFavorite}
           onToggleFavorite={(item) => {
             const added = toggleFavorite(item);
-            pushToast("success", added ? `Pinned to Favorites: ${item.label}` : `Removed from Favorites: ${item.label}`);
+            pushToast("success", added ? `${t("toast.pinned")} ${item.label}` : `${t("toast.unpinned")} ${item.label}`);
           }}
           onRemoveFavorite={removeFavorite}
           onOpenBookmark={handleOpenBookmark}
           onOpenDiff={(target) => setDiffTarget(target)}
+          onInspectArchive={(archivePath, tab) => setInspectTarget({ archivePath, tab })}
           onRevealInOs={(kind, archPath, hash, tid) => void handleRevealInOs(kind, archPath, hash, tid)}
           onCopyText={(val, lbl) => void handleCopyText(val, lbl)}
           onExtract={() => void handleExtract()}
@@ -1199,6 +1406,7 @@ export function App() {
           onStageTextEdit={handleStageTextEdit}
           onExportTextureDds={handleExportTextureDds}
           onReplaceTexture={handleReplaceTexture}
+          onPageTextures={(newOff) => void loadPreview(selectedEntry, 0, newOff)}
           onReplaceAudioWav={handleReplaceAudioWav}
           onReplaceRawBin={handleReplaceRawBin}
           onActiveTextureIndexChange={(idx) => {
@@ -1240,43 +1448,69 @@ export function App() {
           rightPaneOpen={rightPaneOpen}
           installSignal={installModSignal}
           onToggleMod={async (modId, enabled) => {
-            await viceviApi.setModEnabled(activeProfile.id, modId, enabled);
-            setMods(await viceviApi.listMods(activeProfile.id));
-            setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+            try {
+              await viceviApi.setModEnabled(activeProfile.id, modId, enabled);
+              setMods(await viceviApi.listMods(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+            } catch (err) {
+              pushToast("error", String(err));
+            }
           }}
           onReorderMods={async (orderedIds) => {
-            const next = await viceviApi.reorderMods(activeProfile.id, orderedIds);
-            setMods(next);
-            setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+            try {
+              const next = await viceviApi.reorderMods(activeProfile.id, orderedIds);
+              setMods(next);
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+            } catch (err) {
+              pushToast("error", String(err));
+            }
+          }}
+          onUninstallMod={async (modId) => {
+            try {
+              await viceviApi.uninstallMod(activeProfile.id, modId);
+              setMods(await viceviApi.listMods(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              pushToast("success", t("toast.uninstalledMod"));
+            } catch (err) {
+              pushToast("error", String(err));
+            }
           }}
           onInstallModPackage={async (pkgPath) => {
             try {
               const mod = await viceviApi.installModPackage(activeProfile.id, pkgPath);
               setMods(await viceviApi.listMods(activeProfile.id));
               setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-              pushToast("success", `Installed mod: ${mod.name}`);
+              pushToast("success", `${t("toast.installedMod")} ${mod.name}`);
             } catch (err) {
-              pushToast("error", `Install failed: ${String(err)}`);
+              pushToast("error", String(err));
             }
           }}
           onRefreshPreflight={async () => {
-            const pf = await viceviApi.checkDeploy(activeProfile.id);
-            setPreflight(pf);
-            pushToast(pf.ok ? "success" : "warn", pf.ok ? "Pre-flight passed" : "Pre-flight found issues");
+            try {
+              const pf = await viceviApi.checkDeploy(activeProfile.id);
+              setPreflight(pf);
+              pushToast(pf.ok ? "success" : "warn", pf.ok ? t("toast.preflightOk") : t("toast.preflightIssues"));
+            } catch (err) {
+              pushToast("error", String(err));
+            }
           }}
           onDeploy={async (targetDir, confirmOriginal) => {
             try {
               const rec = await viceviApi.deployMods(activeProfile.id, targetDir, confirmOriginal);
               setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
-              pushToast("success", `Deployed ${rec.written_files.length} archives (receipt #${rec.id})`);
+              pushToast("success", `${t("toast.deployed")} #${rec.id}`);
             } catch (err) {
-              pushToast("error", `Deploy refused: ${String(err)}`);
+              pushToast("error", `${t("toast.deployRefused")} ${String(err)}`);
             }
           }}
           onRollback={async (receiptId) => {
-            await viceviApi.rollbackDeploy(activeProfile.id, receiptId);
-            setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
-            pushToast("success", `Rolled back receipt #${receiptId}`);
+            try {
+              await viceviApi.rollbackDeploy(activeProfile.id, receiptId);
+              setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
+              pushToast("success", `${t("toast.rolledBack")} #${receiptId}`);
+            } catch (err) {
+              pushToast("error", String(err));
+            }
           }}
           onOpenExplorer={() => setView("explorer")}
         />
@@ -1284,6 +1518,7 @@ export function App() {
 
       <StatusBar
         activeProfile={activeProfile}
+        keySourceStatus={keySourceStatus}
         archivesCount={archives.length}
         progress={progress}
         batchProgress={batchProgress}
@@ -1291,10 +1526,10 @@ export function App() {
         onResume={() => activeProfile && void viceviApi.resumeIndex(activeProfile.id)}
         onCancel={() => activeProfile && void viceviApi.cancelIndex(activeProfile.id)}
         onReindex={() => void handleStartIndex(true)}
-        onOpenProfilesInSettings={() => setSettingsOpen(true)}
+        onOpenProfilesInSettings={() => openSettings(null)}
         selectedLabel={
           selectedEntryIds.size > 1
-            ? `${selectedEntryIds.size} entries selected`
+            ? `${selectedEntryIds.size} ${t("status.entriesSelected")}`
             : selectedEntry?.display_name ?? null
         }
         selectedSize={selectedEntryIds.size > 1 ? null : selectedEntry?.decoded_size ?? null}
@@ -1309,24 +1544,50 @@ export function App() {
           profiles={profiles}
           activeProfile={activeProfile}
           validations={validations}
+          keySourceStatus={keySourceStatus}
           maxNestedDepth={maxNestedDepth}
           onChangeMaxNestedDepth={setMaxNestedDepth}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsInitialFocus(null);
+          }}
           onSelectProfile={async (id) => {
             await handleOpenProfile(id);
             setSettingsOpen(false);
+            setSettingsInitialFocus(null);
           }}
           onAddProfile={handleAddProfile}
           onRelinkProfile={handleRelinkProfile}
+          onRemoveProfile={handleRemoveProfile}
+          onSaveProfileSettings={handleSaveProfileSettings}
           onLaunchDevSandbox={async () => {
             await handleLaunchDevSandbox();
             setSettingsOpen(false);
+            setSettingsInitialFocus(null);
           }}
           onImportDictionary={async (path) => {
-            if (!activeProfile) throw new Error("Select a game profile first.");
-            const stats = await viceviApi.importNameDictionary(activeProfile.id, path);
-            pushToast("success", `Imported +${stats.entries_added} hash names`);
-            return stats;
+            if (!activeProfile) throw new Error(t("onboarding.noneSelected"));
+            try {
+              const stats = await viceviApi.importNameDictionary(activeProfile.id, path);
+              pushToast("success", `${t("toast.dictImported")} (+${stats.entries_added}, ${stats.entries_updated ?? 0})`);
+              if (selectedArchivePath) {
+                const page = await viceviApi.listArchiveEntriesPaged(
+                  activeProfile.id,
+                  selectedArchivePath,
+                  PAGE_SIZE,
+                  0,
+                  sortBy,
+                  sortDir
+                );
+                setEntries(page.items);
+                setTotalInArchive(page.total_in_archive);
+                setHasMore(page.has_more);
+              }
+              return stats;
+            } catch (err) {
+              pushToast("error", `${t("toast.dictFailed")} ${String(err)}`);
+              throw err;
+            }
           }}
           onFullReindex={() => void handleStartIndex(true)}
           onCheckForUpdates={(repo) => viceviApi.checkForUpdates(repo)}
@@ -1334,20 +1595,7 @@ export function App() {
             try {
               await viceviApi.openReleaseUrl(url);
             } catch (err) {
-              pushToast("error", `Could not open release URL: ${String(err)}`);
-            }
-          }}
-          onDownloadAndVerifyUpdate={async (dlUrl, assetName, sumsUrl) => {
-            const res = await viceviApi.downloadAndVerifyUpdate(dlUrl, assetName, sumsUrl);
-            pushToast("success", `Verified SHA-256 for ${res.file_name}`);
-            return res;
-          }}
-          onLaunchVerifiedInstaller={async (filePath, expectedSha) => {
-            try {
-              await viceviApi.launchVerifiedInstaller(filePath, expectedSha);
-              pushToast("success", "Installer launched after SHA-256 verification.");
-            } catch (err) {
-              pushToast("error", `Installer launch blocked: ${String(err)}`);
+              pushToast("error", `${t("toast.openUrlFailed")} ${String(err)}`);
             }
           }}
           autoUpdateEnabled={autoUpdateEnabled}
@@ -1357,29 +1605,43 @@ export function App() {
           onAutoCheckAndDownload={handleAutoCheckAndDownload}
           onApplyPendingUpdate={handleApplyPendingUpdate}
           droppedDictPath={droppedDictPath}
+          initialFocus={settingsInitialFocus}
         />
       )}
 
       {shortcutsOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("shortcuts.title")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShortcutsOpen(false);
+          }}
+        >
           <div className="modal-card" style={{ width: 440 }}>
             <div className="modal-header">
-              <strong>Keyboard Shortcuts</strong>
-              <button type="button" className="btn-icon btn-icon-sm" onClick={() => setShortcutsOpen(false)}>
+              <strong>{t("shortcuts.title")}</strong>
+              <button
+                type="button"
+                className="btn-icon btn-icon-sm"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label={t("common.close")}
+              >
                 <X size={14} />
               </button>
             </div>
             <div className="modal-body" style={{ gap: 6 }}>
               {[
-                ["Open Game Folder…", "Ctrl+O"],
-                ["Manage Profiles / Settings", "Ctrl+,"],
-                ["Switch / Manage Profiles", "Ctrl+Shift+P"],
-                ["Global Search", "Ctrl+K"],
-                ["Toggle Edit Mode (Sandbox)", "F6"],
-                ["Refresh Archive Index", "F5"],
-                ["Explorer / Mod Manager", "Ctrl+1 / Ctrl+2"],
-                ["Toggle Inspector Pane", "Ctrl+I"],
-                ["Select All Entries", "Ctrl+A"],
+                [t("shortcuts.openFolder"), "Ctrl+O"],
+                [t("shortcuts.settings"), "Ctrl+,"],
+                [t("shortcuts.profiles"), "Ctrl+Shift+P"],
+                [t("shortcuts.search"), "Ctrl+K"],
+                [t("shortcuts.editMode"), "F6"],
+                [t("shortcuts.reindex"), "F5"],
+                [t("shortcuts.switchViews"), "Ctrl+1 / Ctrl+2"],
+                [t("shortcuts.inspector"), "Ctrl+I"],
+                [t("shortcuts.selectAll"), "Ctrl+A"],
               ].map(([label, key]) => (
                 <div key={label} className="kv-row" style={{ padding: "5px 2px" }}>
                   <span style={{ fontSize: 12.5 }}>{label}</span>
@@ -1389,7 +1651,7 @@ export function App() {
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn-primary" onClick={() => setShortcutsOpen(false)}>
-                Done
+                {t("common.done")}
               </button>
             </div>
           </div>
@@ -1397,11 +1659,24 @@ export function App() {
       )}
 
       {aboutOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="About ViceVI">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("about.title")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAboutOpen(false);
+          }}
+        >
           <div className="modal-card" style={{ width: 420 }}>
             <div className="modal-header">
-              <strong>About ViceVI</strong>
-              <button type="button" className="btn-icon btn-icon-sm" onClick={() => setAboutOpen(false)}>
+              <strong>{t("about.title")}</strong>
+              <button
+                type="button"
+                className="btn-icon btn-icon-sm"
+                onClick={() => setAboutOpen(false)}
+                aria-label={t("common.close")}
+              >
                 <X size={14} />
               </button>
             </div>
@@ -1409,21 +1684,19 @@ export function App() {
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <img src={viceviLogo} alt="ViceVI logo" className="brand-logo brand-logo-lg" />
                 <div>
-                  <strong style={{ fontSize: 15, display: "block" }}>ViceVI v0.3.0</strong>
+                  <strong style={{ fontSize: 15, display: "block" }}>ViceVI v{__APP_VERSION__}</strong>
                   <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-                    GTA VI RPF9 / RAGE 9 Explorer &amp; Mod Studio
+                    {t("about.subtitle")}
                   </span>
                 </div>
               </div>
               <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)", lineHeight: 1.55 }}>
-                Clean-room Rust + Tauri 2 desktop workbench with non-destructive Edit Mode sandboxing,
-                right-click VFS workflow, visual Original vs Staged diffing, FR/EN localization,
-                offline bundled typography, strict CSP, and SHA-256 verified updates.
+                {t("about.body")}
               </p>
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn-primary" onClick={() => setAboutOpen(false)}>
-                Close
+                {t("common.close")}
               </button>
             </div>
           </div>
@@ -1438,25 +1711,55 @@ export function App() {
         />
       )}
 
+      {inspectTarget && activeProfile && (
+        <ArchiveInspectModal
+          profileId={activeProfile.id}
+          archiveVirtualPath={inspectTarget.archivePath}
+          initialTab={inspectTarget.tab}
+          onClose={() => setInspectTarget(null)}
+        />
+      )}
+
       {expandedModelOpen && preview?.payload.type === "model" && selectedEntry && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="3D Model Viewport">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("model.readOnlyBadge")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExpandedModelOpen(false);
+          }}
+        >
           <div className="modal-card modal-3d">
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <strong>{selectedEntry.display_name}</strong>
-                <span className="pill pill-amber pill-mono">Read-Only 3D Viewport</span>
+                <span className="pill pill-amber pill-mono">{t("model.readOnlyBadge")}</span>
               </div>
-              <button type="button" className="btn-icon" onClick={() => setExpandedModelOpen(false)}>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setExpandedModelOpen(false)}
+                aria-label={t("common.close")}
+              >
                 <X size={16} />
               </button>
             </div>
             <div className="modal-body">
-              <ModelInspector
-                filename={selectedEntry.display_name}
-                summary={preview.payload.summary}
-                glbBase64={preview.payload.glb_base64}
-                expanded
-              />
+              <Suspense
+                fallback={
+                  <div className="empty-state" style={{ padding: 32 }}>
+                    <span className="mono">{t("inspector.loading3d")}</span>
+                  </div>
+                }
+              >
+                <LazyModelInspector
+                  filename={selectedEntry.display_name}
+                  summary={preview.payload.summary}
+                  glbBase64={preview.payload.glb_base64}
+                  expanded
+                />
+              </Suspense>
             </div>
           </div>
         </div>
@@ -1464,19 +1767,20 @@ export function App() {
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className="toast">
+          {toasts.map((toast) => (
+            <div key={toast.id} className="toast">
               <span
                 className={`status-dot ${
-                  t.kind === "success" ? "dot-green" : t.kind === "warn" ? "dot-amber" : "dot-red"
+                  toast.kind === "success" ? "dot-green" : toast.kind === "warn" ? "dot-amber" : "dot-red"
                 }`}
               />
-              <span style={{ flex: 1 }}>{t.text}</span>
+              <span style={{ flex: 1 }}>{toast.text}</span>
               <button
                 type="button"
                 className="btn-icon"
                 style={{ width: 20, height: 20 }}
-                onClick={() => setToasts((p) => p.filter((x) => x.id !== t.id))}
+                aria-label={t("common.close")}
+                onClick={() => setToasts((p) => p.filter((x) => x.id !== toast.id))}
               >
                 <X size={12} />
               </button>

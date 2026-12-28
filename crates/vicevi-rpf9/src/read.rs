@@ -105,13 +105,24 @@ impl Archive {
 
     /// Read raw stored bytes of an entry exactly as stored on disk (including lead bytes & padding).
     pub fn read_raw_stored(&self, entry: &Entry) -> RpfResult<Vec<u8>> {
+        if entry.location.stored_size > MAX_STORED_ENTRY_BYTES {
+            return Err(RpfError::Bounds(format!(
+                "stored_size ({}) exceeds maximum allowed ({MAX_STORED_ENTRY_BYTES})",
+                entry.location.stored_size
+            )));
+        }
         let len = usize::try_from(entry.location.stored_size)
             .map_err(|_| RpfError::Bounds("stored size exceeds usize".into()))?;
         self.source.read_vec_at(entry.location.offset, len)
     }
 
     /// Read a bounded slice of raw stored bytes (used by the Raw/Hex inspector).
-    pub fn read_raw_slice(&self, entry: &Entry, rel_offset: u64, max_len: usize) -> RpfResult<Vec<u8>> {
+    pub fn read_raw_slice(
+        &self,
+        entry: &Entry,
+        rel_offset: u64,
+        max_len: usize,
+    ) -> RpfResult<Vec<u8>> {
         if rel_offset >= entry.location.stored_size {
             return Ok(Vec::new());
         }
@@ -124,6 +135,12 @@ impl Archive {
     /// Decode an entry's full payload according to its storage form (resource, chunked, raw, deflate),
     /// applying striped AES-256-CTR decryption when present.
     pub fn read_entry(&self, entry: &Entry, keys: &dyn KeyProvider) -> RpfResult<Vec<u8>> {
+        if entry.location.stored_size > MAX_STORED_ENTRY_BYTES {
+            return Err(RpfError::Bounds(format!(
+                "stored_size ({}) exceeds maximum allowed ({MAX_STORED_ENTRY_BYTES})",
+                entry.location.stored_size
+            )));
+        }
         let stored_len = usize::try_from(entry.location.stored_size)
             .map_err(|_| RpfError::Bounds("stored_size exceeds usize".into()))?;
         let mut stored = self.source.read_vec_at(entry.location.offset, stored_len)?;
@@ -177,7 +194,10 @@ impl Archive {
             }
             StorageForm::RawDeflate => {
                 let cap = if entry.location.decoded_size > 0 {
-                    entry.location.decoded_size.min(MAX_DECOMPRESSED_ENTRY_BYTES)
+                    entry
+                        .location
+                        .decoded_size
+                        .min(MAX_DECOMPRESSED_ENTRY_BYTES)
                 } else {
                     MAX_DECOMPRESSED_ENTRY_BYTES
                 };
@@ -191,11 +211,18 @@ impl Archive {
                         .min(64 * 1024 * 1024),
                 );
                 let mut cursor = 0usize;
+                let use_explicit_offset = entry.chunk_format == Some(3);
                 for (i, ch) in entry.chunks.iter().enumerate() {
-                    let start = cursor;
-                    let end = start
-                        .checked_add(ch.stored_size as usize)
-                        .ok_or_else(|| RpfError::CorruptChunk(format!("chunk {i} offset overflow")))?;
+                    let start = if use_explicit_offset {
+                        usize::try_from(ch.offset).map_err(|_| {
+                            RpfError::CorruptChunk(format!("chunk {i} explicit offset overflow"))
+                        })?
+                    } else {
+                        cursor
+                    };
+                    let end = start.checked_add(ch.stored_size as usize).ok_or_else(|| {
+                        RpfError::CorruptChunk(format!("chunk {i} offset overflow"))
+                    })?;
                     let slice = payload_bytes.get(start..end).ok_or_else(|| {
                         RpfError::CorruptChunk(format!(
                             "chunk {i} [{start}..{end}) outside payload ({})",
@@ -247,6 +274,9 @@ impl Archive {
     }
 }
 
+/// Hard upper bound on any single stored entry allocation read into memory (2 GiB).
+pub const MAX_STORED_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Hard upper bound on any single decompressed RPF9 entry (512 MiB) to stop zip/zlib bombs.
 pub const MAX_DECOMPRESSED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -282,6 +312,8 @@ mod security_tests {
 
         let dec = ZlibDecoder::new(&compressed[..]);
         let err = read_bounded(dec, 4096, "test bomb").unwrap_err();
-        assert!(err.to_string().contains("exceeded maximum allowed decoded size"));
+        assert!(err
+            .to_string()
+            .contains("exceeded maximum allowed decoded size"));
     }
 }

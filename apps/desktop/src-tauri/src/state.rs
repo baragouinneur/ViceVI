@@ -1,12 +1,37 @@
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use vicevi_crypto::{
-    load_external_tables_and_keys, scan_pe64_key_material, KeyProvider, MemoryKeyProvider,
+    default_cache_dir, load_cached_key_material, load_external_tables_and_keys,
+    save_cached_key_material, scan_pe64_key_material, KeyProvider, MemoryKeyProvider,
     NoKeyProvider, PlatformProfile,
 };
 use vicevi_index::{GameProfile, IndexHandle, ProfileStore};
 use vicevi_names::NameRegistry;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KeySourceStatus {
+    pub source: String,
+    pub has_decrypt_support: bool,
+    pub detail: String,
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex::encode(h.finalize()))
+}
 
 pub struct AppState {
     pub profiles: Mutex<ProfileStore>,
@@ -26,7 +51,10 @@ impl AppState {
         }
     }
 
-    pub fn profile(&self, id_or_name: &str) -> Result<(GameProfile, std::path::PathBuf, std::path::PathBuf), String> {
+    pub fn profile(
+        &self,
+        id_or_name: &str,
+    ) -> Result<(GameProfile, std::path::PathBuf, std::path::PathBuf), String> {
         let store = self.profiles.lock().map_err(|_| "profile lock poisoned")?;
         let prof = store
             .find(id_or_name)
@@ -57,9 +85,29 @@ impl AppState {
                 cand.exists().then_some(cand)
             });
             match exe {
-                Some(p) => scan_pe64_key_material(&p)
-                    .map(|mat| MemoryKeyProvider::from_discovered("runtime-exe", mat).into_arc())
-                    .unwrap_or_else(|_| Arc::new(NoKeyProvider)),
+                Some(p) => {
+                    let cache_dir = default_cache_dir();
+                    let exe_sha = sha256_file_hex(&p);
+                    if let (Some(ref cdir), Some(ref sha)) = (&cache_dir, &exe_sha) {
+                        if let Ok(Some(mat)) = load_cached_key_material(cdir, sha) {
+                            let prov =
+                                MemoryKeyProvider::from_discovered("cached-exe", mat).into_arc();
+                            if let Ok(mut cache) = self.key_cache.lock() {
+                                cache.insert(profile.id.clone(), Arc::clone(&prov));
+                            }
+                            return prov;
+                        }
+                    }
+                    match scan_pe64_key_material(&p) {
+                        Ok(mat) => {
+                            if let Some(ref cdir) = cache_dir {
+                                let _ = save_cached_key_material(cdir, &mat);
+                            }
+                            MemoryKeyProvider::from_discovered("runtime-exe", mat).into_arc()
+                        }
+                        Err(_) => Arc::new(NoKeyProvider),
+                    }
+                }
                 None => Arc::new(NoKeyProvider),
             }
         };
@@ -67,6 +115,23 @@ impl AppState {
             cache.insert(profile.id.clone(), Arc::clone(&provider));
         }
         provider
+    }
+
+    pub fn key_source_status(&self, profile: &GameProfile) -> KeySourceStatus {
+        let provider = self.keys_for(profile);
+        let source = provider.provider_name().to_string();
+        let has_decrypt_support = provider.has_decrypt_support();
+        let detail = match source.as_str() {
+            "external-tables-keys" => "External tables.bin / keys.bin".to_string(),
+            "cached-exe" => "Cached PE64 key material".to_string(),
+            "runtime-exe" => "Scanned from executable".to_string(),
+            _ => "No decryption keys available".to_string(),
+        };
+        KeySourceStatus {
+            source,
+            has_decrypt_support,
+            detail,
+        }
     }
 
     pub fn names_for(&self, profile: &GameProfile, names_path: &Path) -> Arc<Mutex<NameRegistry>> {

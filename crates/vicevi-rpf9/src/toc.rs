@@ -185,10 +185,13 @@ pub struct ParsedToc {
     pub columns: Vec<ColumnDesc>,
     pub unknown_columns: Vec<u64>,
     pub has_array_columns: bool,
+    pub has_extra_inline_columns: bool,
     pub has_joaat_column: bool,
     pub has_digest_column: bool,
     pub has_cipher_column: bool,
     pub has_group_tag_column: bool,
+    pub section_b_chunk_ids: Vec<u16>,
+    pub unpreserved_section_b_chunks: Vec<u16>,
     pub chunk_key: Option<TocKeyChunk>,
     pub signature: Option<SignatureChunk>,
     /// Pre-decryption/partially-decrypted buffer matching what the game verifier hashes:
@@ -383,8 +386,7 @@ pub fn parse_toc(
                 s1_slice.len()
             )));
         }
-        cbc_decrypt(tables, key, &iv, s1_slice)
-            .map_err(|e| RpfError::Crypto(e.to_string()))?;
+        cbc_decrypt(tables, key, &iv, s1_slice).map_err(|e| RpfError::Crypto(e.to_string()))?;
     }
 
     // Snapshot for RSA-2048 double-SHA-256 signature verification:
@@ -395,7 +397,8 @@ pub fn parse_toc(
     let mut chunk_key: Option<TocKeyChunk> = None;
     let mut signature: Option<SignatureChunk> = None;
     let mut types_present: Vec<u8> = Vec::new();
-    let mut chunk_dir_entries: Vec<(u16, usize)> = Vec::with_capacity(header.chunk_dir_count as usize);
+    let mut chunk_dir_entries: Vec<(u16, usize)> =
+        Vec::with_capacity(header.chunk_dir_count as usize);
 
     for i in 0..header.chunk_dir_count as usize {
         let off = layout.sec_a_start + i * 8;
@@ -413,6 +416,17 @@ pub fn parse_toc(
         }
         chunk_dir_entries.push((id, b_abs));
     }
+    let section_b_chunk_ids: Vec<u16> = chunk_dir_entries.iter().map(|(id, _)| *id).collect();
+    let unpreserved_section_b_chunks: Vec<u16> = chunk_dir_entries
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            !matches!(
+                *id,
+                CHUNK_ID_TOC_KEY | CHUNK_ID_TRAILING_KEY | CHUNK_ID_SIGNATURE | CHUNK_ID_TYPES
+            )
+        })
+        .collect();
 
     // Parse chunk 1 & chunk 6 first (they sit inside stream 1).
     for &(id, b_abs) in &chunk_dir_entries {
@@ -426,19 +440,18 @@ pub fn parse_toc(
                     chunk_key = Some(TocKeyChunk { key_id, alg, iv });
                 }
             }
-            CHUNK_ID_SIGNATURE
-                if b_abs + 4 + 256 <= layout.sec_b_end => {
-                    let scheme = work[b_abs];
-                    let key_id = rd16(&work, b_abs + 2)?;
-                    let mut sig_bytes = [0u8; 256];
-                    sig_bytes.copy_from_slice(&work[b_abs + 4..b_abs + 4 + 256]);
-                    signature = Some(SignatureChunk {
-                        scheme,
-                        key_id,
-                        sig_file_offset: b_abs + 4,
-                        sig_bytes,
-                    });
-                }
+            CHUNK_ID_SIGNATURE if b_abs + 4 + 256 <= layout.sec_b_end => {
+                let scheme = work[b_abs];
+                let key_id = rd16(&work, b_abs + 2)?;
+                let mut sig_bytes = [0u8; 256];
+                sig_bytes.copy_from_slice(&work[b_abs + 4..b_abs + 4 + 256]);
+                signature = Some(SignatureChunk {
+                    scheme,
+                    key_id,
+                    sig_file_offset: b_abs + 4,
+                    sig_bytes,
+                });
+            }
             _ => {}
         }
     }
@@ -493,6 +506,7 @@ pub fn parse_toc(
     let mut columns = Vec::with_capacity(col_count);
     let mut unknown_columns = Vec::new();
     let mut has_array_columns = false;
+    let mut has_extra_inline_columns = false;
     let mut has_joaat_column = false;
     let mut has_digest_column = false;
     let mut has_cipher_column = false;
@@ -513,6 +527,9 @@ pub fn parse_toc(
         }
         if KNOWN_ARRAY_COLS.contains(&hash) {
             has_array_columns = true;
+        }
+        if KNOWN_EXTRA_INLINE_COLS.contains(&hash) {
+            has_extra_inline_columns = true;
         }
         if hash == COL_JOAAT {
             has_joaat_column = true;
@@ -666,9 +683,9 @@ pub fn parse_toc(
                     let fmt = work[val_off + 7];
                     chunk_format = Some(fmt);
                     chunk_table_format_default = fmt;
-                    let table_off = val_off
-                        .checked_add(rel)
-                        .ok_or_else(|| RpfError::CorruptChunk("chunk table offset overflow".into()))?;
+                    let table_off = val_off.checked_add(rel).ok_or_else(|| {
+                        RpfError::CorruptChunk("chunk table offset overflow".into())
+                    })?;
                     let table_end = table_off
                         .checked_add(count.checked_mul(8).ok_or_else(|| {
                             RpfError::CorruptChunk("chunk table size overflow".into())
@@ -682,9 +699,9 @@ pub fn parse_toc(
                     for k in 0..count {
                         let w = rd64(&work, table_off + k * 8)?;
                         let desc = ChunkDesc::decode(fmt, w, running)?;
-                        running = running
-                            .checked_add(desc.aligned_total())
-                            .ok_or_else(|| RpfError::CorruptChunk("chunk offset overflow".into()))?;
+                        running = running.checked_add(desc.aligned_total()).ok_or_else(|| {
+                            RpfError::CorruptChunk("chunk offset overflow".into())
+                        })?;
                         chunks.push(desc);
                     }
                 }
@@ -725,10 +742,13 @@ pub fn parse_toc(
         columns,
         unknown_columns,
         has_array_columns,
+        has_extra_inline_columns,
         has_joaat_column,
         has_digest_column,
         has_cipher_column,
         has_group_tag_column,
+        section_b_chunk_ids,
+        unpreserved_section_b_chunks,
         chunk_key,
         signature,
         sig_check_buf,

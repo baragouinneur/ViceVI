@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Download, Pause, Play, Repeat, Upload } from "lucide-react";
 import { pickFileDialog } from "../../api/dialogs";
+import { useI18n } from "../../i18n";
 import type { AwcStreamSummary, ExportedAudioStream } from "../../types/vicevi";
 import { base64ToBytes, formatDuration, triggerDownloadBytes } from "../../utils/format";
 
@@ -19,6 +20,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
   onReplaceStreamWav,
   onActiveStreamChange,
 }) => {
+  const { t } = useI18n();
   const [activeIdx, setActiveIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
@@ -51,6 +53,14 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
     stopAndCleanup();
     return stopAndCleanup;
   }, [streams, activeIdx]);
+
+  const applySeekRatio = (ratio: number) => {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    setProgress(clamped);
+    if (audioRef.current && audioRef.current.duration > 0) {
+      audioRef.current.currentTime = clamped * audioRef.current.duration;
+    }
+  };
 
   const handleTogglePlay = async () => {
     if (!stream) return;
@@ -90,6 +100,26 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
     }
   };
 
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 0.1 : 0.05;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      applySeekRatio(progress + step);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      applySeekRatio(progress - step);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      applySeekRatio(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      applySeekRatio(1);
+    } else if (e.key === " ") {
+      e.preventDefault();
+      void handleTogglePlay();
+    }
+  };
+
   const handleDownload = async () => {
     if (!stream) return;
     const exported = await onExportStream(stream.index);
@@ -102,7 +132,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
 
   const handleReplaceWav = async () => {
     if (!stream) return;
-    const file = await pickFileDialog("Replace AWC Stream with Mono 16-bit WAV", [
+    const file = await pickFileDialog(t("audio.replaceHint"), [
       { name: "WAV Audio", extensions: ["wav"] },
     ]);
     if (!file) return;
@@ -155,7 +185,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
     return () => ro.disconnect();
   }, [peaks, progress]);
 
-  if (!stream) return <div className="empty-state">No audio streams in bank.</div>;
+  if (!stream) return <div className="empty-state">{t("audio.empty")}</div>;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -193,18 +223,15 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
       <div
         className="waveform-bars"
         role="slider"
-        aria-label="Waveform scrubber"
+        aria-label={t("audio.scrubberAria")}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(progress * 100)}
         tabIndex={0}
+        onKeyDown={handleSliderKeyDown}
         onClick={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
-          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-          setProgress(ratio);
-          if (audioRef.current && audioRef.current.duration > 0) {
-            audioRef.current.currentTime = ratio * audioRef.current.duration;
-          }
+          applySeekRatio((e.clientX - rect.left) / Math.max(1, rect.width));
         }}
       >
         <canvas ref={waveCanvasRef} style={{ display: "block", width: "100%", height: 52 }} />
@@ -214,7 +241,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
         <div style={{ display: "inline-flex", gap: 6 }}>
           <button type="button" className="btn btn-primary btn-sm" disabled={loading} onClick={handleTogglePlay}>
             {playing ? <Pause size={12} /> : <Play size={12} />}
-            <span>{loading ? "Loading" : playing ? "Pause" : "Play"}</span>
+            <span>{loading ? t("audio.loading") : playing ? t("audio.pause") : t("audio.play")}</span>
           </button>
           <button
             type="button"
@@ -224,7 +251,8 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
               setLoop(next);
               if (audioRef.current) audioRef.current.loop = next;
             }}
-            title="Toggle loop"
+            title={t("audio.toggleLoop")}
+            aria-label={t("audio.toggleLoop")}
           >
             <Repeat size={12} />
           </button>
@@ -238,7 +266,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
       <div className={`dropzone-hint ${dragActive ? "drag-active" : ""}`}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-            {dragActive ? "Drop .wav to replace stream" : "Replace stream with mono WAV"}
+            {dragActive ? t("audio.dropHint") : t("audio.replaceHint")}
           </span>
           <button
             type="button"
@@ -247,14 +275,14 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
             onClick={handleReplaceWav}
           >
             <Upload size={12} />
-            <span>{replacing ? "Staging…" : "Replace WAV"}</span>
+            <span>{replacing ? t("tex.staging") : t("audio.replaceWav")}</span>
           </button>
         </div>
       </div>
 
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
         <span className="pill pill-neutral pill-mono">{stream.sample_rate.toLocaleString()} Hz</span>
-        <span className="pill pill-neutral pill-mono">{stream.samples.toLocaleString()} samples</span>
+        <span className="pill pill-neutral pill-mono">{stream.samples.toLocaleString()}</span>
         <span className="pill pill-neutral pill-mono">{formatDuration(stream.duration_secs)}</span>
       </div>
     </div>

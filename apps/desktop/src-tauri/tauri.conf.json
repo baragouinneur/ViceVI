@@ -1,20 +1,23 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ViceVI",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "io.vicevi.desktop",
   "build": {
     "frontendDist": "../ui/dist",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm --dir ui run build",
-    "beforeDevCommand": "pnpm --dir ui run dev"
+    "beforeBuildCommand": "pnpm --dir ../ui run build",
+    "beforeDevCommand": "pnpm --dir ../ui run dev"
   },
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "ViceVI",
         "width": 1280,
         "height": 800,
+        "minWidth": 960,
+        "minHeight": 620,
         "resizable": true
       }
     ],

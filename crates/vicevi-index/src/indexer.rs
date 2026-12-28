@@ -143,21 +143,24 @@ impl IndexHandle {
     }
 
     pub fn status(&self) -> IndexProgress {
-        self.latest.lock().map(|p| p.clone()).unwrap_or_else(|_| IndexProgress {
-            profile_id: String::new(),
-            state: IndexState::Failed,
-            phase: "lock_error".into(),
-            current_archive: None,
-            archives_done: 0,
-            archives_total: 0,
-            archives_skipped_unchanged: 0,
-            archives_failed: 0,
-            entries_indexed: 0,
-            bytes_scanned: 0,
-            bytes_total: 0,
-            eta_seconds: None,
-            warnings: vec!["progress lock poisoned".into()],
-        })
+        self.latest
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| IndexProgress {
+                profile_id: String::new(),
+                state: IndexState::Failed,
+                phase: "lock_error".into(),
+                current_archive: None,
+                archives_done: 0,
+                archives_total: 0,
+                archives_skipped_unchanged: 0,
+                archives_failed: 0,
+                entries_indexed: 0,
+                bytes_scanned: 0,
+                bytes_total: 0,
+                eta_seconds: None,
+                warnings: vec!["progress lock poisoned".into()],
+            })
     }
 
     fn update(&self, sink: &dyn ProgressSink, f: impl FnOnce(&mut IndexProgress)) {
@@ -251,8 +254,8 @@ pub async fn run_index(
     disk_rpfs.sort_by(|a, b| a.1.cmp(&b.1));
     loose_ttpfs.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let total_bytes: u64 = disk_rpfs.iter().map(|x| x.2).sum::<u64>()
-        + loose_ttpfs.iter().map(|x| x.2).sum::<u64>();
+    let total_bytes: u64 =
+        disk_rpfs.iter().map(|x| x.2).sum::<u64>() + loose_ttpfs.iter().map(|x| x.2).sum::<u64>();
     let total_count = disk_rpfs.len() + loose_ttpfs.len();
 
     handle.update(sink.as_ref(), |p| {
@@ -407,7 +410,8 @@ pub async fn run_index(
             Err(join_err) => {
                 archives_failed += 1;
                 handle.update(sink.as_ref(), |p| {
-                    p.warnings.push(format!("{rel_path}: worker panic {join_err}"));
+                    p.warnings
+                        .push(format!("{rel_path}: worker panic {join_err}"));
                 });
             }
         }

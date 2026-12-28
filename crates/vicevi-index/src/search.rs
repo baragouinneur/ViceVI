@@ -112,6 +112,8 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
         );
         let mut bind = vec![Value::Text(fts_query)];
         append_filters(&mut sql, &mut bind, q);
+        sql.push(' ');
+        sql.push_str(order_clause);
         sql.push_str(" LIMIT ? OFFSET ?");
         bind.push(Value::Integer(limit as i64));
         bind.push(Value::Integer(q.offset as i64));
@@ -123,8 +125,10 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
     }
 
     if !items.is_empty() {
-        let needle = text.to_ascii_lowercase();
-        items.sort_by_key(|r| fuzzy_score(&r.display_name, &needle).unwrap_or(10_000));
+        if q.sort_by.is_none() {
+            let needle = text.to_ascii_lowercase();
+            items.sort_by_key(|r| fuzzy_score(&r.display_name, &needle).unwrap_or(10_000));
+        }
         let total_returned = items.len();
         return Ok(SearchResultPage {
             items,
@@ -145,14 +149,17 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
     );
     let mut bind = vec![Value::Text(like_pat.clone()), Value::Text(like_pat)];
     append_filters(&mut sql, &mut bind, q);
-    sql.push_str(" LIMIT ?");
-    bind.push(Value::Integer((limit * 2) as i64));
+    sql.push(' ');
+    sql.push_str(order_clause);
+    sql.push_str(" LIMIT ? OFFSET ?");
+    bind.push(Value::Integer(limit as i64));
+    bind.push(Value::Integer(q.offset as i64));
     let mut stmt = db.conn.prepare(&sql)?;
     let mut candidates: Vec<EntryRow> = stmt
         .query_map(params_from_iter(bind.iter()), map_entry_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
-    if candidates.is_empty() && text.len() <= 24 {
+    if candidates.is_empty() && q.offset == 0 && text.len() <= 24 {
         // Bounded subsequence fuzzy scan on display_name.
         let mut s_sql = String::from(
             "SELECT e.id, e.archive_id, a.virtual_path, e.entry_index, e.virtual_path,
@@ -174,11 +181,10 @@ pub fn search_entries(db: &IndexDb, q: &SearchQuery) -> IndexResult<SearchResult
             .filter_map(|row| fuzzy_score(&row.display_name, &needle).map(|sc| (sc, row)))
             .collect();
         scored.sort_by_key(|(sc, _)| *sc);
-        candidates = scored.into_iter().skip(q.offset).take(limit).map(|(_, r)| r).collect();
-    } else {
+        candidates = scored.into_iter().take(limit).map(|(_, r)| r).collect();
+    } else if q.sort_by.is_none() {
         let needle = text.to_ascii_lowercase();
         candidates.sort_by_key(|r| fuzzy_score(&r.display_name, &needle).unwrap_or(10_000));
-        candidates = candidates.into_iter().skip(q.offset).take(limit).collect();
     }
 
     let total_returned = candidates.len();
@@ -214,7 +220,7 @@ fn append_filters(sql: &mut String, bind: &mut Vec<Value>, q: &SearchQuery) {
 fn build_fts_query(raw: &str) -> String {
     raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
-        .map(|t| format!("{t}*"))
+        .map(|t| format!("\"{t}\"*"))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -249,4 +255,104 @@ fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
         }
     }
     Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::NewEntryRecord;
+    use tempfile::tempdir;
+    use vicevi_crypto::PlatformKind;
+    use vicevi_names::NameRegistry;
+    use vicevi_rpf9::name64;
+
+    #[test]
+    fn fts_keywords_sql_sort_like_pagination_and_refresh_names() {
+        let dir = tempdir().unwrap();
+        let mut db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let h_road = name64("textures/road_and_sky");
+        let mk = |idx: i64, name: &str, h64: u64, size: i64| NewEntryRecord {
+            entry_index: idx,
+            virtual_path: format!("common.rpf/{name}"),
+            display_name: name.into(),
+            extension: Some("txt".into()),
+            name64_hex: format!("0x{h64:016x}"),
+            joaat_hex: None,
+            type_id: 0xFF,
+            asset_kind: "xml_text".into(),
+            spec_coverage: "verified".into(),
+            storage_form: "chunked_file".into(),
+            stored_size: size,
+            decoded_size: size,
+            is_encrypted: false,
+            is_nested_rpf: false,
+            name_source: "unresolved".into(),
+        };
+        db.upsert_archive_and_entries(
+            "common.rpf",
+            "common.rpf",
+            None,
+            100,
+            0,
+            "fp",
+            false,
+            "ok",
+            None,
+            &[
+                mk(0, &format!("0x{h_road:016x}"), h_road, 100),
+                mk(1, "item_or_zeta", 1, 900),
+                mk(2, "item_not_alpha", 2, 300),
+                mk(3, "item_near_mid", 3, 500),
+            ],
+        )
+        .unwrap();
+
+        // FTS5 operator words must not fail query parsing.
+        let r_or = search_entries(
+            &db,
+            &SearchQuery {
+                text: "OR".into(),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_or.total_returned, 1);
+
+        // Sort order applied in SQL on LIKE fallback with offset pagination.
+        let p1 = search_entries(
+            &db,
+            &SearchQuery {
+                text: "item".into(),
+                limit: 1,
+                offset: 1,
+                sort_by: Some(EntrySortField::Size),
+                sort_dir: Some(SortDir::Desc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p1.total_returned, 1);
+        assert_eq!(p1.items[0].display_name, "item_near_mid");
+
+        // Refresh names fires entries_au FTS5 trigger.
+        let mut reg = NameRegistry::new();
+        reg.insert_dictionary_name("textures/road_and_sky");
+        let updated = db
+            .refresh_resolved_names(&reg, PlatformKind::XboxSeries)
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let found = search_entries(
+            &db,
+            &SearchQuery {
+                text: "road_and_sky".into(),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.total_returned, 1);
+        assert_eq!(found.items[0].name_source, "dictionary");
+    }
 }

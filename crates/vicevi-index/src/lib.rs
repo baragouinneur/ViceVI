@@ -5,7 +5,9 @@ pub mod indexer;
 pub mod profiles;
 pub mod search;
 
-pub use db::{ArchiveRow, EntryListPage, EntryRow, EntrySortField, IndexDb, NewEntryRecord, SortDir};
+pub use db::{
+    ArchiveRow, EntryListPage, EntryRow, EntrySortField, IndexDb, NewEntryRecord, SortDir,
+};
 pub use indexer::{
     run_index, IndexConfig, IndexHandle, IndexProgress, IndexState, NoopProgressSink, ProgressSink,
 };

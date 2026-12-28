@@ -17,7 +17,13 @@ pub struct RawInspection {
 }
 
 /// Inspect a byte slice starting at `page_offset` with formatted hex lines.
-pub fn inspect_raw(data: &[u8], total_size: u64, page_offset: u64, max_bytes: usize, reason: impl Into<String>) -> RawInspection {
+pub fn inspect_raw(
+    data: &[u8],
+    total_size: u64,
+    page_offset: u64,
+    max_bytes: usize,
+    reason: impl Into<String>,
+) -> RawInspection {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let sha256 = hex::encode(hasher.finalize());
@@ -26,7 +32,13 @@ pub fn inspect_raw(data: &[u8], total_size: u64, page_offset: u64, max_bytes: us
     let magic_hex = hex::encode(&data[..magic_len]);
     let magic_ascii: String = data[..magic_len]
         .iter()
-        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+        .map(|&b| {
+            if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
         .collect();
 
     let entropy = shannon_entropy(data);
@@ -65,7 +77,13 @@ pub fn format_hex_lines(data: &[u8], base_offset: u64) -> Vec<String> {
         }
         let ascii: String = chunk
             .iter()
-            .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
             .collect();
         lines.push(format!("{off:08x}  {hex_part} |{ascii}|"));
     }

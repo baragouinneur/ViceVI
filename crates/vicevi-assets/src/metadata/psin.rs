@@ -225,9 +225,18 @@ impl PsinContainer {
         out
     }
 
-    fn render_node(&self, idx: usize, depth: usize, names: Option<&NameRegistry>, out: &mut String) {
+    fn render_node(
+        &self,
+        idx: usize,
+        depth: usize,
+        names: Option<&NameRegistry>,
+        out: &mut String,
+    ) {
         if depth > 64 {
-            out.push_str(&format!("{}<!-- depth cap reached -->\n", "  ".repeat(depth)));
+            out.push_str(&format!(
+                "{}<!-- depth cap reached -->\n",
+                "  ".repeat(depth)
+            ));
             return;
         }
         let Some(node) = self.nodes.get(idx) else {
@@ -238,7 +247,9 @@ impl PsinContainer {
         out.push_str(&format!("{indent}<{tag}"));
 
         let a_start = node.attr_start as usize;
-        let a_end = a_start.saturating_add(node.attr_count as usize).min(self.attrs.len());
+        let a_end = a_start
+            .saturating_add(node.attr_count as usize)
+            .min(self.attrs.len());
         for attr in &self.attrs[a_start..a_end] {
             let k = resolve_hash(attr.name_hash, names);
             let v = self.format_attr_value(attr, names);
@@ -253,7 +264,11 @@ impl PsinContainer {
             let mut guard = 0usize;
             while cur != 0xFFFF && guard < self.nodes.len() {
                 self.render_node(cur as usize, depth + 1, names, out);
-                cur = self.nodes.get(cur as usize).map(|n| n.sibling).unwrap_or(0xFFFF);
+                cur = self
+                    .nodes
+                    .get(cur as usize)
+                    .map(|n| n.sibling)
+                    .unwrap_or(0xFFFF);
                 guard += 1;
             }
             out.push_str(&format!("{indent}</{tag}>\n"));
@@ -270,7 +285,13 @@ impl PsinContainer {
                 .unwrap_or_else(|| format!("vec[{}]", attr.raw_value)),
             2 => format!("{}", f32::from_bits(attr.raw_value)),
             3 => format!("{}", attr.raw_value as i32),
-            4 => if attr.raw_value != 0 { "true".into() } else { "false".into() },
+            4 => {
+                if attr.raw_value != 0 {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
             5 => self
                 .u64_hashes
                 .get(attr.raw_value as usize)
@@ -401,11 +422,16 @@ fn parse_lsch(body: &[u8]) -> AssetResult<Vec<PsinStruct>> {
 
     let mut structs = Vec::with_capacity(headers.len());
     for (name_hash, signature, size, mcount) in headers {
+        let need = mcount
+            .checked_mul(16)
+            .ok_or_else(|| AssetError::InvalidFormat("LSCH member count overflow".into()))?;
+        if need > body.len().saturating_sub(off) {
+            return Err(AssetError::InvalidFormat(
+                "LSCH member table truncated".into(),
+            ));
+        }
         let mut members = Vec::with_capacity(mcount);
         for _ in 0..mcount {
-            if off + 16 > body.len() {
-                return Err(AssetError::InvalidFormat("LSCH member table truncated".into()));
-            }
             members.push(PsinMember {
                 name_hash: rd32(body, off)?,
                 offset: rd32(body, off + 4)?,
@@ -440,11 +466,16 @@ fn parse_lenm(body: &[u8]) -> AssetResult<Vec<PsinEnum>> {
     }
     let mut enums = Vec::with_capacity(headers.len());
     for (name_hash, vcount) in headers {
+        let need = vcount
+            .checked_mul(16)
+            .ok_or_else(|| AssetError::InvalidFormat("LENM value count overflow".into()))?;
+        if need > body.len().saturating_sub(off) {
+            return Err(AssetError::InvalidFormat(
+                "LENM value table truncated".into(),
+            ));
+        }
         let mut values = Vec::with_capacity(vcount);
         for _ in 0..vcount {
-            if off + 16 > body.len() {
-                return Err(AssetError::InvalidFormat("LENM value table truncated".into()));
-            }
             values.push(PsinEnumValue {
                 value: rd64(body, off)? as i64,
                 name_hash: rd64(body, off + 8)?,
@@ -490,7 +521,9 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
     if root.len() < 80 {
-        return Err(AssetError::InvalidFormat("PSIN root_document shorter than 80 bytes".into()));
+        return Err(AssetError::InvalidFormat(
+            "PSIN root_document shorter than 80 bytes".into(),
+        ));
     }
 
     let read_pool = |pool_off: usize| -> AssetResult<(u32, &[u8])> {
@@ -507,9 +540,9 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
         }
         let byte_off = (pref >> 20) as usize;
         let blk = blocks[blk_1based - 1].1;
-        let slice = blk
-            .get(byte_off..)
-            .ok_or_else(|| AssetError::InvalidFormat("PSIN pool_ref offset out of bounds".into()))?;
+        let slice = blk.get(byte_off..).ok_or_else(|| {
+            AssetError::InvalidFormat("PSIN pool_ref offset out of bounds".into())
+        })?;
         Ok((count, slice))
     };
 
@@ -518,6 +551,12 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
     let (hash_n, hash_buf) = read_pool(0x30)?;
     let (node_n, node_buf) = read_pool(0x40)?;
 
+    let attr_bytes = (attr_n as usize)
+        .checked_mul(16)
+        .ok_or_else(|| AssetError::InvalidFormat("PSIN attr count overflow".into()))?;
+    if attr_bytes > attr_buf.len() {
+        return Err(AssetError::InvalidFormat("PSIN attr pool truncated".into()));
+    }
     let mut attrs = Vec::with_capacity(attr_n as usize);
     for i in 0..attr_n as usize {
         let o = i * 16;
@@ -525,12 +564,18 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
             name_hash: rd32(attr_buf, o)?,
             value_hash: rd32(attr_buf, o + 4)?,
             raw_value: rd32(attr_buf, o + 8)?,
-            attr_type: *attr_buf
-                .get(o + 12)
-                .ok_or_else(|| AssetError::InvalidFormat("PSIN attr truncated".into()))?,
+            attr_type: attr_buf[o + 12],
         });
     }
 
+    let vec_bytes = (vec_n as usize)
+        .checked_mul(12)
+        .ok_or_else(|| AssetError::InvalidFormat("PSIN vector count overflow".into()))?;
+    if vec_bytes > vec_buf.len() {
+        return Err(AssetError::InvalidFormat(
+            "PSIN vector pool truncated".into(),
+        ));
+    }
     let mut vectors = Vec::with_capacity(vec_n as usize);
     for i in 0..vec_n as usize {
         let o = i * 12;
@@ -541,11 +586,23 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
         ]);
     }
 
+    let hash_bytes = (hash_n as usize)
+        .checked_mul(8)
+        .ok_or_else(|| AssetError::InvalidFormat("PSIN hash count overflow".into()))?;
+    if hash_bytes > hash_buf.len() {
+        return Err(AssetError::InvalidFormat("PSIN hash pool truncated".into()));
+    }
     let mut u64_hashes = Vec::with_capacity(hash_n as usize);
     for i in 0..hash_n as usize {
         u64_hashes.push(rd64(hash_buf, i * 8)?);
     }
 
+    let node_bytes = (node_n as usize)
+        .checked_mul(16)
+        .ok_or_else(|| AssetError::InvalidFormat("PSIN node count overflow".into()))?;
+    if node_bytes > node_buf.len() {
+        return Err(AssetError::InvalidFormat("PSIN node pool truncated".into()));
+    }
     let mut nodes = Vec::with_capacity(node_n as usize);
     for i in 0..node_n as usize {
         let o = i * 16;
@@ -556,9 +613,7 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
             sibling: rd16(node_buf, o + 8)?,
             prev_sibling: rd16(node_buf, o + 10)?,
             attr_start: rd16(node_buf, o + 12)?,
-            attr_count: *node_buf
-                .get(o + 14)
-                .ok_or_else(|| AssetError::InvalidFormat("PSIN node truncated".into()))?,
+            attr_count: node_buf[o + 14],
         });
     }
 
@@ -577,4 +632,22 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_counts_rejected_before_alloc() {
+        let mut lsch = vec![0u8; 32];
+        lsch[0x10..0x18].copy_from_slice(&SENTINEL_AA);
+        lsch[0x1E..0x20].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(parse_lsch(&lsch).is_err());
+
+        let mut lenm = vec![0u8; 24];
+        lenm[0x08..0x10].copy_from_slice(&SENTINEL_EE);
+        lenm[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_lenm(&lenm).is_err());
+    }
 }

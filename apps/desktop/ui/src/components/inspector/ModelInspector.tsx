@@ -3,6 +3,7 @@ import { Box, Download, Maximize2, RotateCcw, Grid3x3 } from "lucide-react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { useI18n } from "../../i18n";
 import type { ModelSummary } from "../../types/vicevi";
 import { base64ToBytes, triggerDownloadBase64 } from "../../utils/format";
 
@@ -21,6 +22,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   expanded = false,
   onRequestExpand,
 }) => {
+  const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement>(null);
   const [wireframe, setWireframe] = useState(false);
   const [showBox, setShowBox] = useState(false);
@@ -42,7 +44,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch (err) {
-      setLoadError(`WebGL unavailable: ${String(err)}`);
+      setLoadError(`${t("model.webglUnavailable")} ${String(err)}`);
       return;
     }
 
@@ -124,11 +126,11 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
           controls.update();
         },
         (err) => {
-          if (!disposed) setLoadError(`GLB parse error: ${String(err)}`);
+          if (!disposed) setLoadError(`${t("model.parseError")} ${String(err)}`);
         }
       );
     } catch (err) {
-      setLoadError(`Invalid GLB data: ${String(err)}`);
+      setLoadError(`${t("model.invalidData")} ${String(err)}`);
     }
 
     const ro = new ResizeObserver(() => {
@@ -165,6 +167,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       modelRootRef.current = null;
       boxHelperRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [glbBase64, resetNonce]);
 
   useEffect(() => {
@@ -202,7 +205,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
         </div>
         <div className="preview-footer">
           <span className="tabular">
-            {summary.triangle_count.toLocaleString()} tris · {summary.vertex_count.toLocaleString()} verts
+            {summary.triangle_count.toLocaleString()} {t("model.tris")} · {summary.vertex_count.toLocaleString()} {t("model.verts")}
           </span>
           <span style={{ color: "var(--accent)" }}>RAGE 9</span>
         </div>
@@ -215,20 +218,21 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
             className={`btn btn-sm ${wireframe ? "btn-primary" : "btn-secondary"}`}
             onClick={() => setWireframe((v) => !v)}
           >
-            <Grid3x3 size={12} /> Wire
+            <Grid3x3 size={12} /> {t("model.wire")}
           </button>
           <button
             type="button"
             className={`btn btn-sm ${showBox ? "btn-primary" : "btn-secondary"}`}
             onClick={() => setShowBox((v) => !v)}
           >
-            <Box size={12} /> AABB
+            <Box size={12} /> {t("model.aabb")}
           </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => setResetNonce((n) => n + 1)}
-            title="Reset camera"
+            title={t("model.resetCamera")}
+            aria-label={t("model.resetCamera")}
           >
             <RotateCcw size={12} />
           </button>
@@ -236,7 +240,13 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
 
         <div style={{ display: "inline-flex", gap: 4 }}>
           {!expanded && onRequestExpand && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onRequestExpand} title="Expand 3D viewer">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onRequestExpand}
+              title={t("model.expand")}
+              aria-label={t("model.expand")}
+            >
               <Maximize2 size={12} />
             </button>
           )}
@@ -251,7 +261,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       </div>
 
       <span className="pill pill-amber" style={{ alignSelf: "flex-start" }}>
-        Read-Only v1 · glTF 2.0 export enabled
+        {t("model.readOnlyBadge")} · glTF 2.0
       </span>
     </div>
   );

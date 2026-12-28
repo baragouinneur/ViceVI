@@ -1,13 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Download, Upload } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Download, Upload } from "lucide-react";
 import { pickFileDialog } from "../../api/dialogs";
+import { useI18n } from "../../i18n";
 import type { TexturePreviewItem } from "../../types/vicevi";
 import { triggerDownloadBase64 } from "../../utils/format";
 
 type ChannelMode = "RGBA" | "R" | "G" | "B" | "A";
 
+const TEXTURE_PAGE_SIZE = 64;
+
 interface TextureInspectorProps {
   textures: TexturePreviewItem[];
+  totalTextures?: number;
+  offset?: number;
   editable: boolean;
   warnings?: string[];
   dragActive?: boolean;
@@ -17,20 +22,25 @@ interface TextureInspectorProps {
     sourceFilePath: string,
     allowAutoResize: boolean
   ) => Promise<void>;
+  onPageTextures?: (newOffset: number) => void;
   onActiveIndexChange?: (idx: number) => void;
   onAutoResizeChange?: (enabled: boolean) => void;
 }
 
 export const TextureInspector: React.FC<TextureInspectorProps> = ({
   textures,
+  totalTextures,
+  offset = 0,
   editable,
   warnings,
   dragActive = false,
   onExportDds,
   onReplaceTexture,
+  onPageTextures,
   onActiveIndexChange,
   onAutoResizeChange,
 }) => {
+  const { t } = useI18n();
   const [activeIdx, setActiveIdx] = useState(0);
   const [channel, setChannel] = useState<ChannelMode>("RGBA");
   const [allowAutoResize, setAllowAutoResize] = useState(false);
@@ -38,16 +48,19 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const tex = textures[activeIdx] ?? textures[0];
+  const total = totalTextures ?? textures.length;
+  const globalIdx = offset + activeIdx;
+  const hasPagination = total > textures.length && !!onPageTextures;
 
   useEffect(() => {
     setActiveIdx(0);
     setChannel("RGBA");
-    onActiveIndexChange?.(0);
-  }, [textures]);
+    onActiveIndexChange?.(offset);
+  }, [textures, offset, onActiveIndexChange]);
 
   useEffect(() => {
-    onActiveIndexChange?.(activeIdx);
-  }, [activeIdx, onActiveIndexChange]);
+    onActiveIndexChange?.(offset + activeIdx);
+  }, [activeIdx, offset, onActiveIndexChange]);
 
   useEffect(() => {
     onAutoResizeChange?.(allowAutoResize);
@@ -91,17 +104,17 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
   }, [tex, channel]);
 
   if (!tex) {
-    return <div className="empty-state">No decodable textures found in dictionary.</div>;
+    return <div className="empty-state">{t("tex.empty")}</div>;
   }
 
   const handleBrowseReplace = async () => {
-    const file = await pickFileDialog("Replace Texture (.dds or .png)", [
+    const file = await pickFileDialog(t("tex.replaceHint"), [
       { name: "Textures (DDS / PNG)", extensions: ["dds", "png"] },
     ]);
     if (!file) return;
     setBusy(true);
     try {
-      await onReplaceTexture(activeIdx, file, allowAutoResize);
+      await onReplaceTexture(globalIdx, file, allowAutoResize);
     } finally {
       setBusy(false);
     }
@@ -125,20 +138,20 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
             />
           ) : (
             <span style={{ fontSize: 12, color: "var(--muted)", padding: 24 }}>
-              {tex.note ?? "Preview unavailable for this format"}
+              {tex.note ?? t("tex.unavailable")}
             </span>
           )}
         </div>
         <div className="preview-footer">
           <span>
-            {tex.width}×{tex.height} · {tex.mips} mips
+            {tex.width}×{tex.height} · {tex.mips} {t("tex.mips")}
           </span>
           <span style={{ color: "var(--accent)" }}>{tex.format_name}</span>
         </div>
       </div>
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
-        <div className="segmented" role="group" aria-label="Texture channel selector">
+        <div className="segmented" role="group" aria-label="RGBA">
           {(["RGBA", "R", "G", "B", "A"] as ChannelMode[]).map((ch) => (
             <button
               key={ch}
@@ -169,24 +182,23 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
             onClick={async () => {
               setBusy(true);
               try {
-                await onExportDds(activeIdx);
+                await onExportDds(globalIdx);
               } finally {
                 setBusy(false);
               }
             }}
-            title="Export full mip chain as DX10 DDS"
+            title={t("tex.exportDdsTitle")}
           >
             <Download size={12} /> DDS
           </button>
         </div>
       </div>
 
-      {/* Edit Mode Sandbox Texture Replacement & Drag-Drop Zone */}
       {editable && (
         <div className={`dropzone-hint ${dragActive ? "drag-active" : ""}`}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-              {dragActive ? "Drop .dds / .png to stage replacement" : "Replace in Sandbox (.dds / .png)"}
+              {dragActive ? t("tex.dropHint") : t("tex.replaceHint")}
             </span>
             <button
               type="button"
@@ -195,7 +207,7 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
               onClick={handleBrowseReplace}
             >
               <Upload size={12} />
-              <span>{busy ? "Staging…" : "Replace…"}</span>
+              <span>{busy ? t("tex.staging") : t("tex.replace")}</span>
             </button>
           </div>
           <label
@@ -214,7 +226,7 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
               checked={allowAutoResize}
               onChange={(e) => setAllowAutoResize(e.target.checked)}
             />
-            <span>Auto-resize PNG to {tex.width}×{tex.height} if dimensions differ (may blur)</span>
+            <span>{t("tex.autoResize")} ({tex.width}×{tex.height})</span>
           </label>
         </div>
       )}
@@ -224,6 +236,30 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
         <span className="pill pill-neutral pill-mono">Tile {tex.tile_mode}</span>
         <span className="pill pill-neutral pill-mono">{tex.hash_hex}</span>
       </div>
+
+      {hasPagination && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={offset <= 0}
+            onClick={() => onPageTextures?.(Math.max(0, offset - TEXTURE_PAGE_SIZE))}
+          >
+            <ChevronLeft size={12} /> {t("common.prev")}
+          </button>
+          <span className="mono tabular" style={{ color: "var(--muted)" }}>
+            {t("tex.showingRange")} {offset + 1}–{offset + textures.length} {t("tex.of")} {total}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={offset + textures.length >= total}
+            onClick={() => onPageTextures?.(offset + TEXTURE_PAGE_SIZE)}
+          >
+            {t("common.next")} <ChevronRight size={12} />
+          </button>
+        </div>
+      )}
 
       {textures.length > 1 && (
         <div className="tex-thumb-grid">

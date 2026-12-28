@@ -63,6 +63,12 @@ pub fn run() {
             commands::auto_check_and_download_update,
             commands::apply_update_and_restart,
             commands::reveal_in_file_manager,
+            commands::verify_archive_integrity,
+            commands::get_archive_info,
+            commands::remove_profile,
+            commands::update_profile_settings,
+            commands::get_key_source_status,
+            commands::uninstall_mod,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

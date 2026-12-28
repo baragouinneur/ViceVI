@@ -88,7 +88,12 @@ fn expand_aes256_round_keys(key: &[u8; 32]) -> [u32; 60] {
         let mut temp = w[i - 1];
         if i % 8 == 0 {
             let b = temp.to_le_bytes();
-            let sub = [SBOX[b[1] as usize], SBOX[b[2] as usize], SBOX[b[3] as usize], SBOX[b[0] as usize]];
+            let sub = [
+                SBOX[b[1] as usize],
+                SBOX[b[2] as usize],
+                SBOX[b[3] as usize],
+                SBOX[b[0] as usize],
+            ];
             temp = u32::from_le_bytes(sub) ^ (RCON[(i / 8) - 1] as u32);
         } else if i % 8 == 4 {
             let b = temp.to_le_bytes();

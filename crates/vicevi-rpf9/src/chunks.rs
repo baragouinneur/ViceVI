@@ -71,8 +71,16 @@ impl ChunkDesc {
                 // then total_bytes = (stored_size + pad), and (stored_size + pad) & 0xF == 0!
                 // Wait: (0x10000 - sf) + (sf & 0xF) ≡ -sf + (sf & 0xF) ≡ 0 (mod 16)! Exact!
                 let pad = (stored_field & 0xF) as u8;
-                let actual_stored = if stored_field == 0 { 0x1_0000 } else { stored_size };
-                let actual_decoded = if size_field == 0 { 0x1_0000 } else { decoded_size };
+                let actual_stored = if stored_field == 0 {
+                    0x1_0000
+                } else {
+                    stored_size
+                };
+                let actual_decoded = if size_field == 0 {
+                    0x1_0000
+                } else {
+                    decoded_size
+                };
                 Ok(Self {
                     stored_size: actual_stored,
                     pad,
@@ -131,7 +139,9 @@ impl ChunkDesc {
                 }
                 let size_units = (self.decoded_size >> 4) as u64;
                 if size_units > 0x00FF_FFFF || (total >> 4) > 0x00FF_FFFF {
-                    return Err(RpfError::CorruptChunk("format-2 chunk exceeds 256 MiB".into()));
+                    return Err(RpfError::CorruptChunk(
+                        "format-2 chunk exceeds 256 MiB".into(),
+                    ));
                 }
                 Ok(((self.codec as u64 & 3) << 62)
                     | ((self.pad as u64 & 0xF) << 58)
@@ -159,7 +169,9 @@ impl ChunkDesc {
             }
             4 => {
                 if self.decoded_size > 0x0FFF_FFFF || (total >> 4) > 0x00FF_FFFF {
-                    return Err(RpfError::CorruptChunk("format-4 chunk field overflow".into()));
+                    return Err(RpfError::CorruptChunk(
+                        "format-4 chunk field overflow".into(),
+                    ));
                 }
                 Ok(((self.codec as u64 & 3) << 56)
                     | ((self.pad as u64 & 0xF) << 52)
@@ -216,7 +228,9 @@ impl LooseResourceHeader {
 
     pub fn parse(bytes: &[u8]) -> RpfResult<Self> {
         if bytes.len() < 16 || &bytes[0..4] != b"RSC8" || bytes[4] == 0 {
-            return Err(RpfError::InvalidHeader("not a valid RSC8 loose resource header".into()));
+            return Err(RpfError::InvalidHeader(
+                "not a valid RSC8 loose resource header".into(),
+            ));
         }
         Ok(Self {
             version: bytes[4],
@@ -314,7 +328,10 @@ mod tests {
         let h = LooseResourceHeader::from_location_words(0x0000_13AB, 0x0000_0B01);
         assert_eq!(
             h.to_bytes(),
-            [0x52, 0x53, 0x43, 0x38, 0xB1, 0x1F, 0x00, 0x00, 0xAB, 0x13, 0x00, 0x00, 0x01, 0x0B, 0x00, 0x00]
+            [
+                0x52, 0x53, 0x43, 0x38, 0xB1, 0x1F, 0x00, 0x00, 0xAB, 0x13, 0x00, 0x00, 0x01, 0x0B,
+                0x00, 0x00
+            ]
         );
         assert_eq!(LooseResourceHeader::parse(&h.to_bytes()).unwrap(), h);
     }

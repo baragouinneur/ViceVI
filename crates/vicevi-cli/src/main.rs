@@ -26,7 +26,11 @@ use vicevi_rpf9::{name64, verify_archive, Archive};
 use walkdir::WalkDir;
 
 #[derive(Parser)]
-#[command(name = "vicevi", version, about = "ViceVI — Clean-room GTA VI RPF9 explorer, verifier & mod toolkit")]
+#[command(
+    name = "vicevi",
+    version,
+    about = "ViceVI — Clean-room GTA VI RPF9 explorer, verifier & mod toolkit"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
@@ -124,10 +128,18 @@ enum FixtureCmd {
 
 #[derive(Subcommand)]
 enum ProfileCmd {
-    Add { name: String, dir: PathBuf },
+    Add {
+        name: String,
+        dir: PathBuf,
+    },
     List,
-    Validate { name_or_id: String },
-    Relink { name_or_id: String, new_dir: PathBuf },
+    Validate {
+        name_or_id: String,
+    },
+    Relink {
+        name_or_id: String,
+        new_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -249,7 +261,10 @@ async fn main() -> Result<()> {
                     let v = store.validate(p);
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
-                ProfileCmd::Relink { name_or_id, new_dir } => {
+                ProfileCmd::Relink {
+                    name_or_id,
+                    new_dir,
+                } => {
                     let p = store.relink_profile(&name_or_id, new_dir)?;
                     println!("{}", serde_json::to_string_pretty(&p)?);
                 }
@@ -395,7 +410,10 @@ async fn main() -> Result<()> {
         } => {
             let keys = load_keys_for_path(&archive, exe.as_deref(), None, None)?;
             let arch = Archive::open_file(&archive, keys.as_ref())?;
-            let h = if let Some(hx) = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")) {
+            let h = if let Some(hx) = entry
+                .strip_prefix("0x")
+                .or_else(|| entry.strip_prefix("0X"))
+            {
                 u64::from_str_radix(hx, 16)?
             } else {
                 name64(&entry)
@@ -436,13 +454,25 @@ async fn main() -> Result<()> {
                     encode_dds_dx10(&[lin], w, h, texs[0].dxgi)?
                 }
                 ("ztd", "png") => {
-                    let vs = if virtual_size > 0 { virtual_size } else { 0x200 };
+                    let vs = if virtual_size > 0 {
+                        virtual_size
+                    } else {
+                        0x200
+                    };
                     let dict = ZtdDictionary::parse(&data, vs)?;
                     let rgba = dict.decode_rgba(&data, 0)?;
-                    encode_png_rgba(&rgba, dict.textures[0].width as u32, dict.textures[0].height as u32)?
+                    encode_png_rgba(
+                        &rgba,
+                        dict.textures[0].width as u32,
+                        dict.textures[0].height as u32,
+                    )?
                 }
                 ("zdr", "glb") => {
-                    let vs = if virtual_size > 0 { virtual_size } else { 0x500 };
+                    let vs = if virtual_size > 0 {
+                        virtual_size
+                    } else {
+                        0x500
+                    };
                     let mesh = decode_drawable_or_dict(&data, vs, false)?;
                     encode_glb(&mesh)?.0
                 }
@@ -502,7 +532,10 @@ async fn main() -> Result<()> {
                     .find(&profile)
                     .with_context(|| format!("profile '{profile}' not found"))?;
                 let mut mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let rec = if package_dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                let rec = if package_dir
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                {
                     mgr.install_zip(&package_dir)?
                 } else {
                     mgr.install_folder(&package_dir)?
@@ -525,7 +558,12 @@ async fn main() -> Result<()> {
                     prof.external_keys_path.as_deref(),
                 )?;
                 let mut mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let rec = mgr.deploy(&prof.game_dir, &target_dir, keys.as_ref(), confirm_original_mutation)?;
+                let rec = mgr.deploy(
+                    &prof.game_dir,
+                    &target_dir,
+                    keys.as_ref(),
+                    confirm_original_mutation,
+                )?;
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             }
             ModCmd::Rollback {

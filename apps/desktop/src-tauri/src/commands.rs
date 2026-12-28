@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, KeySourceStatus};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
-use vicevi_assets::metadata::rbf0::rbf0_to_xml;
+use vicevi_assets::metadata::rbf0::{rbf0_to_xml, xml_to_rbf0};
 use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
 use vicevi_assets::raw::inspect_raw;
 use vicevi_assets::texture::codec::{
@@ -30,8 +30,7 @@ use vicevi_mods::{
     ChangeSetState, DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager,
     ModManifest, ModMeta, ModPatch, PatchOp, StagedChange,
 };
-use vicevi_names::ImportStats;
-use vicevi_rpf9::Archive;
+use vicevi_rpf9::{check_edits, name64, verify_archive, Archive, VerifyReport};
 
 const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
 const SANDBOX_MARKER_FILE: &str = ".vicevi-sandbox";
@@ -202,7 +201,11 @@ pub async fn launch_dev_sandbox(
     let (dir, default_sandbox_dir, existing_id) = {
         let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
         let default_dir = store.root_dir().join("dev-sandbox");
-        let resolved_dir = match target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved_dir = match target_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(s) => PathBuf::from(s),
             None => default_dir.clone(),
         };
@@ -355,6 +358,9 @@ pub fn relink_profile(
     if let Ok(mut kc) = state.key_cache.lock() {
         kc.remove(&updated.id);
     }
+    if let Ok(mut nc) = state.names_cache.lock() {
+        nc.remove(&updated.id);
+    }
     Ok(updated)
 }
 
@@ -503,6 +509,10 @@ pub fn search_entries(
     run_search(&db, &query).map_err(|e| e.to_string())
 }
 
+fn ttpf_staged_key(archive_rel_path: &str) -> (u64, u8) {
+    (name64(archive_rel_path), 0xFF)
+}
+
 fn load_staged_payload(
     pdir: &std::path::Path,
     archive_virtual_path: &str,
@@ -519,7 +529,34 @@ fn load_staged_payload(
     std::fs::read(&ch.staged_file).ok()
 }
 
+fn load_staged_ttpf_payload(pdir: &std::path::Path, archive_virtual_path: &str) -> Option<Vec<u8>> {
+    let (h64, tid) = ttpf_staged_key(archive_virtual_path);
+    load_staged_payload(pdir, archive_virtual_path, h64, tid)
+        .or_else(|| load_staged_payload(pdir, archive_virtual_path, 0, 0))
+}
+
+fn resolve_outer_archive_rel_path(vpath: &str) -> String {
+    let base = vpath.split("::").next().unwrap_or(vpath);
+    let mut parts = Vec::new();
+    for seg in base.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        parts.push(seg);
+        let lower = seg.to_ascii_lowercase();
+        if lower.ends_with(".rpf") || lower.ends_with(".ttpf") {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn preview_entry(
     state: State<'_, AppState>,
     profile_id: String,
@@ -528,8 +565,12 @@ pub fn preview_entry(
     type_id: u8,
     hex_offset: u64,
     bypass_staged: Option<bool>,
+    texture_offset: Option<usize>,
+    texture_limit: Option<usize>,
 ) -> Result<AssetPreview, String> {
     let bypass_staged = bypass_staged.unwrap_or(false);
+    let tex_offset = texture_offset.unwrap_or(0);
+    let tex_limit = texture_limit.unwrap_or(64).clamp(1, 256);
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let names = state.names_for(&prof, &pdir.join("names.json"));
@@ -538,7 +579,7 @@ pub fn preview_entry(
     // Handle loose `.ttpf` stores directly (preferring staged sandbox rebuild unless bypassed).
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
         let store = if !bypass_staged {
-            if let Some(staged_bytes) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
+            if let Some(staged_bytes) = load_staged_ttpf_payload(&pdir, &archive_virtual_path) {
                 TtpfStore::from_bytes(staged_bytes).map_err(|e| e.to_string())?
             } else {
                 let segs = safe_virtual_rel_path(&archive_virtual_path)?;
@@ -559,10 +600,14 @@ pub fn preview_entry(
             TtpfStore::open(&contained).map_err(|e| e.to_string())?
         };
         let texs = store.textures().map_err(|e| e.to_string())?;
-        let editable_ttpf = !store.has_bcpack_chunks() && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
+        let total_textures = texs.len();
+        let clamped_offset = tex_offset.min(total_textures);
+        let editable_ttpf =
+            !store.has_bcpack_chunks() && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
         let items: Vec<TexturePreviewItem> = texs
             .iter()
-            .take(64)
+            .skip(clamped_offset)
+            .take(tex_limit)
             .map(|t| {
                 let png_b64 = store
                     .decode_texture_rgba(t, None)
@@ -587,16 +632,22 @@ pub fn preview_entry(
             kind: AssetKind::TextureStore,
             coverage: SpecCoverage::Verified,
             editable: editable_ttpf,
-            summary: format!("RDS5/ETPF store ({} texture(s))", texs.len()),
+            summary: format!("RDS5/ETPF store ({total_textures} texture(s))"),
             warnings: (!editable_ttpf).then(|| {
                 vec!["Loose .ttpf store is BCPack-compressed or > 256 MiB (read-only).".into()]
             }),
-            payload: PreviewPayload::Textures { textures: items },
+            payload: PreviewPayload::Textures {
+                textures: items,
+                total_textures,
+                offset: clamped_offset,
+            },
         });
     }
 
     let hash64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -615,10 +666,14 @@ pub fn preview_entry(
         {
             staged
         } else {
-            archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?
         }
     } else {
-        archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+        archive
+            .read_entry(entry, keys.as_ref())
+            .map_err(|e| e.to_string())?
     };
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, coverage) = classify_asset(entry.location.type_id, ext, Some(&data));
@@ -632,14 +687,20 @@ pub fn preview_entry(
                 .unwrap_or(0);
             match ZtdDictionary::parse(&data, v_sz) {
                 Ok(dict) => {
+                    let total_textures = dict.textures.len();
+                    let clamped_offset = tex_offset.min(total_textures);
                     let items = dict
                         .textures
                         .iter()
                         .enumerate()
+                        .skip(clamped_offset)
+                        .take(tex_limit)
                         .map(|(i, t)| {
                             let png_b64 = dict
                                 .decode_rgba(&data, i)
-                                .and_then(|rgba| encode_png_rgba(&rgba, t.width as u32, t.height as u32))
+                                .and_then(|rgba| {
+                                    encode_png_rgba(&rgba, t.width as u32, t.height as u32)
+                                })
                                 .ok()
                                 .map(|b| base64_encode(&b));
                             TexturePreviewItem {
@@ -660,12 +721,21 @@ pub fn preview_entry(
                         kind,
                         coverage: SpecCoverage::Verified,
                         editable: true,
-                        summary: format!(".ztd dictionary ({} texture(s))", dict.textures.len()),
+                        summary: format!(".ztd dictionary ({total_textures} texture(s))"),
                         warnings: None,
-                        payload: PreviewPayload::Textures { textures: items },
+                        payload: PreviewPayload::Textures {
+                            textures: items,
+                            total_textures,
+                            offset: clamped_offset,
+                        },
                     })
                 }
-                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+                Err(e) => Ok(raw_fallback(
+                    &data,
+                    entry.location.decoded_size,
+                    hex_offset,
+                    e.to_string(),
+                )),
             }
         }
         AssetKind::Drawable | AssetKind::DrawableDict => {
@@ -685,13 +755,20 @@ pub fn preview_entry(
                         "{} drawable(s), {} verts, {} tris",
                         summary.drawable_count, summary.vertex_count, summary.triangle_count
                     ),
-                    warnings: Some(vec!["3D drawables are read-only (preview + glTF export) in v1.".into()]),
+                    warnings: Some(vec![
+                        "3D drawables are read-only (preview + glTF export) in v1.".into(),
+                    ]),
                     payload: PreviewPayload::Model {
                         summary,
                         glb_base64: base64_encode(&glb),
                     },
                 }),
-                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+                Err(e) => Ok(raw_fallback(
+                    &data,
+                    entry.location.decoded_size,
+                    hex_offset,
+                    e.to_string(),
+                )),
             }
         }
         AssetKind::MetadataPsin if data.starts_with(b"PSIN") => {
@@ -707,7 +784,11 @@ pub fn preview_entry(
                         kind,
                         coverage: SpecCoverage::Partial,
                         editable: false,
-                        summary: format!("PSIN PSO v122 ({} nodes, {} structs)", psin.nodes.len(), psin.structs.len()),
+                        summary: format!(
+                            "PSIN PSO v122 ({} nodes, {} structs)",
+                            psin.nodes.len(),
+                            psin.structs.len()
+                        ),
                         warnings,
                         payload: PreviewPayload::Text {
                             language: "xml".into(),
@@ -716,7 +797,12 @@ pub fn preview_entry(
                         },
                     })
                 }
-                Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+                Err(e) => Ok(raw_fallback(
+                    &data,
+                    entry.location.decoded_size,
+                    hex_offset,
+                    e.to_string(),
+                )),
             }
         }
         AssetKind::MetadataRbf0 => match rbf0_to_xml(&data) {
@@ -735,7 +821,12 @@ pub fn preview_entry(
                     },
                 })
             }
-            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            Err(e) => Ok(raw_fallback(
+                &data,
+                entry.location.decoded_size,
+                hex_offset,
+                e.to_string(),
+            )),
         },
         AssetKind::TextTable => match TextTable::parse(&data) {
             Ok(tbl) => Ok(AssetPreview {
@@ -750,7 +841,12 @@ pub fn preview_entry(
                     string_pages: tbl.string_pages,
                 },
             }),
-            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            Err(e) => Ok(raw_fallback(
+                &data,
+                entry.location.decoded_size,
+                hex_offset,
+                e.to_string(),
+            )),
         },
         AssetKind::XmlText => {
             let text = String::from_utf8_lossy(&data).to_string();
@@ -787,7 +883,12 @@ pub fn preview_entry(
                     payload: PreviewPayload::Audio { streams },
                 })
             }
-            Err(e) => Ok(raw_fallback(&data, entry.location.decoded_size, hex_offset, e.to_string())),
+            Err(e) => Ok(raw_fallback(
+                &data,
+                entry.location.decoded_size,
+                hex_offset,
+                e.to_string(),
+            )),
         },
         _ => Ok(raw_fallback(
             &data,
@@ -804,7 +905,10 @@ fn raw_fallback(data: &[u8], total_size: u64, hex_offset: u64, reason: String) -
         kind: AssetKind::Unknown,
         coverage: SpecCoverage::UnverifiedRaw,
         editable: false,
-        summary: format!("Raw binary ({total_size} bytes, entropy {:.2} bits/B)", info.entropy_bits_per_byte),
+        summary: format!(
+            "Raw binary ({total_size} bytes, entropy {:.2} bits/B)",
+            info.entropy_bits_per_byte
+        ),
         warnings: Some(vec![info.reason.clone()]),
         payload: PreviewPayload::Raw { info },
     }
@@ -823,13 +927,18 @@ fn safe_virtual_rel_path(rel: &str) -> Result<Vec<&str>, String> {
     let segs: Vec<&str> = rel.split('/').collect();
     for seg in &segs {
         if seg.is_empty() || *seg == "." || *seg == ".." {
-            return Err(format!("path traversal or empty segment not allowed in '{rel}'"));
+            return Err(format!(
+                "path traversal or empty segment not allowed in '{rel}'"
+            ));
         }
     }
     Ok(segs)
 }
 
-fn ensure_within_dir(root: &std::path::Path, candidate: &std::path::Path) -> Result<PathBuf, String> {
+fn ensure_within_dir(
+    root: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Result<PathBuf, String> {
     let root_canon = root
         .canonicalize()
         .map_err(|e| format!("failed to resolve root directory '{}': {e}", root.display()))?;
@@ -903,13 +1012,21 @@ pub fn set_custom_label(
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportDictionaryResult {
+    pub lines_read: usize,
+    pub entries_added: usize,
+    pub mismatched_hashes: usize,
+    pub entries_updated: usize,
+}
+
 #[tauri::command]
 pub fn import_name_dictionary(
     state: State<'_, AppState>,
     profile_id: String,
     dictionary_path: String,
-) -> Result<ImportStats, String> {
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+) -> Result<ImportDictionaryResult, String> {
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
     let names_path = pdir.join("names.json");
     let names = state.names_for(&prof, &names_path);
     let mut guard = names.lock().map_err(|_| "names lock poisoned")?;
@@ -917,7 +1034,19 @@ pub fn import_name_dictionary(
         .import_dictionary_file(&PathBuf::from(dictionary_path))
         .map_err(|e| e.to_string())?;
     guard.save_json(&names_path).map_err(|e| e.to_string())?;
-    Ok(stats)
+    let entries_updated = if db_path.exists() {
+        let mut db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+        db.refresh_resolved_names(&guard, prof.platform)
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+    Ok(ImportDictionaryResult {
+        lines_read: stats.lines_read,
+        entries_added: stats.entries_added,
+        mismatched_hashes: stats.mismatched_hashes,
+        entries_updated,
+    })
 }
 
 #[tauri::command]
@@ -950,8 +1079,8 @@ pub struct StageReplaceResult {
 }
 
 fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("'{}' is not a regular file", path.display()));
     }
@@ -974,6 +1103,48 @@ fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
     Ok(false)
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct StagedGxtPayload {
+    entries: Vec<StagedGxtEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct StagedGxtEntry {
+    hash_hex: String,
+    text: String,
+}
+
+fn encode_staged_text_payload(
+    kind: AssetKind,
+    orig: &[u8],
+    new_text: &str,
+) -> Result<(&'static str, Vec<u8>), String> {
+    match kind {
+        AssetKind::MetadataRbf0 => {
+            let encoded = xml_to_rbf0(new_text)
+                .map_err(|e| format!("Invalid RBF0 XML (cannot re-encode): {e}"))?;
+            Ok(("rbf0", encoded))
+        }
+        AssetKind::TextTable => {
+            let parsed_json: StagedGxtPayload = serde_json::from_str(new_text)
+                .map_err(|e| format!("Invalid GXT edit JSON payload: {e}"))?;
+            let mut tbl = TextTable::parse(orig)
+                .map_err(|e| format!("Original 0DRP text table parse failed: {e}"))?;
+            for item in parsed_json.entries {
+                tbl.set_label(&item.hash_hex, item.text);
+            }
+            let encoded = tbl
+                .to_bytes()
+                .map_err(|e| format!("Failed to re-encode 0DRP text table: {e}"))?;
+            Ok(("gxt", encoded))
+        }
+        AssetKind::XmlText => Ok(("text", new_text.as_bytes().to_vec())),
+        other => Err(format!(
+            "Entry format '{other:?}' is read-only and cannot be staged as text."
+        )),
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn stage_text_edit(
@@ -993,16 +1164,28 @@ pub fn stage_text_edit(
     }
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
+    let plat = PlatformProfile::for_kind(prof.platform);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
-    let h64 = u64::from_str_radix(entry_name64_hex.trim_start_matches("0x"), 16)
-        .map_err(|e| format!("invalid hash64: {e}"))?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
     let entry = archive
         .entries()
         .iter()
         .find(|e| e.name64 == h64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(h64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found"))?;
-    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
+    let ext = plat.extension_for_type(entry.location.type_id);
+    let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&orig));
+    let (stage_kind, encoded_payload) = encode_staged_text_payload(kind, &orig, &new_text)?;
+
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
     let _ = ensure_edit_mode_enabled(&mut ws)?;
     ws.stage_replacement(
@@ -1010,9 +1193,9 @@ pub fn stage_text_edit(
         &entry_path,
         h64,
         entry.location.type_id,
-        "text",
+        stage_kind,
         &orig,
-        new_text.as_bytes(),
+        &encoded_payload,
     )
     .map_err(|e| e.to_string())
 }
@@ -1058,7 +1241,7 @@ pub fn stage_texture_replace(
         }
         let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
         let orig_bytes = read_bounded_file(&contained, TtpfStore::MAX_EDITABLE_TTPF_BYTES)?;
-        let base_store = if let Some(staged) = load_staged_payload(&pdir, &archive_rel_path, 0, 0) {
+        let base_store = if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_rel_path) {
             TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
         } else {
             TtpfStore::from_bytes(orig_bytes.clone()).map_err(|e| e.to_string())?
@@ -1070,10 +1253,14 @@ pub fn stage_texture_replace(
 
         let rebuilt = if is_dds {
             base_store
-                .rebuild_with_replaced_texture(texture_index, TtpfTextureReplacement::Dds(&src_bytes))
+                .rebuild_with_replaced_texture(
+                    texture_index,
+                    TtpfTextureReplacement::Dds(&src_bytes),
+                )
                 .map_err(|e| e.to_string())?
         } else {
-            let (mut rgba, mut w, mut h) = decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
+            let (mut rgba, mut w, mut h) =
+                decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
             if w != tex.width || h != tex.height {
                 if allow_auto_resize {
                     warning = Some(format!(
@@ -1101,10 +1288,19 @@ pub fn stage_texture_replace(
                 .map_err(|e| e.to_string())?
         };
 
+        let (ttpf_h64, ttpf_tid) = ttpf_staged_key(&archive_rel_path);
         let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
         let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
         let change = ws
-            .stage_replacement(&archive_rel_path, &entry_path, 0, 0, "texture", &orig_bytes, &rebuilt)
+            .stage_replacement(
+                &archive_rel_path,
+                &entry_path,
+                ttpf_h64,
+                ttpf_tid,
+                "texture",
+                &orig_bytes,
+                &rebuilt,
+            )
             .map_err(|e| e.to_string())?;
         return Ok(StageReplaceResult {
             change,
@@ -1117,7 +1313,9 @@ pub fn stage_texture_replace(
     let keys = state.keys_for(&prof);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
     let h64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -1127,7 +1325,9 @@ pub fn stage_texture_replace(
         .find(|e| e.name64 == h64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(h64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
-    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
     let mut working = load_staged_payload(&pdir, &archive_rel_path, h64, entry.location.type_id)
         .unwrap_or_else(|| orig.clone());
 
@@ -1203,11 +1403,16 @@ pub fn stage_audio_replace(
     wav_file_path: String,
 ) -> Result<StageReplaceResult, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
-    let wav_bytes = read_bounded_file(&PathBuf::from(wav_file_path.trim()), MAX_BINARY_REPLACE_BYTES)?;
+    let wav_bytes = read_bounded_file(
+        &PathBuf::from(wav_file_path.trim()),
+        MAX_BINARY_REPLACE_BYTES,
+    )?;
     let keys = state.keys_for(&prof);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
     let h64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -1217,7 +1422,9 @@ pub fn stage_audio_replace(
         .find(|e| e.name64 == h64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(h64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
-    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
     let working = load_staged_payload(&pdir, &archive_rel_path, h64, entry.location.type_id)
         .unwrap_or_else(|| orig.clone());
 
@@ -1258,11 +1465,16 @@ pub fn stage_raw_replace(
     bin_file_path: String,
 ) -> Result<StageReplaceResult, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
-    let new_bytes = read_bounded_file(&PathBuf::from(bin_file_path.trim()), MAX_BINARY_REPLACE_BYTES)?;
+    let new_bytes = read_bounded_file(
+        &PathBuf::from(bin_file_path.trim()),
+        MAX_BINARY_REPLACE_BYTES,
+    )?;
     let keys = state.keys_for(&prof);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
     let h64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -1272,7 +1484,9 @@ pub fn stage_raw_replace(
         .find(|e| e.name64 == h64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(h64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
-    let orig = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
 
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
     let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
@@ -1476,21 +1690,47 @@ pub fn extract_entry_to_file(
     type_id: u8,
     dest_path: String,
 ) -> Result<ExtractResult, String> {
-    let (prof, _, _) = state.profile(&profile_id)?;
-    let keys = state.keys_for(&prof);
-    let hash64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
-        16,
-    )
-    .map_err(|e| format!("invalid hash64: {e}"))?;
-    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
-    let entry = archive
-        .entries()
-        .iter()
-        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
-        .or_else(|| archive.find_entry_by_name64(hash64))
-        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
-    let data = archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?;
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let data = if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+        if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_virtual_path) {
+            staged
+        } else {
+            let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+            let mut ttpf_path = prof.game_dir.clone();
+            for seg in segs {
+                ttpf_path.push(seg);
+            }
+            let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+            std::fs::read(&contained).map_err(|e| e.to_string())?
+        }
+    } else {
+        let keys = state.keys_for(&prof);
+        let hash64 = u64::from_str_radix(
+            entry_name64_hex
+                .trim_start_matches("0x")
+                .trim_start_matches("0X"),
+            16,
+        )
+        .map_err(|e| format!("invalid hash64: {e}"))?;
+        let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+            .or_else(|| archive.find_entry_by_name64(hash64))
+            .ok_or_else(|| {
+                format!("entry {entry_name64_hex} not found in {archive_virtual_path}")
+            })?;
+        if let Some(staged) =
+            load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+        {
+            staged
+        } else {
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?
+        }
+    };
     let out = PathBuf::from(&dest_path);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1566,7 +1806,8 @@ pub async fn batch_extract_entries(
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let root_dest = PathBuf::from(dest_dir.trim());
-    std::fs::create_dir_all(&root_dest).map_err(|e| format!("failed to create destination folder: {e}"))?;
+    std::fs::create_dir_all(&root_dest)
+        .map_err(|e| format!("failed to create destination folder: {e}"))?;
     let root_canon = root_dest
         .canonicalize()
         .map_err(|e| format!("failed to resolve destination folder: {e}"))?;
@@ -1592,33 +1833,56 @@ pub async fn batch_extract_entries(
                         return Err("Refusing path escape outside destination folder".into());
                     }
                 }
-                let hash64 = u64::from_str_radix(
-                    item.entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
-                    16,
-                )
-                .map_err(|e| format!("invalid hash64: {e}"))?;
-
-                let data = if let Some(staged) =
-                    load_staged_payload(&pdir, &item.archive_virtual_path, hash64, item.type_id)
+                let data = if item
+                    .archive_virtual_path
+                    .to_ascii_lowercase()
+                    .ends_with(".ttpf")
                 {
-                    staged
-                } else {
-                    if !archive_cache.contains_key(&item.archive_virtual_path) {
-                        let arch = open_nested_chain(
-                            &prof.game_dir,
-                            &item.archive_virtual_path,
-                            keys.as_ref(),
-                        )?;
-                        archive_cache.insert(item.archive_virtual_path.clone(), arch);
+                    if let Some(staged) =
+                        load_staged_ttpf_payload(&pdir, &item.archive_virtual_path)
+                    {
+                        staged
+                    } else {
+                        let segs = safe_virtual_rel_path(&item.archive_virtual_path)?;
+                        let mut ttpf_path = prof.game_dir.clone();
+                        for seg in segs {
+                            ttpf_path.push(seg);
+                        }
+                        let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                        std::fs::read(&contained).map_err(|e| e.to_string())?
                     }
-                    let arch = archive_cache.get(&item.archive_virtual_path).unwrap();
-                    let entry = arch
-                        .entries()
-                        .iter()
-                        .find(|e| e.name64 == hash64 && e.location.type_id == item.type_id)
-                        .or_else(|| arch.find_entry_by_name64(hash64))
-                        .ok_or_else(|| format!("entry {} not found", item.entry_name64_hex))?;
-                    arch.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+                } else {
+                    let hash64 = u64::from_str_radix(
+                        item.entry_name64_hex
+                            .trim_start_matches("0x")
+                            .trim_start_matches("0X"),
+                        16,
+                    )
+                    .map_err(|e| format!("invalid hash64: {e}"))?;
+
+                    if let Some(staged) =
+                        load_staged_payload(&pdir, &item.archive_virtual_path, hash64, item.type_id)
+                    {
+                        staged
+                    } else {
+                        if !archive_cache.contains_key(&item.archive_virtual_path) {
+                            let arch = open_nested_chain(
+                                &prof.game_dir,
+                                &item.archive_virtual_path,
+                                keys.as_ref(),
+                            )?;
+                            archive_cache.insert(item.archive_virtual_path.clone(), arch);
+                        }
+                        let arch = archive_cache.get(&item.archive_virtual_path).unwrap();
+                        let entry = arch
+                            .entries()
+                            .iter()
+                            .find(|e| e.name64 == hash64 && e.location.type_id == item.type_id)
+                            .or_else(|| arch.find_entry_by_name64(hash64))
+                            .ok_or_else(|| format!("entry {} not found", item.entry_name64_hex))?;
+                        arch.read_entry(entry, keys.as_ref())
+                            .map_err(|e| e.to_string())?
+                    }
                 };
                 std::fs::write(&out_path, &data).map_err(|e| e.to_string())?;
                 Ok(data.len() as u64)
@@ -1677,7 +1941,7 @@ pub fn export_texture_dds(
     let (prof, pdir, _) = state.profile(&profile_id)?;
 
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
-        let store = if let Some(staged) = load_staged_payload(&pdir, &archive_virtual_path, 0, 0) {
+        let store = if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_virtual_path) {
             TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
         } else {
             let segs = safe_virtual_rel_path(&archive_virtual_path)?;
@@ -1692,7 +1956,9 @@ pub fn export_texture_dds(
         let tex = texs
             .get(texture_index)
             .ok_or_else(|| "texture index out of range".to_string())?;
-        let dds = store.export_texture_dds(tex, None).map_err(|e| e.to_string())?;
+        let dds = store
+            .export_texture_dds(tex, None)
+            .map_err(|e| e.to_string())?;
         return Ok(ExportedBinary {
             filename: format!("0x{:016x}.dds", tex.hash),
             ext: "dds".into(),
@@ -1703,7 +1969,9 @@ pub fn export_texture_dds(
 
     let keys = state.keys_for(&prof);
     let hash64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -1714,8 +1982,15 @@ pub fn export_texture_dds(
         .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
-    let data = load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-        .unwrap_or_else(|| archive.read_entry(entry, keys.as_ref()).unwrap_or_default());
+    let data = if let Some(staged) =
+        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+    {
+        staged
+    } else {
+        archive
+            .read_entry(entry, keys.as_ref())
+            .map_err(|e| e.to_string())?
+    };
     let v_sz = entry
         .location
         .virtual_word
@@ -1726,7 +2001,9 @@ pub fn export_texture_dds(
         .textures
         .get(texture_index)
         .ok_or_else(|| "texture index out of range".to_string())?;
-    let dds = dict.export_dds(&data, texture_index).map_err(|e| e.to_string())?;
+    let dds = dict
+        .export_dds(&data, texture_index)
+        .map_err(|e| e.to_string())?;
     Ok(ExportedBinary {
         filename: format!("{}.dds", tex.name),
         ext: "dds".into(),
@@ -1747,7 +2024,9 @@ pub fn export_audio_stream(
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let hash64 = u64::from_str_radix(
-        entry_name64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
         16,
     )
     .map_err(|e| format!("invalid hash64: {e}"))?;
@@ -1763,7 +2042,9 @@ pub fn export_audio_stream(
     {
         staged
     } else {
-        archive.read_entry(entry, keys.as_ref()).map_err(|e| e.to_string())?
+        archive
+            .read_entry(entry, keys.as_ref())
+            .map_err(|e| e.to_string())?
     };
     let awc = AwcContainer::parse(data).map_err(|e| e.to_string())?;
     let (bytes, ext) = awc.export_stream(stream_index).map_err(|e| e.to_string())?;
@@ -1808,8 +2089,8 @@ pub fn reveal_in_file_manager(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "archive_virtual_path is required".to_string())?;
-            let outer = vpath.split("::").next().unwrap_or(vpath);
-            let segs = safe_virtual_rel_path(outer)?;
+            let outer = resolve_outer_archive_rel_path(vpath);
+            let segs = safe_virtual_rel_path(&outer)?;
             let mut candidate = prof.game_dir.clone();
             for seg in segs {
                 candidate.push(seg);
@@ -1824,16 +2105,29 @@ pub fn reveal_in_file_manager(
                 .ok_or_else(|| "archive_virtual_path is required".to_string())?;
             let hash64 = entry_name64_hex
                 .as_deref()
-                .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .and_then(|h| {
+                    u64::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                        .ok()
+                })
                 .unwrap_or(0);
             let tid = type_id.unwrap_or(0);
-            let id = format!("{:016x}_{}", hash64, tid);
+            let id = format!("0x{hash64:016x}_t{tid}");
+            let is_ttpf = vpath.to_ascii_lowercase().ends_with(".ttpf");
+            let ttpf_id = is_ttpf.then(|| {
+                let (th, ttid) = ttpf_staged_key(vpath);
+                format!("0x{th:016x}_t{ttid}")
+            });
             let ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
             let ch = ws
                 .state
                 .changes
                 .iter()
-                .find(|c| c.archive_rel_path == vpath && c.id == id)
+                .find(|c| {
+                    c.archive_rel_path == vpath
+                        && (c.id == id
+                            || ttpf_id.as_deref() == Some(c.id.as_str())
+                            || (is_ttpf && c.id == "0x0000000000000000_t0"))
+                })
                 .ok_or_else(|| "no staged sandbox file found for this entry".to_string())?;
             ensure_within_dir(&pdir, &ch.staged_file)?
         }
@@ -1841,7 +2135,10 @@ pub fn reveal_in_file_manager(
     };
 
     if !target_path.is_file() && !target_path.is_dir() {
-        return Err(format!("target path does not exist: {}", target_path.display()));
+        return Err(format!(
+            "target path does not exist: {}",
+            target_path.display()
+        ));
     }
     let open_target = target_path;
 
@@ -1934,7 +2231,10 @@ fn detect_windows_install_mode(exe_path: &std::path::Path) -> InstallMode {
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn detect_linux_install_mode(exe_path: &std::path::Path, appimage_env: Option<&str>) -> InstallMode {
+fn detect_linux_install_mode(
+    exe_path: &std::path::Path,
+    appimage_env: Option<&str>,
+) -> InstallMode {
     if appimage_env.is_some_and(|v| !v.trim().is_empty()) {
         InstallMode::LinuxAppImage
     } else if exe_path.starts_with("/usr/") || exe_path.starts_with("/opt/") {
@@ -2167,14 +2467,16 @@ fn pick_platform_asset_for_mode(
         InstallMode::WindowsMsi => find_matching(|l| l.ends_with(".msi"))
             .or_else(|| find_matching(|l| l.ends_with("-setup.exe")))
             .or_else(|| find_matching(|l| l.contains("windows") && l.ends_with(".exe"))),
-        InstallMode::WindowsPortable => {
-            find_matching(|l| l.contains("windows") && l.ends_with(".exe") && !l.ends_with("-setup.exe"))
-                .or_else(|| find_matching(|l| l.ends_with("-setup.exe")))
-                .or_else(|| find_matching(|l| l.ends_with(".msi")))
-        }
+        InstallMode::WindowsPortable => find_matching(|l| {
+            l.contains("windows") && l.ends_with(".exe") && !l.ends_with("-setup.exe")
+        })
+        .or_else(|| find_matching(|l| l.ends_with("-setup.exe")))
+        .or_else(|| find_matching(|l| l.ends_with(".msi"))),
         InstallMode::LinuxAppImage => find_matching(|l| l.ends_with(".appimage"))
             .or_else(|| {
-                find_matching(|l| l.contains("linux") && !l.ends_with(".deb") && !l.ends_with(".rpm"))
+                find_matching(|l| {
+                    l.contains("linux") && !l.ends_with(".deb") && !l.ends_with(".rpm")
+                })
             })
             .or_else(|| find_matching(|l| l.ends_with(".deb"))),
         InstallMode::LinuxDeb => find_matching(|l| l.ends_with(".deb"))
@@ -2190,8 +2492,10 @@ fn pick_platform_asset_for_mode(
         .or_else(|| find_matching(|l| l.ends_with(".deb"))),
         InstallMode::MacosApp => find_matching(|l| l.ends_with(".dmg"))
             .or_else(|| find_matching(|l| l.contains("macos"))),
-        InstallMode::MacosPortable => find_matching(|l| l.contains("macos") && !l.ends_with(".dmg"))
-            .or_else(|| find_matching(|l| l.ends_with(".dmg"))),
+        InstallMode::MacosPortable => {
+            find_matching(|l| l.contains("macos") && !l.ends_with(".dmg"))
+                .or_else(|| find_matching(|l| l.ends_with(".dmg")))
+        }
     }
 }
 
@@ -2339,7 +2643,8 @@ async fn check_for_updates_inner(
             mode,
         ));
     }
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
         return Ok(empty_update_result(
             current_version,
             "error",
@@ -2424,9 +2729,7 @@ async fn check_for_updates_inner(
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
         .map(|(_, u)| u.clone());
-    let safe_release_url = release
-        .html_url
-        .filter(|u| validate_release_url(u).is_ok());
+    let safe_release_url = release.html_url.filter(|u| validate_release_url(u).is_ok());
     let auto_apply_supported = picked
         .as_ref()
         .map(|(n, _)| determine_apply_strategy(mode, n) != ApplyStrategy::OpenPackageFallback)
@@ -2481,7 +2784,10 @@ fn validate_release_url(url: &str) -> Result<(), String> {
             c.is_whitespace()
                 || c.is_control()
                 || !c.is_ascii()
-                || matches!(c, '"' | '\'' | ',' | '&' | ';' | '`' | '<' | '>' | '|' | '$' | '(' | ')')
+                || matches!(
+                    c,
+                    '"' | '\'' | ',' | '&' | ';' | '`' | '<' | '>' | '|' | '$' | '(' | ')'
+                )
         })
     {
         return Err("Release URL contains disallowed characters.".into());
@@ -2537,7 +2843,9 @@ fn parse_sha256sums(contents: &str, target_filename: &str) -> Option<String> {
         }
         let mut parts = trimmed.split_whitespace();
         let Some(hash) = parts.next() else { continue };
-        let Some(raw_name) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
@@ -2589,7 +2897,8 @@ fn updates_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .app_cache_dir()
         .map_err(|e| format!("failed to resolve app cache dir: {e}"))?;
     let dir = base.join("updates");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create updates cache dir: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create updates cache dir: {e}"))?;
     Ok(dir)
 }
 
@@ -2814,7 +3123,10 @@ pub async fn download_and_verify_update(
 #[tauri::command]
 pub fn get_pending_update(app: AppHandle) -> Result<Option<PendingUpdate>, String> {
     let cache_dir = updates_cache_dir(&app)?;
-    Ok(load_valid_pending_update(&cache_dir, env!("CARGO_PKG_VERSION")))
+    Ok(load_valid_pending_update(
+        &cache_dir,
+        env!("CARGO_PKG_VERSION"),
+    ))
 }
 
 #[tauri::command]
@@ -2832,7 +3144,8 @@ pub async fn auto_check_and_download_update(app: AppHandle) -> Result<AutoUpdate
     let Some(official_repo) = official_update_repo() else {
         return Ok(AutoUpdateOutcome {
             status: "not_official_build".into(),
-            message: "Automatic background updates are enabled only in official release builds.".into(),
+            message: "Automatic background updates are enabled only in official release builds."
+                .into(),
             install_mode: mode,
             pending: None,
         });
@@ -2878,18 +3191,19 @@ pub async fn auto_check_and_download_update(app: AppHandle) -> Result<AutoUpdate
             let _ = app.emit("vicevi://update-ready", &pending);
             return Ok(AutoUpdateOutcome {
                 status: "ready".into(),
-                message: format!("Update v{} is verified and ready to install.", pending.version),
+                message: format!(
+                    "Update v{} is verified and ready to install.",
+                    pending.version
+                ),
                 install_mode: mode,
                 pending: Some(pending),
             });
         }
     }
 
-    let (Some(dl_url), Some(dl_name), Some(sums_url)) = (
-        check.download_url,
-        check.download_name,
-        check.checksums_url,
-    ) else {
+    let (Some(dl_url), Some(dl_name), Some(sums_url)) =
+        (check.download_url, check.download_name, check.checksums_url)
+    else {
         return Ok(AutoUpdateOutcome {
             status: "no_asset".into(),
             message: format!(
@@ -2948,10 +3262,7 @@ pub async fn auto_check_and_download_update(app: AppHandle) -> Result<AutoUpdate
 }
 
 #[cfg(unix)]
-fn atomic_unix_replace_binary(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-) -> std::io::Result<()> {
+fn atomic_unix_replace_binary(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let parent = dst.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -3186,7 +3497,8 @@ pub fn apply_update_and_restart(
                         .env_remove("APPDIR")
                         .env_remove("OWD")
                         .env_remove("ARGV0");
-                    if let (Some(appdir), Ok(ld_path)) = (old_appdir, std::env::var("LD_LIBRARY_PATH"))
+                    if let (Some(appdir), Ok(ld_path)) =
+                        (old_appdir, std::env::var("LD_LIBRARY_PATH"))
                     {
                         if !appdir.is_empty() {
                             let filtered: Vec<&str> = ld_path
@@ -3246,7 +3558,8 @@ pub fn launch_verified_installer(
     expected_sha256: String,
 ) -> Result<(), String> {
     let _official_repo = official_update_repo().ok_or_else(|| {
-        "Installer launch is restricted to official release builds (VICEVI_UPDATE_REPO unset).".to_string()
+        "Installer launch is restricted to official release builds (VICEVI_UPDATE_REPO unset)."
+            .to_string()
     })?;
     let cache_dir = updates_cache_dir(&app)?;
     let contained = ensure_within_dir(&cache_dir, &PathBuf::from(file_path.trim()))?;
@@ -3260,6 +3573,252 @@ pub fn launch_verified_installer(
     }
 
     spawn_open_package(&contained)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ArchiveColumnInfo {
+    pub hash_hex: String,
+    pub name: String,
+    pub value_count: u32,
+    pub stride: u16,
+    pub is_trailer: bool,
+    pub known: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ArchiveHeaderInfo {
+    pub archive_virtual_path: String,
+    pub archive_id_hex: String,
+    pub platform_tag_hex: String,
+    pub front_size: u32,
+    pub toc_end: u32,
+    pub trailing_block_len: u32,
+    pub entry_count: u32,
+    pub nested_count: usize,
+    pub resource_count: usize,
+    pub encrypted_entry_count: usize,
+    pub column_count: u16,
+    pub trailer_column_count: u16,
+    pub index_width: u8,
+    pub flags: u8,
+    pub toc_cipher: u8,
+    pub toc_encrypted: bool,
+    pub type_set_hash_hex: String,
+    pub types_present: Vec<u8>,
+    pub columns: Vec<ArchiveColumnInfo>,
+    pub unknown_columns_hex: Vec<String>,
+    pub section_b_chunk_ids: Vec<u16>,
+    pub unpreserved_section_b_chunks: Vec<u16>,
+    pub signature_status: String,
+    pub can_rebuild_safely: bool,
+    pub rebuild_refusals: Vec<String>,
+}
+
+fn column_human_name(hash: u64) -> &'static str {
+    use vicevi_rpf9::toc;
+    match hash {
+        toc::COL_NAME64 => "name64",
+        toc::COL_JOAAT => "joaat",
+        toc::COL_LOC_24 => "loc_24",
+        toc::COL_LOC_RESOURCE => "loc_resource",
+        toc::COL_LOC_16 => "loc_16",
+        toc::COL_CIPHER => "cipher",
+        toc::COL_CHUNKS => "chunks",
+        toc::COL_GROUP_TAG => "group_tag",
+        toc::COL_DIGEST => "digest",
+        h if toc::KNOWN_ARRAY_COLS.contains(&h) => "array_meta",
+        h if toc::KNOWN_EXTRA_INLINE_COLS.contains(&h) => "extra_inline",
+        _ => "unknown",
+    }
+}
+
+fn build_archive_header_info(
+    archive: &Archive,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    archive_virtual_path: &str,
+) -> ArchiveHeaderInfo {
+    let hdr = archive.header();
+    let entries = archive.entries();
+    let nested_count = entries.iter().filter(|e| e.is_nested_rpf()).count();
+    let resource_count = entries.iter().filter(|e| e.is_resource).count();
+    let encrypted_entry_count = entries.iter().filter(|e| e.cipher.is_some()).count();
+
+    let columns = archive
+        .toc
+        .columns
+        .iter()
+        .map(|c| {
+            let name = column_human_name(c.hash);
+            ArchiveColumnInfo {
+                hash_hex: format!("0x{:016x}", c.hash),
+                name: name.to_string(),
+                value_count: c.value_count,
+                stride: c.stride,
+                is_trailer: c.is_trailer,
+                known: vicevi_rpf9::toc::is_known_column(c.hash),
+            }
+        })
+        .collect();
+
+    let unknown_columns_hex = archive
+        .toc
+        .unknown_columns
+        .iter()
+        .map(|h| format!("0x{h:016x}"))
+        .collect();
+
+    let report = verify_archive(archive, keys, false);
+    let plan = check_edits(archive, &[]);
+
+    ArchiveHeaderInfo {
+        archive_virtual_path: archive_virtual_path.to_string(),
+        archive_id_hex: format!("0x{:016x}", hdr.archive_id),
+        platform_tag_hex: format!("0x{:04x}", hdr.platform_tag),
+        front_size: hdr.front_size,
+        toc_end: hdr.toc_end,
+        trailing_block_len: hdr.trailing_block_len,
+        entry_count: hdr.entry_count,
+        nested_count,
+        resource_count,
+        encrypted_entry_count,
+        column_count: hdr.column_count,
+        trailer_column_count: hdr.trailer_column_count,
+        index_width: hdr.index_width,
+        flags: hdr.flags,
+        toc_cipher: hdr.toc_cipher,
+        toc_encrypted: hdr.toc_cipher != 0,
+        type_set_hash_hex: format!("0x{:08x}", hdr.type_set_hash),
+        types_present: archive.toc.types_present.clone(),
+        columns,
+        unknown_columns_hex,
+        section_b_chunk_ids: archive.toc.section_b_chunk_ids.clone(),
+        unpreserved_section_b_chunks: archive.toc.unpreserved_section_b_chunks.clone(),
+        signature_status: report.signature_status,
+        can_rebuild_safely: plan.can_rebuild,
+        rebuild_refusals: plan.refusals,
+    }
+}
+
+#[tauri::command]
+pub async fn verify_archive_integrity(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    deep: bool,
+) -> Result<VerifyReport, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let vpath = archive_virtual_path.trim().to_string();
+    tokio::task::spawn_blocking(move || {
+        let archive = open_nested_chain(&prof.game_dir, &vpath, keys.as_ref())?;
+        Ok(verify_archive(&archive, keys.as_ref(), deep))
+    })
+    .await
+    .map_err(|e| format!("verify archive task panicked: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_archive_info(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+) -> Result<ArchiveHeaderInfo, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let vpath = archive_virtual_path.trim();
+    let archive = open_nested_chain(&prof.game_dir, vpath, keys.as_ref())?;
+    Ok(build_archive_header_info(&archive, keys.as_ref(), vpath))
+}
+
+#[tauri::command]
+pub fn remove_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+    delete_data: bool,
+) -> Result<bool, String> {
+    let resolved_id = {
+        let store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        store.find(&profile_id).map(|p| p.id.clone())
+    };
+    if let Some(ref id) = resolved_id {
+        if let Ok(mut handles) = state.index_handles.lock() {
+            if let Some(handle) = handles.remove(id) {
+                handle.cancel();
+            }
+        }
+        if let Ok(mut kc) = state.key_cache.lock() {
+            kc.remove(id);
+        }
+        if let Ok(mut nc) = state.names_cache.lock() {
+            nc.remove(id);
+        }
+    }
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    store
+        .remove_profile_with_data(&profile_id, delete_data)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_profile_settings(
+    state: State<'_, AppState>,
+    profile_id: String,
+    external_tables_path: Option<Option<String>>,
+    external_keys_path: Option<Option<String>>,
+    max_nested_depth: Option<usize>,
+) -> Result<vicevi_index::GameProfile, String> {
+    let normalize_path =
+        |opt: Option<Option<String>>, label: &str| -> Result<Option<Option<PathBuf>>, String> {
+            match opt {
+                None => Ok(None),
+                Some(None) => Ok(Some(None)),
+                Some(Some(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        Ok(Some(None))
+                    } else {
+                        let p = PathBuf::from(trimmed);
+                        if !p.is_file() {
+                            return Err(format!("{label} file not found: {}", p.display()));
+                        }
+                        Ok(Some(Some(p)))
+                    }
+                }
+            }
+        };
+
+    let norm_tables = normalize_path(external_tables_path, "tables.bin")?;
+    let norm_keys = normalize_path(external_keys_path, "keys.bin")?;
+    let clamped_depth = max_nested_depth.map(|d| d.clamp(1, MAX_INDEX_NESTED_DEPTH));
+
+    let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+    let updated = store
+        .update_profile_settings(&profile_id, norm_tables, norm_keys, clamped_depth)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut kc) = state.key_cache.lock() {
+        kc.remove(&updated.id);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn get_key_source_status(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<KeySourceStatus, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    Ok(state.key_source_status(&prof))
+}
+
+#[tauri::command]
+pub fn uninstall_mod(
+    state: State<'_, AppState>,
+    profile_id: String,
+    mod_id: String,
+) -> Result<bool, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.uninstall_mod(&mod_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3314,7 +3873,8 @@ mod dev_sandbox_tests {
         assert!(
             pf.conflicts
                 .iter()
-                .any(|c| c.entry_path == "data/handling.meta" && c.resolution == "auto_merge_structural"),
+                .any(|c| c.entry_path == "data/handling.meta"
+                    && c.resolution == "auto_merge_structural"),
             "expected auto_merge_structural on data/handling.meta, got {:?}",
             pf.conflicts
         );
@@ -3366,7 +3926,10 @@ mod update_tests {
 
     #[test]
     fn validate_github_repo_accepts_clean_and_rejects_bad() {
-        assert_eq!(validate_github_repo("example-org/ViceVI").unwrap(), "example-org/ViceVI");
+        assert_eq!(
+            validate_github_repo("example-org/ViceVI").unwrap(),
+            "example-org/ViceVI"
+        );
         assert_eq!(
             validate_github_repo("https://github.com/example-org/ViceVI.git").unwrap(),
             "example-org/ViceVI"
@@ -3380,13 +3943,27 @@ mod update_tests {
 
     #[test]
     fn validate_release_url_enforces_strict_github_releases() {
-        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/tag/v0.2.0").is_ok());
-        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0/ViceVI.exe").is_ok());
+        assert!(validate_release_url(
+            "https://github.com/baragouinneur/ViceVI/releases/tag/v0.2.0"
+        )
+        .is_ok());
+        assert!(validate_release_url(
+            "https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0/ViceVI.exe"
+        )
+        .is_ok());
         assert!(validate_release_url("https://github.com/baragouinneur/ViceVI").is_err());
-        assert!(validate_release_url("https://github.com/baragouinneur/ViceVI/releases/../../evil").is_err());
-        assert!(validate_release_url("https://github.com/o/r/releases/tag/v1?x=1&cmd=calc").is_err());
+        assert!(validate_release_url(
+            "https://github.com/baragouinneur/ViceVI/releases/../../evil"
+        )
+        .is_err());
+        assert!(
+            validate_release_url("https://github.com/o/r/releases/tag/v1?x=1&cmd=calc").is_err()
+        );
         assert!(validate_release_url("https://github.com/o/r/releases/tag/v1\"calc").is_err());
-        assert!(validate_release_url("https://evil.example/baragouinneur/ViceVI/releases/tag/v1").is_err());
+        assert!(
+            validate_release_url("https://evil.example/baragouinneur/ViceVI/releases/tag/v1")
+                .is_err()
+        );
         assert!(validate_release_url("file:///etc/passwd").is_err());
     }
 
@@ -3443,9 +4020,18 @@ not_a_hash  ViceVI_bad.exe
     #[test]
     fn pick_platform_asset_matches_current_os() {
         let assets = vec![
-            ("ViceVI_0.2.0_x64-setup.exe".into(), "https://github.com/o/r/releases/download/v0.2.0/setup.exe".into()),
-            ("ViceVI_0.2.0_aarch64.dmg".into(), "https://github.com/o/r/releases/download/v0.2.0/app.dmg".into()),
-            ("ViceVI_0.2.0_amd64.AppImage".into(), "https://github.com/o/r/releases/download/v0.2.0/app.AppImage".into()),
+            (
+                "ViceVI_0.2.0_x64-setup.exe".into(),
+                "https://github.com/o/r/releases/download/v0.2.0/setup.exe".into(),
+            ),
+            (
+                "ViceVI_0.2.0_aarch64.dmg".into(),
+                "https://github.com/o/r/releases/download/v0.2.0/app.dmg".into(),
+            ),
+            (
+                "ViceVI_0.2.0_amd64.AppImage".into(),
+                "https://github.com/o/r/releases/download/v0.2.0/app.AppImage".into(),
+            ),
         ];
         let picked = pick_platform_asset(&assets).expect("should match current OS");
         assert!(picked.1.starts_with("https://github.com/"));
@@ -3526,7 +4112,10 @@ not_a_hash  ViceVI_bad.exe
         let base = "https://github.com/baragouinneur/ViceVI/releases/download/v0.2.0";
         let assets = vec![
             ("SHA256SUMS.txt".into(), format!("{base}/SHA256SUMS.txt")),
-            ("ViceVI-linux-x86_64".into(), format!("{base}/ViceVI-linux-x86_64")),
+            (
+                "ViceVI-linux-x86_64".into(),
+                format!("{base}/ViceVI-linux-x86_64"),
+            ),
             ("ViceVI-macos".into(), format!("{base}/ViceVI-macos")),
             (
                 "ViceVI-windows-x86_64.exe".into(),
@@ -3555,35 +4144,51 @@ not_a_hash  ViceVI_bad.exe
         ];
 
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::WindowsNsis).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsNsis)
+                .unwrap()
+                .0,
             "ViceVI_0.2.0_x64-setup.exe"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::WindowsMsi).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsMsi)
+                .unwrap()
+                .0,
             "ViceVI_0.2.0_x64_en-US.msi"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::WindowsPortable).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::WindowsPortable)
+                .unwrap()
+                .0,
             "ViceVI-windows-x86_64.exe"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::LinuxAppImage).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxAppImage)
+                .unwrap()
+                .0,
             "ViceVI_0.2.0_amd64.AppImage"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::LinuxDeb).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxDeb)
+                .unwrap()
+                .0,
             "ViceVI_0.2.0_amd64.deb"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::LinuxPortable).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::LinuxPortable)
+                .unwrap()
+                .0,
             "ViceVI-linux-x86_64"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::MacosApp).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::MacosApp)
+                .unwrap()
+                .0,
             "ViceVI_0.2.0_aarch64.dmg"
         );
         assert_eq!(
-            pick_platform_asset_for_mode(&assets, InstallMode::MacosPortable).unwrap().0,
+            pick_platform_asset_for_mode(&assets, InstallMode::MacosPortable)
+                .unwrap()
+                .0,
             "ViceVI-macos"
         );
     }
@@ -3693,5 +4298,84 @@ not_a_hash  ViceVI_bad.exe
         assert_eq!(std::fs::read(&dst).unwrap(), b"new-binary");
         let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn encode_staged_text_payload_round_trips_gxt_and_rbf0() {
+        // GXT (0DRP) binary round-trip matching TextTableInspector JSON shape
+        let tbl = TextTable {
+            groups: 1,
+            string_pages: 1,
+            entries: vec![vicevi_assets::metadata::gxt::TextTableEntry {
+                hash: vicevi_rpf9::joaat(b"HELLO_MSG"),
+                hash_hex: format!("0x{:08X}", vicevi_rpf9::joaat(b"HELLO_MSG")),
+                text: "Hello original".into(),
+            }],
+        };
+        let orig_gxt = tbl.to_bytes().unwrap();
+        let json_payload = serde_json::json!({
+            "groups": 1,
+            "string_pages": 1,
+            "entries": [{
+                "hash_hex": format!("0x{:08X}", vicevi_rpf9::joaat(b"HELLO_MSG")),
+                "text": "Hello ViceVI v0.4.0"
+            }]
+        })
+        .to_string();
+        let (kind_tag, encoded_gxt) =
+            encode_staged_text_payload(AssetKind::TextTable, &orig_gxt, &json_payload).unwrap();
+        assert_eq!(kind_tag, "gxt");
+        let reparsed_gxt = TextTable::parse(&encoded_gxt).unwrap();
+        assert_eq!(reparsed_gxt.entries.len(), 1);
+        assert_eq!(reparsed_gxt.entries[0].text, "Hello ViceVI v0.4.0");
+
+        // RBF0 XML round-trip
+        let xml = "<Config>\n  <Value>42</Value>\n</Config>\n";
+        let (rbf_tag, encoded_rbf) =
+            encode_staged_text_payload(AssetKind::MetadataRbf0, &[], xml).unwrap();
+        assert_eq!(rbf_tag, "rbf0");
+        assert!(encoded_rbf.starts_with(b"RBF0"));
+        let decoded_xml = rbf0_to_xml(&encoded_rbf).unwrap();
+        assert!(decoded_xml.contains("<Config>"));
+        assert!(decoded_xml.contains("<Value>42</Value>"));
+    }
+
+    #[test]
+    fn resolve_outer_archive_and_ttpf_key_match_conventions() {
+        assert_eq!(
+            resolve_outer_archive_rel_path("common.rpf/nested.rpf"),
+            "common.rpf"
+        );
+        assert_eq!(
+            resolve_outer_archive_rel_path("update/common.rpf::inner.rpf"),
+            "update/common.rpf"
+        );
+        assert_eq!(resolve_outer_archive_rel_path("common.rpf"), "common.rpf");
+        assert_eq!(
+            resolve_outer_archive_rel_path("textures/ui.ttpf"),
+            "textures/ui.ttpf"
+        );
+        assert_eq!(
+            ttpf_staged_key("textures/ui.ttpf"),
+            (name64("textures/ui.ttpf"), 0xFF)
+        );
+    }
+
+    #[test]
+    fn build_archive_header_info_reports_synthetic_archive_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        generate_synthetic_game_dir(tmp.path()).unwrap();
+        let mat =
+            vicevi_crypto::scan_pe64_key_material(&tmp.path().join("game_scarlett_master.exe"))
+                .unwrap();
+        let keys = vicevi_crypto::MemoryKeyProvider::from_discovered("synthetic-test", mat);
+        let archive = Archive::open_file(&tmp.path().join("common.rpf"), &keys).unwrap();
+        let info = build_archive_header_info(&archive, &keys, "common.rpf");
+        assert_eq!(info.archive_virtual_path, "common.rpf");
+        assert!(info.entry_count > 0);
+        assert!(!info.columns.is_empty());
+        assert!(info.columns.iter().any(|c| c.name == "name64" && c.known));
+        assert!(info.can_rebuild_safely);
+        assert!(info.rebuild_refusals.is_empty());
     }
 }

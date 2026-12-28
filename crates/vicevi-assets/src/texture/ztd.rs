@@ -69,7 +69,9 @@ fn virt_off(ptr: u64, vsize: usize) -> AssetResult<usize> {
         .ok_or_else(|| AssetError::InvalidFormat(format!("invalid virtual pointer 0x{ptr:X}")))?
         as usize;
     if rel >= vsize {
-        return Err(AssetError::InvalidFormat(format!("virtual pointer 0x{ptr:X} out of bounds")));
+        return Err(AssetError::InvalidFormat(format!(
+            "virtual pointer 0x{ptr:X} out of bounds"
+        )));
     }
     Ok(rel)
 }
@@ -80,7 +82,9 @@ fn phys_off(ptr: u64, psize: usize) -> AssetResult<usize> {
         .ok_or_else(|| AssetError::InvalidFormat(format!("invalid physical pointer 0x{ptr:X}")))?
         as usize;
     if rel >= psize {
-        return Err(AssetError::InvalidFormat(format!("physical pointer 0x{ptr:X} out of bounds")));
+        return Err(AssetError::InvalidFormat(format!(
+            "physical pointer 0x{ptr:X} out of bounds"
+        )));
     }
     Ok(rel)
 }
@@ -89,7 +93,9 @@ impl ZtdDictionary {
     /// Parse a decoded `.ztd` resource split into `(virtual_size, physical_size)` bytes.
     pub fn parse(data: &[u8], virtual_size: usize) -> AssetResult<Self> {
         if virtual_size < 0x40 || virtual_size > data.len() {
-            return Err(AssetError::InvalidFormat("ztd virtual block too small".into()));
+            return Err(AssetError::InvalidFormat(
+                "ztd virtual block too small".into(),
+            ));
         }
         let virt = &data[..virtual_size];
         let psize = data.len() - virtual_size;
@@ -112,7 +118,9 @@ impl ZtdDictionary {
             let t_ptr = rd64(virt, tex_ptrs_off + i * 8)?;
             let to = virt_off(t_ptr, virtual_size)?;
             if to + 0x43 > virtual_size {
-                return Err(AssetError::InvalidFormat("ztd texture header truncated".into()));
+                return Err(AssetError::InvalidFormat(
+                    "ztd texture header truncated".into(),
+                ));
             }
             let elements = rd32(virt, to + 0x08)?;
             let elem_bytes = rd16(virt, to + 0x0C)? & 0x0FFF;
@@ -138,7 +146,9 @@ impl ZtdDictionary {
                 .checked_mul(elem_bytes as usize)
                 .ok_or_else(|| AssetError::InvalidFormat("ztd pixel size overflow".into()))?;
             if p_off + stored_len > psize {
-                return Err(AssetError::InvalidFormat("ztd pixel range exceeds physical block".into()));
+                return Err(AssetError::InvalidFormat(
+                    "ztd pixel range exceeds physical block".into(),
+                ));
             }
 
             textures.push(ZtdTexture {
@@ -166,7 +176,12 @@ impl ZtdDictionary {
     }
 
     /// Decode texture `idx` mip level 0 to linear blocks.
-    pub fn decode_mip_linear(&self, data: &[u8], idx: usize, mip: usize) -> AssetResult<(Vec<u8>, u32, u32)> {
+    pub fn decode_mip_linear(
+        &self,
+        data: &[u8],
+        idx: usize,
+        mip: usize,
+    ) -> AssetResult<(Vec<u8>, u32, u32)> {
         let tex = self
             .textures
             .get(idx)
@@ -194,14 +209,18 @@ impl ZtdDictionary {
         let place = places
             .get(mip)
             .ok_or_else(|| AssetError::InvalidFormat("mip index out of range".into()))?;
-        let phys = &data[self.virtual_size + tex.phys_offset..self.virtual_size + tex.phys_offset + tex.stored_bytes_len];
+        let phys = &data[self.virtual_size + tex.phys_offset
+            ..self.virtual_size + tex.phys_offset + tex.stored_bytes_len];
         let tiled = &phys[place.off as usize..(place.off + place.len) as usize];
         let linear = detile_level(tiled, place, tex.dxgi as u32, false)?;
         Ok((linear, place.w, place.h))
     }
 
     pub fn decode_rgba(&self, data: &[u8], idx: usize) -> AssetResult<Vec<u8>> {
-        let tex = &self.textures[idx];
+        let tex = self
+            .textures
+            .get(idx)
+            .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
         let (linear, lw, lh) = self.decode_mip_linear(data, idx, 0)?;
         decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi as u32)
     }
@@ -226,13 +245,21 @@ impl ZtdDictionary {
     }
 
     /// Replace texture `idx` using a matching-dimension DX10 DDS file (lossless, keeps resource size exact).
-    pub fn replace_from_dds(&self, data: &mut [u8], idx: usize, dds_bytes: &[u8]) -> AssetResult<()> {
+    pub fn replace_from_dds(
+        &self,
+        data: &mut [u8],
+        idx: usize,
+        dds_bytes: &[u8],
+    ) -> AssetResult<()> {
         let tex = self
             .textures
             .get(idx)
             .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
         let dds = parse_dds(dds_bytes)?;
-        if dds.width != tex.width as u32 || dds.height != tex.height as u32 || dds.dxgi != tex.dxgi as u32 {
+        if dds.width != tex.width as u32
+            || dds.height != tex.height as u32
+            || dds.dxgi != tex.dxgi as u32
+        {
             return Err(AssetError::WriteRefused(format!(
                 "DDS mismatch: expected {}x{} DXGI {}, got {}x{} DXGI {}",
                 tex.width, tex.height, tex.dxgi, dds.width, dds.height, dds.dxgi
@@ -258,7 +285,14 @@ impl ZtdDictionary {
     }
 
     /// Replace texture `idx` using raw RGBA8 pixels (box-filtered mips, size preserved).
-    pub fn replace_from_rgba(&self, data: &mut [u8], idx: usize, rgba: &[u8], w: u32, h: u32) -> AssetResult<()> {
+    pub fn replace_from_rgba(
+        &self,
+        data: &mut [u8],
+        idx: usize,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) -> AssetResult<()> {
         let tex = self
             .textures
             .get(idx)
@@ -299,7 +333,13 @@ impl ZtdDictionary {
 
     /// Build a minimal synthetic `.ztd` resource `(virtual_bytes, physical_bytes)`.
     /// Strictly follows verified `FORMAT.md` layout (root 0x40, header 0x70, 4 KiB-aligned pixels).
-    pub fn build_synthetic(name: &str, w: u16, h: u16, dxgi: u8, rgba: &[u8]) -> AssetResult<(Vec<u8>, Vec<u8>)> {
+    pub fn build_synthetic(
+        name: &str,
+        w: u16,
+        h: u16,
+        dxgi: u8,
+        rgba: &[u8],
+    ) -> AssetResult<(Vec<u8>, Vec<u8>)> {
         let (_, elem_bytes) = dxgi_block_info(dxgi as u32)
             .ok_or_else(|| AssetError::InvalidFormat("unsupported dxgi".into()))?;
         let linear = encode_rgba_to_bc(rgba, w as u32, h as u32, dxgi as u32)?;
@@ -361,8 +401,13 @@ impl ZtdDictionary {
 
 fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
     let slice = buf.get(off..)?;
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len().min(128));
-    std::str::from_utf8(&slice[..end]).ok().map(|s| s.to_string())
+    let end = slice
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(slice.len().min(128));
+    std::str::from_utf8(&slice[..end])
+        .ok()
+        .map(|s| s.to_string())
 }
 
 fn downsample_box2(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
@@ -391,4 +436,20 @@ fn downsample_box2(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
         }
     }
     (nw, nh, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rgba_out_of_bounds_returns_err() {
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let (virt, phys) = ZtdDictionary::build_synthetic("bounds_tex", 4, 4, 71, &rgba).unwrap();
+        let mut data = Vec::with_capacity(virt.len() + phys.len());
+        data.extend_from_slice(&virt);
+        data.extend_from_slice(&phys);
+        let dict = ZtdDictionary::parse(&data, virt.len()).unwrap();
+        assert!(dict.decode_rgba(&data, 999).is_err());
+    }
 }

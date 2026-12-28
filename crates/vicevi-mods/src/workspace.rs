@@ -48,9 +48,13 @@ impl EditWorkspace {
     }
 
     pub fn save(&self) -> ModResult<()> {
+        use std::io::Write;
         fs::create_dir_all(&self.root_dir)?;
         let state_file = self.root_dir.join("changeset.json");
-        fs::write(&state_file, serde_json::to_vec_pretty(&self.state)?)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root_dir)?;
+        tmp.write_all(&serde_json::to_vec_pretty(&self.state)?)?;
+        tmp.flush()?;
+        tmp.persist(&state_file).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -137,7 +141,8 @@ impl EditWorkspace {
             let rel = format!("files/{idx}_{}.bin", ch.id);
             fs::copy(&ch.staged_file, out_dir.join(&rel))?;
             patches.push(ModPatch {
-                path: ch.entry_path.clone(),
+                // Export canonical hash so typed extensions and custom labels never mismatch on deploy.
+                path: ch.entry_name64_hex.clone(),
                 archive: Some(ch.archive_rel_path.clone()),
                 type_id: Some(ch.type_id),
                 base_sha256: Some(ch.base_sha256.clone()),

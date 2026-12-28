@@ -35,13 +35,13 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
   return (
     <div className="workbench no-right">
       {/* Empty VFS Left Sidebar matching Stitch Screen 09 */}
-      <aside className="pane-sidebar" aria-label="Empty VFS sidebar">
+      <aside className="pane-sidebar" aria-label={t("empty.vfsArchives")}>
         <div className="pane-sidebar-scroll">
           <section className="sidebar-section">
             <div className="sidebar-section-header">
               <span>{t("empty.assetFilter")}</span>
             </div>
-            <div className="asset-filter-grid" role="group" aria-label="Asset kind filter (disabled)">
+            <div className="asset-filter-grid" role="group" aria-label={t("empty.assetFilter")}>
               {filters.map((label) => (
                 <button key={label} type="button" className="asset-filter-btn" disabled>
                   {label}
@@ -88,7 +88,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
       </aside>
 
       {/* Center Empty State Canvas matching Stitch Screen 09 */}
-      <main className="pane-center" aria-label="No game folder selected">
+      <main className="pane-center" aria-label={t("empty.noFolderMounted")}>
         <div className="pane-center-header" style={{ padding: "8px 16px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--muted)" }}>RPF9 {t("toolbar.explorer")}</span>
@@ -97,7 +97,7 @@ export const ExplorerEmptyState: React.FC<ExplorerEmptyStateProps> = ({
             </span>
           </div>
           <span className="mono" style={{ fontSize: 11, color: "var(--subtle)" }}>
-            0 entries
+            {t("empty.zeroEntries")}
           </span>
         </div>
 

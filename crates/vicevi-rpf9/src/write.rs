@@ -1,9 +1,7 @@
 //! Clean-room RPF9 writing: pre-flight validation, size-preserving in-place patching
 //! (keeps RSA signature intact), and full archive rebuilding (cleartext or re-encrypted TOC).
 
-use crate::chunks::{
-    ChunkDesc, CHUNK_CODEC_STORED, CHUNK_CODEC_ZLIB, RESOURCE_LEAD_BYTES,
-};
+use crate::chunks::{ChunkDesc, CHUNK_CODEC_STORED, CHUNK_CODEC_ZLIB, RESOURCE_LEAD_BYTES};
 use crate::hash::entry_stored_digest;
 use crate::header::{Header, HEADER_SIZE};
 use crate::read::Archive;
@@ -11,14 +9,15 @@ use crate::toc::{
     align_up, align_up_u64, Entry, StorageForm, CHUNK_ID_SIGNATURE, CHUNK_ID_TOC_KEY,
     CHUNK_ID_TYPES, COL_CHUNKS, COL_DIGEST, COL_JOAAT, COL_LOC_24, COL_LOC_RESOURCE, COL_NAME64,
 };
+use crate::verify::compute_entry_stored_digest_streaming;
 use crate::{RpfError, RpfResult};
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::Compression;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::PrivateKey;
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
@@ -72,7 +71,11 @@ pub struct RebuildCryptoOptions<'a> {
 }
 
 /// Encode raw payload into chunked bytes + chunk descriptors using the specified format (2, 3, or 4).
-pub fn encode_chunks(payload: &[u8], format: u8, max_chunk: usize) -> RpfResult<(Vec<u8>, Vec<ChunkDesc>)> {
+pub fn encode_chunks(
+    payload: &[u8],
+    format: u8,
+    max_chunk: usize,
+) -> RpfResult<(Vec<u8>, Vec<ChunkDesc>)> {
     let mut stored_buf = Vec::new();
     let mut descs = Vec::new();
     let mut offset = 0usize;
@@ -131,7 +134,11 @@ pub fn encode_resource_payload(
             "resource virtual and physical block sizes must be multiples of 16 bytes".into(),
         ));
     }
-    let cap = if format == 4 { 8 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+    let cap = if format == 4 {
+        8 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
     let mut stored = vec![0u8; RESOURCE_LEAD_BYTES]; // Mandatory 16 zero lead bytes!
     let mut descs = Vec::new();
     let mut running = 0u64;
@@ -187,7 +194,13 @@ pub fn encode_resource_payload(
     Ok((stored, descs))
 }
 
-type EncodedEntryReplacement = (Vec<u8>, Vec<ChunkDesc>, Option<u8>, Option<u32>, Option<u32>);
+type EncodedEntryReplacement = (
+    Vec<u8>,
+    Vec<ChunkDesc>,
+    Option<u8>,
+    Option<u32>,
+    Option<u32>,
+);
 
 fn encode_replacement_for_entry(
     old: &Entry,
@@ -241,7 +254,13 @@ fn encode_replacement_for_entry(
                 &edit.payload[new_vsize as usize..],
                 fmt,
             )?;
-            Ok((stored, chunks, Some(fmt), Some(new_vsize | v_flags), Some(old_psize | p_flags)))
+            Ok((
+                stored,
+                chunks,
+                Some(fmt),
+                Some(new_vsize | v_flags),
+                Some(old_psize | p_flags),
+            ))
         }
         StorageForm::ChunkedFile => {
             let fmt = old.chunk_format.unwrap_or(3);
@@ -299,18 +318,49 @@ pub fn check_edits(archive: &Archive, edits: &[ArchiveEdit]) -> EditPlan {
             archive.toc.unknown_columns.len()
         ));
     }
+    if archive.toc.has_array_columns {
+        refusals.push(
+            "archive contains out-of-line array TOC columns that are not yet preserved; refusing rebuild to avoid corruption".into(),
+        );
+    }
+    if archive.toc.has_extra_inline_columns {
+        refusals.push(
+            "archive contains extra inline TOC columns that are not yet preserved; refusing rebuild to avoid corruption".into(),
+        );
+    }
+    if archive.toc.has_group_tag_column {
+        refusals.push(
+            "archive contains group_tag TOC column that is not yet preserved; refusing rebuild to avoid corruption".into(),
+        );
+    }
+    if !archive.toc.unpreserved_section_b_chunks.is_empty() {
+        refusals.push(format!(
+            "archive contains unpreserved Section B chunk(s) {:?}; refusing rebuild to avoid corruption",
+            archive.toc.unpreserved_section_b_chunks
+        ));
+    }
+    if archive.toc.has_cipher_column || archive.entries().iter().any(|e| e.cipher.is_some()) {
+        refusals.push(
+            "archive contains CTR-encrypted entries; refusing rebuild until CTR write support is implemented".into(),
+        );
+    }
 
     let mut can_patch_in_place = true;
     for edit in edits {
         let key = (edit.name64, edit.type_id);
         if !seen_targets.insert(key) {
-            refusals.push(format!("duplicate edit targeting entry 0x{:016X}", edit.name64));
+            refusals.push(format!(
+                "duplicate edit targeting entry 0x{:016X}",
+                edit.name64
+            ));
             continue;
         }
         let matched: Vec<&Entry> = archive
             .entries()
             .iter()
-            .filter(|e| e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t))
+            .filter(|e| {
+                e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t)
+            })
             .collect();
 
         if matched.len() > 1 {
@@ -418,16 +468,25 @@ pub fn patch_in_place(
         fs::create_dir_all(parent)?;
     }
     fs::copy(src_path, dst_path)?;
-    let mut f = fs::OpenOptions::new().read(true).write(true).open(dst_path)?;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst_path)?;
     for edit in edits {
         let old = archive
             .entries()
             .iter()
-            .find(|e| e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t))
-            .ok_or_else(|| RpfError::WriteRefused(format!("entry 0x{:016X} missing", edit.name64)))?;
+            .find(|e| {
+                e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t)
+            })
+            .ok_or_else(|| {
+                RpfError::WriteRefused(format!("entry 0x{:016X} missing", edit.name64))
+            })?;
         let (stored, _, _, _, _) = encode_replacement_for_entry(old, edit)?;
         if stored.len() as u64 != old.location.stored_size {
-            return Err(RpfError::WriteRefused("stored size changed during in-place patch".into()));
+            return Err(RpfError::WriteRefused(
+                "stored size changed during in-place patch".into(),
+            ));
         }
         f.seek(SeekFrom::Start(old.location.offset))?;
         f.write_all(&stored)?;
@@ -451,7 +510,31 @@ pub struct WriteItem {
     pub chunks: Vec<ChunkDesc>,
 }
 
-/// Rebuild an existing archive with `edits` into `out_path` atomically, verifying read-back.
+enum EntryPayloadSource {
+    Owned(Vec<u8>),
+    ArchiveSlice { offset: u64, len: u64 },
+}
+
+struct StreamWriteItem {
+    name64: u64,
+    joaat: Option<u32>,
+    type_id: u8,
+    deflate_flag: u8,
+    is_resource: bool,
+    virtual_word: Option<u32>,
+    physical_word: Option<u32>,
+    decoded_size: u64,
+    stored_len: u64,
+    digest: u64,
+    chunk_format: Option<u8>,
+    chunks: Vec<ChunkDesc>,
+    source: EntryPayloadSource,
+}
+
+const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Rebuild an existing archive with `edits` into `out_path` atomically using streaming disk I/O
+/// (`O(1 entry)` RAM for untouched payloads), verifying read-back of every edited/added entry.
 /// Original archive is never modified.
 pub fn rebuild_archive(
     archive: &Archive,
@@ -481,7 +564,8 @@ pub fn rebuild_archive(
         if let Some(edit) = matched {
             consumed.insert((edit.name64, edit.type_id));
             let (stored, chunks, fmt, vw, pw) = encode_replacement_for_entry(old, edit)?;
-            items.push(WriteItem {
+            let digest = entry_stored_digest(&stored);
+            items.push(StreamWriteItem {
                 name64: old.name64,
                 joaat: old.joaat,
                 type_id: old.location.type_id,
@@ -490,13 +574,18 @@ pub fn rebuild_archive(
                 virtual_word: vw,
                 physical_word: pw,
                 decoded_size: edit.payload.len() as u64,
-                stored_bytes: stored,
+                stored_len: stored.len() as u64,
+                digest,
                 chunk_format: fmt,
                 chunks,
+                source: EntryPayloadSource::Owned(stored),
             });
         } else {
-            let raw = archive.read_raw_stored(old)?;
-            items.push(WriteItem {
+            let digest = match old.digest {
+                Some(d) => d,
+                None => compute_entry_stored_digest_streaming(archive, old)?,
+            };
+            items.push(StreamWriteItem {
                 name64: old.name64,
                 joaat: old.joaat,
                 type_id: old.location.type_id,
@@ -505,9 +594,14 @@ pub fn rebuild_archive(
                 virtual_word: old.location.virtual_word,
                 physical_word: old.location.physical_word,
                 decoded_size: old.location.decoded_size,
-                stored_bytes: raw,
+                stored_len: old.location.stored_size,
+                digest,
                 chunk_format: old.chunk_format,
                 chunks: old.chunks.clone(),
+                source: EntryPayloadSource::ArchiveSlice {
+                    offset: old.location.offset,
+                    len: old.location.stored_size,
+                },
             });
         }
     }
@@ -529,7 +623,8 @@ pub fn rebuild_archive(
             let (b, c) = encode_chunks(&edit.payload, 3, 0x1_0000)?;
             (b, c, Some(3))
         };
-        items.push(WriteItem {
+        let digest = entry_stored_digest(&stored_bytes);
+        items.push(StreamWriteItem {
             name64: edit.name64,
             joaat: edit.joaat,
             type_id,
@@ -538,25 +633,66 @@ pub fn rebuild_archive(
             virtual_word: None,
             physical_word: None,
             decoded_size: edit.payload.len() as u64,
-            stored_bytes,
+            stored_len: stored_bytes.len() as u64,
+            digest,
             chunk_format,
             chunks,
+            source: EntryPayloadSource::Owned(stored_bytes),
         });
     }
 
-    let bytes = build_rpf9_bytes(
+    let (front, offsets, total_size) = assemble_front_and_offsets(
         archive.header().archive_id,
         archive.header().platform_tag,
-        items,
+        &mut items,
         keys,
         crypto_opts,
     )?;
 
-    // Atomic write via temp file in same directory + read-back verification.
+    // Atomic streaming write via temp file in same directory + read-back verification.
     let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&bytes)?;
+    tmp.write_all(&front)?;
+    let mut cursor = front.len() as u64;
+    let mut copy_buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+
+    for (i, it) in items.iter().enumerate() {
+        let target_off = offsets[i];
+        if target_off < cursor {
+            return Err(RpfError::WriteRefused(
+                "entry layout cursor went backwards".into(),
+            ));
+        }
+        let gap = target_off - cursor;
+        if gap > 0 {
+            write_zeros(&mut tmp, gap, &copy_buf)?;
+            cursor = target_off;
+        }
+        match &it.source {
+            EntryPayloadSource::Owned(bytes) => {
+                tmp.write_all(bytes)?;
+                cursor += bytes.len() as u64;
+            }
+            EntryPayloadSource::ArchiveSlice { offset, len } => {
+                let mut rem = *len;
+                let mut src_off = *offset;
+                while rem > 0 {
+                    let take = rem.min(STREAM_COPY_CHUNK_BYTES as u64) as usize;
+                    archive
+                        .source
+                        .read_exact_at(src_off, &mut copy_buf[..take])?;
+                    tmp.write_all(&copy_buf[..take])?;
+                    src_off = src_off.saturating_add(take as u64);
+                    rem -= take as u64;
+                }
+                cursor += *len;
+            }
+        }
+    }
+    if cursor < total_size {
+        write_zeros(&mut tmp, total_size - cursor, &copy_buf)?;
+    }
     tmp.flush()?;
     let tmp_path = tmp.path().to_path_buf();
 
@@ -566,8 +702,12 @@ pub fn rebuild_archive(
         let found = reopened
             .entries()
             .iter()
-            .find(|e| e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t))
-            .ok_or_else(|| RpfError::WriteRefused(format!("read-back missing entry 0x{:016X}", edit.name64)))?;
+            .find(|e| {
+                e.name64 == edit.name64 && edit.type_id.is_none_or(|t| e.location.type_id == t)
+            })
+            .ok_or_else(|| {
+                RpfError::WriteRefused(format!("read-back missing entry 0x{:016X}", edit.name64))
+            })?;
         let decoded = reopened.read_entry(found, keys)?;
         if decoded != edit.payload {
             return Err(RpfError::WriteRefused(format!(
@@ -581,15 +721,79 @@ pub fn rebuild_archive(
     Ok(())
 }
 
+fn write_zeros<W: Write>(w: &mut W, mut count: u64, zero_buf: &[u8]) -> RpfResult<()> {
+    // Callers pass a zero-filled scratch buffer, or we slice a static zero page.
+    const ZEROS: [u8; 4096] = [0u8; 4096];
+    let _ = zero_buf;
+    while count > 0 {
+        let take = count.min(ZEROS.len() as u64) as usize;
+        w.write_all(&ZEROS[..take])?;
+        count -= take as u64;
+    }
+    Ok(())
+}
+
 /// Build a complete, canonically sorted RPF9 archive byte image from `items`.
 /// Used both by `rebuild_archive` and by `vicevi-fixtures` synthetic archive generation.
 pub fn build_rpf9_bytes(
     archive_id: u64,
     platform_tag: u16,
-    mut items: Vec<WriteItem>,
+    items: Vec<WriteItem>,
     keys: &dyn KeyProvider,
     crypto_opts: Option<&RebuildCryptoOptions<'_>>,
 ) -> RpfResult<Vec<u8>> {
+    let mut stream_items: Vec<StreamWriteItem> = items
+        .into_iter()
+        .map(|it| {
+            let digest = entry_stored_digest(&it.stored_bytes);
+            let stored_len = it.stored_bytes.len() as u64;
+            StreamWriteItem {
+                name64: it.name64,
+                joaat: it.joaat,
+                type_id: it.type_id,
+                deflate_flag: it.deflate_flag,
+                is_resource: it.is_resource,
+                virtual_word: it.virtual_word,
+                physical_word: it.physical_word,
+                decoded_size: it.decoded_size,
+                stored_len,
+                digest,
+                chunk_format: it.chunk_format,
+                chunks: it.chunks,
+                source: EntryPayloadSource::Owned(it.stored_bytes),
+            }
+        })
+        .collect();
+
+    let (front, offsets, total_size) = assemble_front_and_offsets(
+        archive_id,
+        platform_tag,
+        &mut stream_items,
+        keys,
+        crypto_opts,
+    )?;
+
+    let total_usize = usize::try_from(total_size)
+        .map_err(|_| RpfError::WriteRefused("archive size exceeds usize".into()))?;
+    let mut out = vec![0u8; total_usize];
+    out[..front.len()].copy_from_slice(&front);
+    for (i, it) in stream_items.iter().enumerate() {
+        let off = usize::try_from(offsets[i])
+            .map_err(|_| RpfError::WriteRefused("entry offset exceeds usize".into()))?;
+        if let EntryPayloadSource::Owned(ref bytes) = it.source {
+            out[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    Ok(out)
+}
+
+fn assemble_front_and_offsets(
+    archive_id: u64,
+    platform_tag: u16,
+    items: &mut [StreamWriteItem],
+    keys: &dyn KeyProvider,
+    crypto_opts: Option<&RebuildCryptoOptions<'_>>,
+) -> RpfResult<(Vec<u8>, Vec<u64>, u64)> {
     let profile = PlatformProfile::xbox_series();
 
     // Canonical retail binary-search sort order (FORMAT.md):
@@ -599,6 +803,15 @@ pub fn build_rpf9_bytes(
         Some(j) => (1u8, j as u64),
     });
 
+    for it in items.iter() {
+        if it.stored_len % 16 != 0 {
+            return Err(RpfError::WriteRefused(format!(
+                "entry 0x{:016X} stored_len ({}) is not 16-byte aligned",
+                it.name64, it.stored_len
+            )));
+        }
+    }
+
     let entry_count = items.len();
     let has_resource = items.iter().any(|i| i.is_resource);
     let has_regular = items.iter().any(|i| !i.is_resource);
@@ -607,6 +820,12 @@ pub fn build_rpf9_bytes(
 
     let types_set: BTreeSet<u8> = items.iter().map(|i| i.type_id).collect();
     let types_vec: Vec<u8> = types_set.into_iter().collect();
+    let types_len_u8 = u8::try_from(types_vec.len()).map_err(|_| {
+        RpfError::WriteRefused(format!(
+            "too many distinct entry types ({}) for RPF9 chunk 9",
+            types_vec.len()
+        ))
+    })?;
 
     // Decide columns: keep clean canonical layout (main + digest trailer).
     let mut main_col_hashes: Vec<(u64, u16)> = vec![(COL_NAME64, 8)];
@@ -655,7 +874,7 @@ pub fn build_rpf9_bytes(
         chunk_ids.push((CHUNK_ID_SIGNATURE, c6));
     }
     let mut c9 = Vec::with_capacity(16);
-    c9.push(types_vec.len() as u8);
+    c9.push(types_len_u8);
     c9.extend_from_slice(&types_vec);
     c9.resize(align_up(c9.len(), 16), 0);
     let c9_len = c9.len();
@@ -690,18 +909,17 @@ pub fn build_rpf9_bytes(
     let sec_e_start = align_up(sec_d_start + sec_d_len, 8);
 
     // Build main column values (Section E) and out-of-line chunk tables.
-    // Wait: we first calculate `front_size` so payload offsets start cleanly at 4 KiB boundary!
     let mut col_e_data = Vec::new();
     let mut col_e_descs: Vec<(u64, u32, u32, u16)> = Vec::new(); // (hash, count, offset, stride)
-    let mut main_indices: Vec<Vec<Option<u32>>> = vec![vec![None; main_col_hashes.len()]; entry_count];
+    let mut main_indices: Vec<Vec<Option<u32>>> =
+        vec![vec![None; main_col_hashes.len()]; entry_count];
 
-    // Reserve chunk table blob offset AFTER inline column value arrays.
     let mut chunk_table_rel_base = 0usize;
     let mut chunk_table_bytes = Vec::new();
     for (ci, &(hash, stride)) in main_col_hashes.iter().enumerate() {
-        let data_off = col_e_data.len() as u32;
+        let data_off = u32::try_from(col_e_data.len())
+            .map_err(|_| RpfError::WriteRefused("TOC section E exceeds 4 GiB".into()))?;
         if hash == COL_CHUNKS {
-            // Reserve slot placeholders; patch offsets after all inline values are written.
             col_e_data.resize(col_e_data.len() + entry_count * 8, 0);
             col_e_descs.push((hash, entry_count as u32, data_off, stride));
             for (ei, it) in items.iter().enumerate() {
@@ -711,7 +929,6 @@ pub fn build_rpf9_bytes(
             }
             chunk_table_rel_base = data_off as usize;
         } else {
-            // Populate placeholders for location columns too (patched once payload offsets known).
             let mut val_count = 0u32;
             for (ei, it) in items.iter().enumerate() {
                 match hash {
@@ -734,12 +951,11 @@ pub fn build_rpf9_bytes(
                             val_count += 1;
                         }
                     }
-                    COL_LOC_RESOURCE
-                        if it.is_resource => {
-                            col_e_data.extend_from_slice(&[0u8; 20]);
-                            main_indices[ei][ci] = Some(val_count);
-                            val_count += 1;
-                        }
+                    COL_LOC_RESOURCE if it.is_resource => {
+                        col_e_data.extend_from_slice(&[0u8; 20]);
+                        main_indices[ei][ci] = Some(val_count);
+                        val_count += 1;
+                    }
                     _ => {}
                 }
             }
@@ -747,11 +963,9 @@ pub fn build_rpf9_bytes(
         }
     }
 
-    // Pad before out-of-line chunk run to 8-byte alignment.
     let chunk_run_start = align_up(col_e_data.len(), 8);
     col_e_data.resize(chunk_run_start, 0);
 
-    // Emit chunk tables and patch COL_CHUNKS relative offsets.
     if has_chunks {
         for (ei, it) in items.iter().enumerate() {
             if it.chunks.is_empty() {
@@ -760,9 +974,18 @@ pub fn build_rpf9_bytes(
             let fmt = it.chunk_format.unwrap_or(3);
             let slot_off = chunk_table_rel_base + ei * 8;
             let table_off = chunk_run_start + chunk_table_bytes.len();
-            let rel = (table_off - slot_off) as u32;
+            let rel = u32::try_from(table_off - slot_off).map_err(|_| {
+                RpfError::WriteRefused("chunk table relative offset overflow".into())
+            })?;
+            let chunk_count_u16 = u16::try_from(it.chunks.len()).map_err(|_| {
+                RpfError::WriteRefused(format!(
+                    "entry 0x{:016X} has too many chunks ({}) for u16 count",
+                    it.name64,
+                    it.chunks.len()
+                ))
+            })?;
             col_e_data[slot_off..slot_off + 4].copy_from_slice(&rel.to_le_bytes());
-            col_e_data[slot_off + 4..slot_off + 6].copy_from_slice(&(it.chunks.len() as u16).to_le_bytes());
+            col_e_data[slot_off + 4..slot_off + 6].copy_from_slice(&chunk_count_u16.to_le_bytes());
             col_e_data[slot_off + 6] = 8;
             col_e_data[slot_off + 7] = fmt;
             for ch in &it.chunks {
@@ -773,26 +996,24 @@ pub fn build_rpf9_bytes(
     col_e_data.extend_from_slice(&chunk_table_bytes);
     let toc_end = align_up(sec_e_start + col_e_data.len(), 16);
 
-    // Trailer: digest column over stored bytes (computed from stored_bytes verbatim).
+    // Trailer: digest column over stored bytes (already computed streamingly).
     let trailer_idx_start = toc_end;
     let trailer_idx_len = entry_count * trailer_col_hashes.len() * index_width as usize;
     let trailer_data_start = align_up(trailer_idx_start + trailer_idx_len, 8);
     let mut trailer_data = Vec::with_capacity(entry_count * 8);
-    for it in &items {
-        let d = entry_stored_digest(&it.stored_bytes);
-        trailer_data.extend_from_slice(&d.to_le_bytes());
+    for it in items.iter() {
+        trailer_data.extend_from_slice(&it.digest.to_le_bytes());
     }
     let front_size = align_up(trailer_data_start + trailer_data.len(), 16);
 
     // Layout payload bytes starting at 4 KiB boundary after TOC.
     let mut payload_cursor = align_up_u64(front_size as u64, 4096);
     let mut offsets = Vec::with_capacity(entry_count);
-    for it in &items {
-        let stored_len = it.stored_bytes.len() as u64;
+    for it in items.iter() {
+        let stored_len = it.stored_len;
         if stored_len > 4096 {
             payload_cursor = align_up_u64(payload_cursor, 4096);
         } else {
-            // Keep <= 4 KiB entries wholly inside a single 4 KiB page.
             let page_rem = 4096 - (payload_cursor % 4096);
             if page_rem < stored_len {
                 payload_cursor = align_up_u64(payload_cursor, 4096);
@@ -801,7 +1022,12 @@ pub fn build_rpf9_bytes(
             }
         }
         offsets.push(payload_cursor);
-        payload_cursor = align_up_u64(payload_cursor + stored_len, 16);
+        payload_cursor = align_up_u64(
+            payload_cursor
+                .checked_add(stored_len)
+                .ok_or_else(|| RpfError::WriteRefused("archive payload offset overflow".into()))?,
+            16,
+        );
     }
 
     // Patch location column values now that offsets are finalized.
@@ -815,8 +1041,15 @@ pub fn build_rpf9_bytes(
             match hash {
                 COL_LOC_24 => {
                     let mut rec = [0u8; 24];
-                    let w0 = (offsets[ei] >> 4) & 0x00FF_FFFF_FFFF;
-                    let w1 = ((it.stored_bytes.len() as u64) >> 4) & 0x00FF_FFFF_FFFF;
+                    let off_s = offsets[ei] >> 4;
+                    let len_s = it.stored_len >> 4;
+                    if off_s > 0x00FF_FFFF_FFFF || len_s > 0x00FF_FFFF_FFFF {
+                        return Err(RpfError::WriteRefused(
+                            "COL_LOC_24 offset or stored length exceeds 40-bit limit".into(),
+                        ));
+                    }
+                    let w0 = off_s;
+                    let w1 = len_s;
                     let w2 = it.decoded_size & 0x0FFF_FFFF_FFFF;
                     rec[0..8].copy_from_slice(&w0.to_le_bytes());
                     rec[8..16].copy_from_slice(&w1.to_le_bytes());
@@ -829,8 +1062,12 @@ pub fn build_rpf9_bytes(
                     let mut rec = [0u8; 20];
                     let vw = it.virtual_word.unwrap_or(0);
                     let pw = it.physical_word.unwrap_or(0);
-                    let stored_u32 = ((it.stored_bytes.len() as u64) >> 4) as u32;
-                    let off_u32 = (offsets[ei] >> 4) as u32;
+                    let stored_u32 = u32::try_from(it.stored_len >> 4).map_err(|_| {
+                        RpfError::WriteRefused("resource stored size exceeds 64 GiB limit".into())
+                    })?;
+                    let off_u32 = u32::try_from(offsets[ei] >> 4).map_err(|_| {
+                        RpfError::WriteRefused("resource offset exceeds 64 GiB limit".into())
+                    })?;
                     rec[0..4].copy_from_slice(&vw.to_le_bytes());
                     rec[4..8].copy_from_slice(&pw.to_le_bytes());
                     rec[8..12].copy_from_slice(&stored_u32.to_le_bytes());
@@ -881,8 +1118,10 @@ pub fn build_rpf9_bytes(
         let o = trailer_idx_start + ei * index_width as usize;
         write_index(&mut front, o, index_width, Some(ei as u32));
     }
-    front[trailer_data_start..trailer_data_start + trailer_data.len()].copy_from_slice(&trailer_data);
+    front[trailer_data_start..trailer_data_start + trailer_data.len()]
+        .copy_from_slice(&trailer_data);
 
+    // Clear bit 3 (0x08) since `type_set_hash` is 0; keep bit 0 (16-aligned sections) and bits 1..2.
     let header = Header {
         front_size: front_size as u32,
         toc_end: toc_end as u32,
@@ -896,7 +1135,7 @@ pub fn build_rpf9_bytes(
         entry_count: entry_count as u32,
         type_set_hash: 0,
         index_width,
-        flags: 0x0F,
+        flags: 0x07,
         toc_cipher: if encrypt_toc { (4 << 1) | 1 } else { 0 },
         reserved_2f: 0,
         section_b_tail_len: sec_b_tail_len,
@@ -904,8 +1143,7 @@ pub fn build_rpf9_bytes(
     };
     front[0..HEADER_SIZE].copy_from_slice(&header.to_bytes());
 
-    // Optional encryption & signing (stream 2 + trailer encrypted BEFORE signing, stream 1 AFTER signing
-    // so the verifier hashes decrypted stream 1 + on-disk stream 2 + on-disk trailer).
+    // Optional encryption & signing.
     let stream1_end = sec_b_start + sec_b_len - sec_b_tail_len as usize;
     if encrypt_toc {
         let opts = crypto_opts.unwrap();
@@ -915,10 +1153,20 @@ pub fn build_rpf9_bytes(
         let c1_key = keys
             .encrypt_key(opts.chunk1_key_id)
             .map_err(|e| RpfError::Crypto(e.to_string()))?;
-        cbc_encrypt(tables, c1_key, &opts.chunk1_iv, &mut front[stream1_end..toc_end])
-            .map_err(|e| RpfError::Crypto(e.to_string()))?;
-        cbc_encrypt(tables, c1_key, &opts.chunk1_iv, &mut front[toc_end..front_size])
-            .map_err(|e| RpfError::Crypto(e.to_string()))?;
+        cbc_encrypt(
+            tables,
+            c1_key,
+            &opts.chunk1_iv,
+            &mut front[stream1_end..toc_end],
+        )
+        .map_err(|e| RpfError::Crypto(e.to_string()))?;
+        cbc_encrypt(
+            tables,
+            c1_key,
+            &opts.chunk1_iv,
+            &mut front[toc_end..front_size],
+        )
+        .map_err(|e| RpfError::Crypto(e.to_string()))?;
     }
 
     if let Some(opts) = crypto_opts {
@@ -943,20 +1191,17 @@ pub fn build_rpf9_bytes(
         let outer_key = keys
             .encrypt_key(TOC_KEY_DEFAULT)
             .map_err(|e| RpfError::Crypto(e.to_string()))?;
-        cbc_encrypt(tables, outer_key, &opts.outer_iv, &mut front[sec_a_start..stream1_end])
-            .map_err(|e| RpfError::Crypto(e.to_string()))?;
+        cbc_encrypt(
+            tables,
+            outer_key,
+            &opts.outer_iv,
+            &mut front[sec_a_start..stream1_end],
+        )
+        .map_err(|e| RpfError::Crypto(e.to_string()))?;
     }
 
     let _ = profile;
-    let total_size = payload_cursor as usize;
-    let mut out = vec![0u8; total_size];
-    out[..front_size].copy_from_slice(&front);
-    for (i, it) in items.iter().enumerate() {
-        let off = offsets[i] as usize;
-        out[off..off + it.stored_bytes.len()].copy_from_slice(&it.stored_bytes);
-    }
-
-    Ok(out)
+    Ok((front, offsets, payload_cursor))
 }
 
 fn write_index(buf: &mut [u8], off: usize, width: u8, val: Option<u32>) {
@@ -971,5 +1216,179 @@ fn write_index(buf: &mut [u8], off: usize, width: u8, val: Option<u32>) {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::name64;
+    use crate::verify::{compute_entry_stored_digest_streaming, verify_archive};
+    use tempfile::tempdir;
+    use vicevi_crypto::NoKeyProvider;
+
+    #[test]
+    fn streaming_rebuild_clears_sort_flag_and_verifies_digest() {
+        let h1 = name64("alpha.txt");
+        let h2 = name64("beta.txt");
+        let p1 = b"hello world alpha".to_vec();
+        let p2 = b"hello world beta untouched!".to_vec();
+        let (s1, c1) = encode_chunks(&p1, 3, 0x1_0000).unwrap();
+        let (s2, c2) = encode_chunks(&p2, 3, 0x1_0000).unwrap();
+
+        let bytes = build_rpf9_bytes(
+            1,
+            0x7A00,
+            vec![
+                WriteItem {
+                    name64: h1,
+                    joaat: None,
+                    type_id: 0xFF,
+                    deflate_flag: 0,
+                    is_resource: false,
+                    virtual_word: None,
+                    physical_word: None,
+                    decoded_size: p1.len() as u64,
+                    stored_bytes: s1,
+                    chunk_format: Some(3),
+                    chunks: c1,
+                },
+                WriteItem {
+                    name64: h2,
+                    joaat: None,
+                    type_id: 0xFF,
+                    deflate_flag: 0,
+                    is_resource: false,
+                    virtual_word: None,
+                    physical_word: None,
+                    decoded_size: p2.len() as u64,
+                    stored_bytes: s2,
+                    chunk_format: Some(3),
+                    chunks: c2,
+                },
+            ],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let arch = Archive::open_bytes(bytes, "test.rpf", &NoKeyProvider).unwrap();
+        assert_eq!(arch.header().flags & 0x08, 0);
+        assert_eq!(arch.header().type_set_hash, 0);
+
+        for e in arch.entries() {
+            assert_eq!(
+                Some(compute_entry_stored_digest_streaming(&arch, e).unwrap()),
+                e.digest
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let out_path = dir.path().join("rebuilt.rpf");
+        let edit = ArchiveEdit {
+            name64: h1,
+            joaat: None,
+            type_id: Some(0xFF),
+            payload: b"replaced alpha payload!".to_vec(),
+            new_virtual_size: None,
+            allow_add: false,
+        };
+        rebuild_archive(&arch, &[edit], &out_path, &NoKeyProvider, None).unwrap();
+
+        let reopened = Archive::open_file(&out_path, &NoKeyProvider).unwrap();
+        assert!(verify_archive(&reopened, &NoKeyProvider, true).is_ok());
+        let e2 = reopened.find_entry_by_name64(h2).unwrap();
+        assert_eq!(reopened.read_entry(e2, &NoKeyProvider).unwrap(), p2);
+    }
+
+    #[test]
+    fn check_edits_refuses_unpreserved_columns_chunks_and_cipher() {
+        let h1 = name64("alpha.txt");
+        let p1 = b"alpha".to_vec();
+        let (s1, c1) = encode_chunks(&p1, 3, 0x1_0000).unwrap();
+        let bytes = build_rpf9_bytes(
+            1,
+            0x7A00,
+            vec![WriteItem {
+                name64: h1,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: p1.len() as u64,
+                stored_bytes: s1,
+                chunk_format: Some(3),
+                chunks: c1,
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let mut arch = Archive::open_bytes(bytes, "retail.rpf", &NoKeyProvider).unwrap();
+        arch.toc.has_cipher_column = true;
+        arch.toc.has_array_columns = true;
+        arch.toc.has_extra_inline_columns = true;
+        arch.toc.has_group_tag_column = true;
+        arch.toc.unpreserved_section_b_chunks = vec![3, 11];
+        let plan = check_edits(&arch, &[]);
+        assert!(!plan.can_rebuild);
+        assert_eq!(plan.refusals.len(), 5);
+    }
+
+    #[test]
+    fn format3_reader_uses_explicit_chunk_offset() {
+        let h1 = name64("padded.bin");
+        let c1_data = b"FIRST_CHUNK_DATA".to_vec();
+        let c2_data = b"SECOND_CHUNK_END".to_vec();
+        // Insert a 16-byte gap between chunk 0 (offset 0) and chunk 1 (offset 32).
+        let mut stored = Vec::new();
+        stored.extend_from_slice(&c1_data);
+        stored.extend_from_slice(&[0xAAu8; 16]);
+        stored.extend_from_slice(&c2_data);
+
+        let chunks = vec![
+            ChunkDesc {
+                stored_size: 16,
+                pad: 0,
+                decoded_size: 16,
+                codec: CHUNK_CODEC_STORED,
+                offset: 0,
+            },
+            ChunkDesc {
+                stored_size: 16,
+                pad: 0,
+                decoded_size: 16,
+                codec: CHUNK_CODEC_STORED,
+                offset: 32,
+            },
+        ];
+        let bytes = build_rpf9_bytes(
+            1,
+            0x7A00,
+            vec![WriteItem {
+                name64: h1,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: 32,
+                stored_bytes: stored,
+                chunk_format: Some(3),
+                chunks,
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+        let arch = Archive::open_bytes(bytes, "fmt3.rpf", &NoKeyProvider).unwrap();
+        let entry = arch.find_entry_by_name64(h1).unwrap();
+        let decoded = arch.read_entry(entry, &NoKeyProvider).unwrap();
+        assert_eq!(&decoded[..16], &c1_data[..]);
+        assert_eq!(&decoded[16..], &c2_data[..]);
     }
 }

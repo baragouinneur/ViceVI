@@ -105,11 +105,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           type="button"
           className="brand-btn"
           onClick={() => onChangeView("explorer")}
-          title="ViceVI v0.3.0"
+          title={`ViceVI v${__APP_VERSION__}`}
         >
           <img src={viceviLogo} alt="ViceVI logo" className="brand-logo" />
           <span className="brand-name">ViceVI</span>
-          <span className="brand-version">v0.3.0</span>
+          <span className="brand-version">v{__APP_VERSION__}</span>
         </button>
 
         <div className="toolbar-divider" />
@@ -120,7 +120,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             <span>{t("toolbar.firstRunSetup")}</span>
           </span>
         ) : (
-          <div className="segmented segmented-tabs" role="tablist" aria-label="Workspace view">
+          <div className="segmented segmented-tabs" role="tablist" aria-label={t("toolbar.explorer")}>
             <button
               type="button"
               role="tab"
@@ -162,7 +162,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <button
                 type="button"
                 className="btn-icon btn-icon-sm"
-                aria-label="Navigate back"
+                aria-label={t("toolbar.back")}
                 disabled={!hasProfile || !canBack}
                 onClick={onBack}
               >
@@ -171,7 +171,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <button
                 type="button"
                 className="btn-icon btn-icon-sm"
-                aria-label="Navigate forward"
+                aria-label={t("toolbar.forward")}
                 disabled={!hasProfile || !canForward}
                 onClick={onForward}
               >
@@ -180,7 +180,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <button
                 type="button"
                 className="btn-icon btn-icon-sm"
-                aria-label="Enclosing archive"
+                aria-label={t("toolbar.up")}
                 disabled={!hasProfile || !canUp}
                 onClick={onUp}
               >

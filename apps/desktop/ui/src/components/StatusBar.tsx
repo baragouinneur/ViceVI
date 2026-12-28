@@ -1,11 +1,12 @@
 import React, { useState } from "react";
-import { AlertTriangle, Download, Pause, Play, RefreshCw, Square, User } from "lucide-react";
+import { AlertTriangle, Download, KeyRound, Pause, Play, RefreshCw, Square, User } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { BatchExtractProgress, GameProfile, IndexProgress } from "../types/vicevi";
+import type { BatchExtractProgress, GameProfile, IndexProgress, KeySourceStatus } from "../types/vicevi";
 import { formatBytes } from "../utils/format";
 
 interface StatusBarProps {
   activeProfile: GameProfile | null;
+  keySourceStatus?: KeySourceStatus | null;
   archivesCount: number;
   progress: IndexProgress | null;
   batchProgress?: BatchExtractProgress | null;
@@ -24,6 +25,7 @@ interface StatusBarProps {
 
 export const StatusBar: React.FC<StatusBarProps> = ({
   activeProfile,
+  keySourceStatus = null,
   archivesCount,
   progress,
   batchProgress = null,
@@ -39,7 +41,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isOnboarding = false,
   detectedCount = 0,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [showWarnings, setShowWarnings] = useState(false);
 
   const isRunning = progress?.state === "running";
@@ -73,7 +75,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   return (
     <footer className="status-bar mono" style={{ fontSize: 11 }}>
       <div className="status-left">
-        <span className={`status-dot ${dotClass}`} role="status" aria-label="Workspace status" />
+        <span className={`status-dot ${dotClass}`} role="status" aria-label={t("status.engineReady")} />
         <span className="truncate">{leftStatusText}</span>
         {isPreviewMode ? (
           <span className="pill pill-neutral pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
@@ -81,7 +83,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </span>
         ) : activeProfile?.platform === "synthetic_demo" ? (
           <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-            Dev Sandbox
+            {t("status.devSandbox")}
           </span>
         ) : null}
       </div>
@@ -91,7 +93,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <div className="index-strip">
             <Download size={11} color="var(--accent)" />
             <span className="truncate" style={{ fontSize: 10.5, color: "var(--text)" }}>
-              {t("toolbar.extract")} {batchProgress.done}/{batchProgress.total} ({formatBytes(batchProgress.bytes_written)})
+              {t("toolbar.extract")} {batchProgress.done}/{batchProgress.total} ({formatBytes(batchProgress.bytes_written, locale)})
             </span>
             <div className="progress-track">
               <div
@@ -108,7 +110,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                   {progress.current_archive ? progress.current_archive.split("/").pop() : "RPF9"} (
                   {progress.archives_done}/{progress.archives_total})
                 </span>
-                <div className="progress-track" aria-label={`Indexing ${pct}%`}>
+                <div className="progress-track" aria-label={`${pct}%`}>
                   <div className="progress-fill" style={{ width: `${pct}%` }} />
                 </div>
               </>
@@ -120,7 +122,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onPause}
-                title="Pause"
+                title={t("status.pause")}
+                aria-label={t("status.pause")}
               >
                 <Pause size={11} />
               </button>
@@ -131,7 +134,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onResume}
-                title="Resume"
+                title={t("status.resume")}
+                aria-label={t("status.resume")}
               >
                 <Play size={11} />
               </button>
@@ -142,7 +146,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 className="btn-icon btn-icon-bare"
                 style={{ width: 20, height: 20 }}
                 onClick={onCancel}
-                title="Cancel"
+                title={t("status.cancel")}
+                aria-label={t("status.cancel")}
               >
                 <Square size={10} />
               </button>
@@ -154,6 +159,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 style={{ width: 20, height: 20 }}
                 onClick={onReindex}
                 title={t("menu.refreshReindex")}
+                aria-label={t("menu.refreshReindex")}
               >
                 <RefreshCw size={11} />
               </button>
@@ -181,7 +187,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {selectedLabel && activeProfile && (
           <span className="tabular truncate" style={{ maxWidth: 180, color: "var(--subtle)" }}>
             {selectedLabel}
-            {selectedSize !== null ? ` · ${formatBytes(selectedSize)}` : ""}
+            {selectedSize !== null ? ` · ${formatBytes(selectedSize, locale)}` : ""}
           </span>
         )}
         <button
@@ -200,15 +206,35 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </span>
         </button>
         <span style={{ color: "var(--border)" }}>|</span>
-        <span style={{ color: "var(--accent)", fontWeight: 500 }}>{t("status.engineStatus")}</span>
+        <button
+          type="button"
+          className="status-profile-btn"
+          onClick={onOpenProfilesInSettings}
+          title={keySourceStatus?.detail ?? t("settings.keySourceTitle")}
+          style={{
+            color: keySourceStatus?.has_decrypt_support ? "var(--green)" : "var(--amber)",
+            fontWeight: 500,
+          }}
+        >
+          <KeyRound size={11} />
+          <span>
+            {keySourceStatus
+              ? keySourceStatus.has_decrypt_support
+                ? t("status.keysReady")
+                : t("status.keysMissing")
+              : t("settings.keySourceTitle")}
+          </span>
+        </button>
       </div>
 
       {showWarnings && progress && progress.warnings.length > 0 && (
-        <div className="warnings-popover" role="dialog" aria-label="Indexing warnings">
+        <div className="warnings-popover" role="dialog" aria-label={t("status.warningsTitle")}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-            <strong style={{ fontSize: 12 }}>Indexing Warnings ({progress.warnings.length})</strong>
+            <strong style={{ fontSize: 12 }}>
+              {t("status.warningsTitle")} ({progress.warnings.length})
+            </strong>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowWarnings(false)}>
-              Close
+              {t("common.close")}
             </button>
           </div>
           <ul style={{ margin: 0, paddingLeft: 16, display: "flex", flexDirection: "column", gap: 4 }}>

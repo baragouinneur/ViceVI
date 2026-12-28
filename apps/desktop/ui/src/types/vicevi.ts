@@ -41,6 +41,7 @@ export interface GameProfile {
   exe_path: string | null;
   external_tables_path: string | null;
   external_keys_path: string | null;
+  max_nested_depth?: number;
   created_at: string;
   last_opened_at: string;
   last_indexed_at: string | null;
@@ -183,7 +184,7 @@ export interface RawInspection {
 export type PreviewPayload =
   | { type: "text"; language: string; content: string; line_count: number }
   | { type: "text_table"; entries: TextTableEntry[]; groups: number; string_pages: number }
-  | { type: "textures"; textures: TexturePreviewItem[] }
+  | { type: "textures"; textures: TexturePreviewItem[]; total_textures?: number; offset?: number }
   | { type: "model"; summary: ModelSummary; glb_base64: string }
   | { type: "audio"; streams: AwcStreamSummary[] }
   | { type: "raw"; info: RawInspection };
@@ -224,6 +225,8 @@ export interface InstalledMod {
   enabled: boolean;
   load_order: number;
   installed_at: string;
+  target_archives?: string[];
+  patch_count?: number;
 }
 
 export interface ConflictReport {
@@ -315,6 +318,66 @@ export interface ImportNameDictionaryStats {
   lines_read: number;
   entries_added: number;
   mismatched_hashes: number;
+  entries_updated?: number;
+}
+
+export interface KeySourceStatus {
+  source: string;
+  has_decrypt_support: boolean;
+  detail: string;
+}
+
+export interface VerifyIssue {
+  severity: "error" | "warning" | string;
+  scope: string;
+  message: string;
+}
+
+export interface VerifyReport {
+  archive: string;
+  entry_count: number;
+  nested_count: number;
+  signature_status: "valid" | "invalid" | "unsigned" | "key_unavailable" | string;
+  toc_encrypted: boolean;
+  unknown_columns: string[];
+  issues: VerifyIssue[];
+}
+
+export interface ArchiveColumnInfo {
+  hash_hex: string;
+  name: string;
+  value_count: number;
+  stride: number;
+  is_trailer: boolean;
+  known: boolean;
+}
+
+export interface ArchiveHeaderInfo {
+  archive_virtual_path: string;
+  archive_id_hex: string;
+  platform_tag_hex: string;
+  front_size: number;
+  toc_end: number;
+  trailing_block_len: number;
+  entry_count: number;
+  nested_count: number;
+  resource_count: number;
+  encrypted_entry_count: number;
+  column_count: number;
+  trailer_column_count: number;
+  index_width: number;
+  flags: number;
+  toc_cipher: number;
+  toc_encrypted: boolean;
+  type_set_hash_hex: string;
+  types_present: number[];
+  columns: ArchiveColumnInfo[];
+  unknown_columns_hex: string[];
+  section_b_chunk_ids: number[];
+  unpreserved_section_b_chunks: number[];
+  signature_status: string;
+  can_rebuild_safely: boolean;
+  rebuild_refusals: string[];
 }
 
 export type UpdateCheckStatus =

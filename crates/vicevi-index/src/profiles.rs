@@ -1,8 +1,8 @@
 //! Multi-profile game installation discovery, persistence, validation, and relinking.
 
 use crate::{IndexError, IndexResult};
-use jiff::Timestamp;
 use directories::ProjectDirs;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,10 @@ pub enum ProfileStatus {
     NoArchives,
 }
 
+fn default_max_nested_depth() -> usize {
+    8
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameProfile {
     pub id: String,
@@ -36,6 +40,8 @@ pub struct GameProfile {
     pub exe_path: Option<PathBuf>,
     pub external_tables_path: Option<PathBuf>,
     pub external_keys_path: Option<PathBuf>,
+    #[serde(default = "default_max_nested_depth")]
+    pub max_nested_depth: usize,
     pub created_at: Timestamp,
     pub last_opened_at: Timestamp,
     pub last_indexed_at: Option<Timestamp>,
@@ -105,11 +111,13 @@ impl ProfileStore {
     }
 
     pub fn save(&self) -> IndexResult<()> {
+        use std::io::Write;
         fs::create_dir_all(&self.root_dir)?;
         let file = self.root_dir.join("profiles.json");
-        let tmp = self.root_dir.join("profiles.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&self.data)?)?;
-        fs::rename(&tmp, &file)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root_dir)?;
+        tmp.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+        tmp.flush()?;
+        tmp.persist(&file).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -134,6 +142,7 @@ impl ProfileStore {
             exe_path,
             external_tables_path: None,
             external_keys_path: None,
+            max_nested_depth: default_max_nested_depth(),
             created_at: now,
             last_opened_at: now,
             last_indexed_at: None,
@@ -143,6 +152,30 @@ impl ProfileStore {
         self.data.last_active_profile_id = Some(id);
         self.save()?;
         Ok(profile)
+    }
+
+    pub fn update_profile_settings(
+        &mut self,
+        id_or_name: &str,
+        external_tables_path: Option<Option<PathBuf>>,
+        external_keys_path: Option<Option<PathBuf>>,
+        max_nested_depth: Option<usize>,
+    ) -> IndexResult<GameProfile> {
+        let p = self
+            .find_mut(id_or_name)
+            .ok_or_else(|| IndexError::Profile(format!("profile '{id_or_name}' not found")))?;
+        if let Some(t) = external_tables_path {
+            p.external_tables_path = t;
+        }
+        if let Some(k) = external_keys_path {
+            p.external_keys_path = k;
+        }
+        if let Some(d) = max_nested_depth {
+            p.max_nested_depth = d.clamp(1, 16);
+        }
+        let cloned = p.clone();
+        self.save()?;
+        Ok(cloned)
     }
 
     pub fn find(&self, id_or_name: &str) -> Option<&GameProfile> {
@@ -179,7 +212,11 @@ impl ProfileStore {
         Ok(cloned)
     }
 
-    pub fn relink_profile(&mut self, id_or_name: &str, new_dir: PathBuf) -> IndexResult<GameProfile> {
+    pub fn relink_profile(
+        &mut self,
+        id_or_name: &str,
+        new_dir: PathBuf,
+    ) -> IndexResult<GameProfile> {
         let platform = infer_platform(&new_dir);
         let spec = PlatformProfile::for_kind(platform);
         let exe_candidate = new_dir.join(&spec.executable_name);
@@ -196,6 +233,16 @@ impl ProfileStore {
     }
 
     pub fn remove_profile(&mut self, id_or_name: &str) -> IndexResult<bool> {
+        self.remove_profile_with_data(id_or_name, false)
+    }
+
+    /// Remove a profile from the store and optionally delete its local app-data folder
+    /// (`<root_dir>/profiles/<id>`). Never touches `game_dir`.
+    pub fn remove_profile_with_data(
+        &mut self,
+        id_or_name: &str,
+        delete_data: bool,
+    ) -> IndexResult<bool> {
         let Some(pos) = self
             .data
             .profiles
@@ -209,6 +256,19 @@ impl ProfileStore {
             self.data.last_active_profile_id = self.data.profiles.first().map(|p| p.id.clone());
         }
         self.save()?;
+        if delete_data {
+            let profiles_root = self.root_dir.join("profiles");
+            let target = self.profile_dir(&removed.id);
+            if target.exists() {
+                if let (Ok(root_canon), Ok(target_canon)) =
+                    (profiles_root.canonicalize(), target.canonicalize())
+                {
+                    if target_canon.starts_with(&root_canon) && target_canon != root_canon {
+                        let _ = fs::remove_dir_all(&target_canon);
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -345,4 +405,50 @@ fn count_top_level_rpfs(dir: &Path) -> usize {
                     .is_some_and(|x| x.eq_ignore_ascii_case("rpf"))
         })
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn profile_settings_persist_and_remove_with_data_preserves_game_dir() {
+        let root = tempdir().unwrap();
+        let game = tempdir().unwrap();
+        let mut store = ProfileStore::load_from(root.path().to_path_buf()).unwrap();
+        let prof = store
+            .add_profile(
+                "Retail".into(),
+                game.path().to_path_buf(),
+                Some(PlatformKind::XboxSeries),
+            )
+            .unwrap();
+        assert_eq!(prof.max_nested_depth, 8);
+
+        let tbl = game.path().join("tables.bin");
+        let keys = game.path().join("keys.bin");
+        let updated = store
+            .update_profile_settings(
+                &prof.id,
+                Some(Some(tbl.clone())),
+                Some(Some(keys.clone())),
+                Some(99),
+            )
+            .unwrap();
+        assert_eq!(updated.max_nested_depth, 16);
+        assert_eq!(updated.external_tables_path, Some(tbl));
+        assert_eq!(updated.external_keys_path, Some(keys));
+
+        // Reload from disk to confirm atomic persistence.
+        let mut reloaded = ProfileStore::load_from(root.path().to_path_buf()).unwrap();
+        let p2 = reloaded.find(&prof.id).unwrap();
+        assert_eq!(p2.max_nested_depth, 16);
+
+        let pdir = reloaded.profile_dir(&prof.id);
+        fs::write(pdir.join("marker.txt"), b"cache").unwrap();
+        assert!(reloaded.remove_profile_with_data(&prof.id, true).unwrap());
+        assert!(!pdir.exists());
+        assert!(game.path().exists(), "game_dir must never be deleted");
+    }
 }

@@ -14,6 +14,7 @@ import {
   Edit2,
   ExternalLink,
   FileQuestion,
+  FileSearch,
   FolderOpen,
   GitCompareArrows,
   Hash,
@@ -24,6 +25,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Star,
+  Table2,
   Undo2,
   Upload,
   Volume2,
@@ -50,6 +52,7 @@ import {
   formatBytes,
   storageFormLabel,
 } from "../utils/format";
+import type { ArchiveInspectTab } from "./ArchiveInspectModal";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import type { DiffTarget } from "./DiffCompareModal";
 import { InspectorPane } from "./InspectorPane";
@@ -58,6 +61,13 @@ export type CategoryFilter = "all" | "textures" | "models" | "audio" | "metadata
 
 const ROW_HEIGHT = 34;
 const OVERSCAN = 12;
+const GRID_PAGE_SIZE = 120;
+
+export interface SearchFilters {
+  extension: string;
+  assetKind: string;
+  specCoverage: string;
+}
 
 interface ExplorerViewProps {
   profile: GameProfile;
@@ -73,6 +83,11 @@ interface ExplorerViewProps {
   sortDir: SortDir;
   onChangeSort: (field: EntrySortField) => void;
   searchResult: SearchResultPage | null;
+  searchFilters: SearchFilters;
+  onChangeSearchFilters: (next: SearchFilters) => void;
+  onApplySearchFilters: () => void;
+  onLoadMoreSearch: () => void;
+  searchHasMore: boolean;
   onClearSearch: () => void;
   selectedEntry: EntryRow | null;
   selectedEntryIds: Set<number>;
@@ -93,6 +108,7 @@ interface ExplorerViewProps {
   onRemoveFavorite: (key: string) => void;
   onOpenBookmark: (item: BookmarkItem) => void;
   onOpenDiff: (target: DiffTarget) => void;
+  onInspectArchive: (archivePath: string, tab: ArchiveInspectTab) => void;
   onRevealInOs: (
     targetKind: "game_dir" | "mods_dir" | "archive" | "staged",
     archivePath?: string,
@@ -109,6 +125,7 @@ interface ExplorerViewProps {
     sourceFilePath: string,
     allowAutoResize: boolean
   ) => Promise<void>;
+  onPageTextures: (newOffset: number) => void;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
   onActiveTextureIndexChange?: (idx: number) => void;
@@ -220,6 +237,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   sortDir,
   onChangeSort,
   searchResult,
+  searchFilters,
+  onChangeSearchFilters,
+  onApplySearchFilters,
+  onLoadMoreSearch,
+  searchHasMore,
   onClearSearch,
   selectedEntry,
   selectedEntryIds,
@@ -240,6 +262,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onRemoveFavorite,
   onOpenBookmark,
   onOpenDiff,
+  onInspectArchive,
   onRevealInOs,
   onCopyText,
   onExtract,
@@ -247,6 +270,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onStageTextEdit,
   onExportTextureDds,
   onReplaceTexture,
+  onPageTextures,
   onReplaceAudioWav,
   onReplaceRawBin,
   onActiveTextureIndexChange,
@@ -261,7 +285,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onOpenModManager,
   onReindex,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [category, setCategory] = useState<CategoryFilter>("all");
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [drawerOpen, setDrawerOpen] = useState(true);
@@ -273,18 +297,38 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [autoInstall, setAutoInstall] = useState(true);
   const [exportBusy, setExportBusy] = useState(false);
   const [renameSignal, setRenameSignal] = useState(0);
+  const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
 
-  // Virtualizer scroll metrics
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(640);
+
+  useEffect(() => {
+    setModOutDir(`${profile.game_dir}/mods/exported-mod`);
+  }, [profile.id, profile.game_dir]);
+
+  useEffect(() => {
+    setGridLimit(GRID_PAGE_SIZE);
+  }, [selectedArchivePath, searchResult, category]);
 
   useEffect(() => {
     if (exportSignal > 0 && editState.changes.length > 0) {
       setExportOpen(true);
     }
   }, [exportSignal, editState.changes.length]);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setExportOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [exportOpen]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -337,7 +381,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const allVisibleSelected =
     visibleEntries.length > 0 && selectedVisibleEntries.length === visibleEntries.length;
 
-  // Lightweight virtualized row window (activates cleanly for any list length)
   const useVirtual = visibleEntries.length > 120;
   const startIdx = useVirtual ? Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN) : 0;
   const visibleCount = useVirtual ? Math.ceil(viewportH / ROW_HEIGHT) + OVERSCAN * 2 : visibleEntries.length;
@@ -345,6 +388,63 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const windowRows = useVirtual ? visibleEntries.slice(startIdx, endIdx) : visibleEntries;
   const topSpacerH = useVirtual ? startIdx * ROW_HEIGHT : 0;
   const bottomSpacerH = useVirtual ? Math.max(0, (visibleEntries.length - endIdx) * ROW_HEIGHT) : 0;
+
+  const gridRows = visibleEntries.slice(0, gridLimit);
+
+  const openNestedFromEntry = (entry: EntryRow) => {
+    if (!entry.is_nested_rpf) return;
+    const candidate = `${entry.archive_path}/${entry.display_name}`;
+    const byExact = archives.find((a) => a.virtual_path === candidate);
+    const byHash = archives.find(
+      (a) =>
+        a.virtual_path.startsWith(`${entry.archive_path}/`) &&
+        a.virtual_path.toLowerCase().includes(entry.name64_hex.toLowerCase())
+    );
+    const byDisplay = archives.find(
+      (a) =>
+        a.virtual_path.startsWith(`${entry.archive_path}/`) &&
+        a.virtual_path.toLowerCase().endsWith(entry.display_name.toLowerCase())
+    );
+    const target = byExact ?? byHash ?? byDisplay;
+    if (target) {
+      onSelectArchive(target.virtual_path);
+    }
+  };
+
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (visibleEntries.length === 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) {
+      return;
+    }
+    const curIdx = selectedEntry ? visibleEntries.findIndex((x) => x.id === selectedEntry.id) : -1;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const nextIdx = Math.min(visibleEntries.length - 1, curIdx + 1);
+      const next = visibleEntries[nextIdx];
+      onSelectEntry(next, { visible: visibleEntries });
+      if (scrollRef.current && useVirtual) {
+        const rowTop = nextIdx * ROW_HEIGHT;
+        if (rowTop + ROW_HEIGHT > scrollRef.current.scrollTop + viewportH) {
+          scrollRef.current.scrollTop = rowTop + ROW_HEIGHT - viewportH;
+        }
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prevIdx = Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+      const prev = visibleEntries[prevIdx];
+      onSelectEntry(prev, { visible: visibleEntries });
+      if (scrollRef.current && useVirtual) {
+        const rowTop = prevIdx * ROW_HEIGHT;
+        if (rowTop < scrollRef.current.scrollTop) {
+          scrollRef.current.scrollTop = rowTop;
+        }
+      }
+    } else if (e.key === "Enter" && selectedEntry?.is_nested_rpf) {
+      e.preventDefault();
+      openNestedFromEntry(selectedEntry);
+    }
+  };
 
   const renderSortButton = (field: EntrySortField, label: string) => {
     const active = sortBy === field;
@@ -368,10 +468,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     const label = archive.virtual_path.split("/").pop() || archive.virtual_path;
     const items: ContextMenuEntry[] = [
       {
+        id: "verify-arch",
+        label: t("ctx.verifyArchive"),
+        icon: <FileSearch size={13} color="var(--accent)" />,
+        accent: true,
+        onClick: () => onInspectArchive(archive.virtual_path, "integrity"),
+      },
+      {
+        id: "info-arch",
+        label: t("ctx.archiveInfo"),
+        icon: <Table2 size={13} />,
+        onClick: () => onInspectArchive(archive.virtual_path, "info"),
+      },
+      { id: "sep-arch-0", separator: true },
+      {
         id: "fav-arch",
         label: pinned ? t("ctx.unpinFavorite") : t("ctx.pinFavorite"),
         icon: <Star size={13} color={pinned ? "var(--accent)" : undefined} />,
-        accent: !pinned,
         onClick: () =>
           onToggleFavorite({
             key,
@@ -384,7 +497,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         id: "copy-arch-path",
         label: t("ctx.copyArchivePath"),
         icon: <Copy size={13} />,
-        onClick: () => onCopyText(archive.virtual_path, "Archive path"),
+        onClick: () => onCopyText(archive.virtual_path, t("ctx.copyArchivePath")),
       },
       { id: "sep-arch-1", separator: true },
       {
@@ -444,17 +557,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               icon: <Upload size={13} />,
               onClick: async () => {
                 if (entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store") {
-                  const chosen = await pickFileDialog("Select replacement texture (.dds / .png)", [
+                  const chosen = await pickFileDialog(t("tex.replaceHint"), [
                     { name: "Textures", extensions: ["dds", "png"] },
                   ]);
                   if (chosen) await onReplaceTexture(0, chosen, false);
                 } else if (entry.asset_kind === "audio_awc") {
-                  const chosen = await pickFileDialog("Select replacement WAV audio (.wav)", [
+                  const chosen = await pickFileDialog(t("audio.replaceHint"), [
                     { name: "WAV Audio", extensions: ["wav"] },
                   ]);
                   if (chosen) await onReplaceAudioWav(0, chosen);
                 } else {
-                  const chosen = await pickFileDialog("Select replacement binary file", [
+                  const chosen = await pickFileDialog(t("raw.stageReplace"), [
                     { name: "Binary Files", extensions: ["bin", "dat"] },
                   ]);
                   if (chosen) await onReplaceRawBin(chosen);
@@ -485,13 +598,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         id: "copy-name",
         label: t("ctx.copyName"),
         icon: <Copy size={13} />,
-        onClick: () => onCopyText(entry.display_name, "File name"),
+        onClick: () => onCopyText(entry.display_name, t("ctx.copyName")),
       },
       {
         id: "copy-vpath",
         label: t("ctx.copyVirtualPath"),
         icon: <Copy size={13} />,
-        onClick: () => onCopyText(`${entry.archive_path}::${entry.display_name}`, "Virtual path"),
+        onClick: () => onCopyText(`${entry.archive_path}::${entry.display_name}`, t("ctx.copyVirtualPath")),
       },
       {
         id: "copy-murmur3",
@@ -626,7 +739,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             : "dot-green"
                   }`}
                   style={{ width: 6, height: 6 }}
-                  title={hasStaged ? "Contains staged edits" : node.archive.status}
+                  title={hasStaged ? t("explorer.stagedChangesLabel") : node.archive.status}
                 />
               )}
             </span>
@@ -695,14 +808,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       )}
 
       <div className={`workbench ${rightPaneOpen ? "" : "no-right"}`}>
-        {/* Left Sidebar */}
-        <aside className="pane-sidebar" aria-label="Archives and categories">
+        <aside className="pane-sidebar" aria-label={t("explorer.vfsArchives")}>
           <div className="pane-sidebar-scroll">
             <section className="sidebar-section">
               <div className="sidebar-section-header">
                 <span>{t("explorer.assetFilter")}</span>
               </div>
-              <div className="asset-filter-grid" role="group" aria-label="Asset kind filter">
+              <div className="asset-filter-grid" role="group" aria-label={t("explorer.assetFilter")}>
                 {(
                   [
                     ["all", t("explorer.filterAll")],
@@ -710,6 +822,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     ["models", t("explorer.filterModels")],
                     ["audio", t("explorer.filterAudio")],
                     ["metadata", t("explorer.filterMetadata")],
+                    ["raw", t("explorer.filterRaw")],
                   ] as const
                 ).map(([id, label]) => (
                   <button
@@ -722,15 +835,19 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     {label}
                   </button>
                 ))}
-                <button
-                  type="button"
-                  className="asset-filter-btn"
-                  onClick={onOpenModManager}
-                  title={t("menu.modManager")}
-                >
-                  {t("explorer.filterMods")}
-                </button>
               </div>
+              <button
+                type="button"
+                className="sidebar-item"
+                style={{ marginTop: 4 }}
+                onClick={onOpenModManager}
+                title={t("menu.modManager")}
+              >
+                <span className="sidebar-item-main">
+                  <Layers size={13} color="var(--muted)" />
+                  <span>{t("explorer.filterMods")}</span>
+                </span>
+              </button>
             </section>
 
             {favorites.length > 0 && (
@@ -827,7 +944,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           </div>
         </aside>
 
-        {/* Center Pane: Virtualized Sortable Table / Grid + Staged Drawer */}
         <main className="pane-center">
           <div className="pane-center-header">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -840,7 +956,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </h1>
               <span className="pill pill-neutral pill-mono">
                 {searchResult
-                  ? `${visibleEntries.length} results`
+                  ? `${visibleEntries.length} ${t("explorer.searchResultsCount")}`
                   : totalInArchive > entries.length
                     ? `${visibleEntries.length} / ${totalInArchive}`
                     : `${visibleEntries.length}`}
@@ -874,7 +990,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 </span>
               )}
               {searchResult?.used_fuzzy_fallback && (
-                <span className="pill pill-amber">Fuzzy</span>
+                <span className="pill pill-amber">{t("explorer.fuzzy")}</span>
               )}
             </div>
 
@@ -891,6 +1007,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   </span>
                 </button>
               )}
+              {activeArchive && !searchResult && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onInspectArchive(activeArchive.virtual_path, "integrity")}
+                >
+                  <FileSearch size={12} /> {t("explorer.inspectArchive")}
+                </button>
+              )}
               {searchResult && (
                 <button type="button" className="btn btn-secondary btn-sm" onClick={onClearSearch}>
                   <X size={12} /> {t("explorer.clear")}
@@ -902,9 +1027,75 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             </div>
           </div>
 
+          {searchResult && (
+            <div
+              style={{
+                padding: "7px 14px",
+                borderBottom: "1px solid var(--border-subtle)",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                background: "var(--surface)",
+              }}
+            >
+              <input
+                className="text-input mono"
+                style={{ width: 150, padding: "4px 8px", fontSize: 11 }}
+                placeholder={t("explorer.searchExtPlaceholder")}
+                value={searchFilters.extension}
+                onChange={(e) => onChangeSearchFilters({ ...searchFilters, extension: e.target.value })}
+              />
+              <select
+                className="select-compact"
+                value={searchFilters.assetKind}
+                onChange={(e) => onChangeSearchFilters({ ...searchFilters, assetKind: e.target.value })}
+              >
+                <option value="">{t("explorer.searchKindAll")}</option>
+                <option value="texture_dict">ZTD</option>
+                <option value="texture_store">TTPF</option>
+                <option value="drawable">ZDR</option>
+                <option value="drawable_dict">ZDD</option>
+                <option value="fragment">ZFT</option>
+                <option value="audio_awc">AWC</option>
+                <option value="metadata_psin">PSIN</option>
+                <option value="metadata_rbf0">RBF0</option>
+                <option value="text_table">GXT</option>
+                <option value="xml_text">XML / TXT</option>
+              </select>
+              <select
+                className="select-compact"
+                value={searchFilters.specCoverage}
+                onChange={(e) => onChangeSearchFilters({ ...searchFilters, specCoverage: e.target.value })}
+              >
+                <option value="">{t("explorer.searchCovAll")}</option>
+                <option value="verified">{t("explorer.searchCovVerified")}</option>
+                <option value="partial">{t("explorer.searchCovPartial")}</option>
+                <option value="unverified_raw">{t("explorer.searchCovRaw")}</option>
+              </select>
+              <select
+                className="select-compact"
+                aria-label={t("explorer.sortBy")}
+                value={sortBy}
+                onChange={(e) => onChangeSort(e.target.value as EntrySortField)}
+              >
+                <option value="name">{t("explorer.colName")}</option>
+                <option value="kind">{t("explorer.colKind")}</option>
+                <option value="coverage">{t("explorer.colCoverage")}</option>
+                <option value="storage">{t("explorer.colStorage")}</option>
+                <option value="size">{t("explorer.colSize")}</option>
+              </select>
+              <button type="button" className="btn btn-primary btn-sm" onClick={onApplySearchFilters}>
+                {t("explorer.searchApply")}
+              </button>
+            </div>
+          )}
+
           <div
             className="pane-center-scroll"
             ref={scrollRef}
+            tabIndex={0}
+            onKeyDown={handleListKeyDown}
             onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
           >
             {activeArchive?.status !== "ok" && activeArchive?.error_message && !searchResult && (
@@ -912,7 +1103,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <AlertTriangle size={16} color="var(--red)" />
                   <span>
-                    Archive isolated safely: <span className="mono">{activeArchive.error_message}</span>
+                    {t("explorer.isolatedWarning")} <span className="mono">{activeArchive.error_message}</span>
                   </span>
                 </div>
               </div>
@@ -933,7 +1124,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                         <input
                           type="checkbox"
                           className="entry-checkbox"
-                          aria-label="Select all visible entries"
+                          aria-label={t("menu.selectAllVisible")}
                           checked={allVisibleSelected}
                           onChange={() => onToggleSelectAll(visibleEntries)}
                         />
@@ -969,6 +1160,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           className={isPrimarySelected ? "selected" : isMultiChecked ? "multi-selected" : ""}
                           style={{ height: ROW_HEIGHT }}
                           aria-selected={isPrimarySelected || isMultiChecked}
+                          title={entry.is_nested_rpf ? t("explorer.openNestedHint") : undefined}
                           onClick={(e) =>
                             onSelectEntry(entry, {
                               ctrl: e.ctrlKey || e.metaKey,
@@ -976,6 +1168,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                               visible: visibleEntries,
                             })
                           }
+                          onDoubleClick={() => {
+                            if (entry.is_nested_rpf) openNestedFromEntry(entry);
+                          }}
                           onContextMenu={(e) => openEntryContextMenu(e, entry)}
                         >
                           <td
@@ -990,7 +1185,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                               className="entry-checkbox"
                               checked={isMultiChecked}
                               onChange={() => {}}
-                              aria-label={`Select ${entry.display_name}`}
+                              aria-label={entry.display_name}
                             />
                           </td>
                           <td>
@@ -1012,18 +1207,18 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           </td>
                           <td>
                             <span className={`pill ${covClass} pill-row-override`} style={{ padding: "1px 6px", fontSize: 10.5 }}>
-                              {coverageLabel(entry.spec_coverage)}
+                              {coverageLabel(entry.spec_coverage, locale)}
                             </span>
                           </td>
                           <td className="row-muted" style={{ fontSize: 11.5 }}>
-                            {storageFormLabel(entry.storage_form)}
+                            {storageFormLabel(entry.storage_form, locale)}
                           </td>
                           <td
                             className="mono tabular right"
                             style={{ fontSize: 11 }}
-                            title={`Stored: ${formatBytes(entry.stored_size)} / Decoded: ${formatBytes(entry.decoded_size)}`}
+                            title={`${formatBytes(entry.stored_size, locale)} / ${formatBytes(entry.decoded_size, locale)}`}
                           >
-                            {formatBytes(entry.decoded_size)}
+                            {formatBytes(entry.decoded_size, locale)}
                           </td>
                           <td className="mono row-muted" style={{ fontSize: 11 }}>
                             {entry.name_source}
@@ -1047,52 +1242,82 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       onClick={onLoadMore}
                     >
                       {loadingMore
-                        ? "…"
+                        ? t("common.loading")
                         : `${t("explorer.loadMore")} (${entries.length} / ${totalInArchive})`}
+                    </button>
+                  </div>
+                )}
+                {searchResult && searchHasMore && (
+                  <div style={{ padding: "12px 16px", display: "flex", justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={loadingMore}
+                      onClick={onLoadMoreSearch}
+                    >
+                      {loadingMore ? t("common.loading") : t("explorer.loadMore")}
                     </button>
                   </div>
                 )}
               </>
             ) : (
-              <div className="entry-grid">
-                {visibleEntries.map((entry) => {
-                  const isSelected = selectedEntry?.id === entry.id;
-                  return (
-                    <button
-                      key={`${entry.archive_path}-${entry.id}`}
-                      type="button"
-                      className={`entry-card ${isSelected ? "selected" : ""}`}
-                      onClick={(e) =>
-                        onSelectEntry(entry, {
-                          ctrl: e.ctrlKey || e.metaKey,
-                          shift: e.shiftKey,
-                          visible: visibleEntries,
-                        })
-                      }
-                      onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-                        <EntryIcon kind={entry.asset_kind} />
-                        <span className="mono" style={{ fontSize: 10.5 }}>
-                          {assetKindShort(entry.asset_kind, entry.extension)}
+              <>
+                <div className="entry-grid">
+                  {gridRows.map((entry) => {
+                    const isSelected = selectedEntry?.id === entry.id;
+                    const isMultiChecked = selectedEntryIds.has(entry.id);
+                    return (
+                      <button
+                        key={`${entry.archive_path}-${entry.id}`}
+                        type="button"
+                        aria-selected={isSelected || isMultiChecked}
+                        className={`entry-card ${isSelected ? "selected" : isMultiChecked ? "multi-selected" : ""}`}
+                        onClick={(e) =>
+                          onSelectEntry(entry, {
+                            ctrl: e.ctrlKey || e.metaKey,
+                            shift: e.shiftKey,
+                            visible: visibleEntries,
+                          })
+                        }
+                        onDoubleClick={() => {
+                          if (entry.is_nested_rpf) openNestedFromEntry(entry);
+                        }}
+                        onContextMenu={(e) => openEntryContextMenu(e, entry)}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
+                          <EntryIcon kind={entry.asset_kind} />
+                          <span className="mono" style={{ fontSize: 10.5 }}>
+                            {assetKindShort(entry.asset_kind, entry.extension)}
+                          </span>
+                        </div>
+                        <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, width: "100%" }}>
+                          {entry.display_name}
                         </span>
-                      </div>
-                      <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, width: "100%" }}>
-                        {entry.display_name}
-                      </span>
-                      <div style={{ display: "flex", justifyContent: "space-between", width: "100%", fontSize: 11 }} className="mono tabular row-muted">
-                        <span>{coverageLabel(entry.spec_coverage)}</span>
-                        <span>{formatBytes(entry.decoded_size)}</span>
-                      </div>
+                        <div style={{ display: "flex", justifyContent: "space-between", width: "100%", fontSize: 11 }} className="mono tabular row-muted">
+                          <span>{coverageLabel(entry.spec_coverage, locale)}</span>
+                          <span>{formatBytes(entry.decoded_size, locale)}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                {visibleEntries.length > gridLimit && (
+                  <div style={{ padding: "12px 16px", display: "flex", justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setGridLimit((n) => n + GRID_PAGE_SIZE)}
+                    >
+                      {t("explorer.showMoreGrid")} ({t("explorer.showingCount")} {gridRows.length} / {visibleEntries.length})
                     </button>
-                  );
-                })}
-              </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
 
           {showDrawer && (
-            <section className="staged-drawer" id="staged-drawer" aria-label="Staged Changes">
+            <section className="staged-drawer" id="staged-drawer" aria-label={t("explorer.stagedDrawer")}>
               <div className="staged-drawer-header">
                 <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                   <Layers size={14} color="var(--accent)" />
@@ -1132,12 +1357,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <li key={`${ch.archive_rel_path}-${ch.id}`} className="staged-item">
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                         <span className="pill pill-accent pill-mono" style={{ padding: "1px 6px", fontSize: 10 }}>
-                          {ch.kind === "text" ? "Edited" : "Replaced"}
+                          {ch.kind === "text" ? t("explorer.editedBadge") : t("explorer.replacedBadge")}
                         </span>
                         <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
                           <span style={{ fontWeight: 500, fontSize: 12 }}>{ch.entry_path}</span>
                           <span className="mono truncate" style={{ fontSize: 11, color: "var(--subtle)" }}>
-                            {ch.archive_rel_path} · {formatBytes(ch.new_size)}
+                            {ch.archive_rel_path} · {formatBytes(ch.new_size, locale)}
                           </span>
                         </div>
                       </div>
@@ -1172,7 +1397,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           )}
         </main>
 
-        {/* Right Inspector Pane */}
         {rightPaneOpen && (
           <InspectorPane
             entry={selectedEntry}
@@ -1201,6 +1425,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             onStageTextEdit={onStageTextEdit}
             onExportTextureDds={onExportTextureDds}
             onReplaceTexture={onReplaceTexture}
+            onPageTextures={onPageTextures}
             onReplaceAudioWav={onReplaceAudioWav}
             onReplaceRawBin={onReplaceRawBin}
             onActiveTextureIndexChange={onActiveTextureIndexChange}
@@ -1224,29 +1449,42 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       )}
 
       {exportOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Export staged changes as mod">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("explorer.exportModalTitle")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExportOpen(false);
+          }}
+        >
           <form className="modal-card" onSubmit={handleExportSubmit}>
             <div className="modal-header">
-              <strong>Export Staged Changes as mod.toml Package</strong>
-              <button type="button" className="btn-icon" onClick={() => setExportOpen(false)}>
+              <strong>{t("explorer.exportModalTitle")}</strong>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setExportOpen(false)}
+                aria-label={t("common.close")}
+              >
                 <X size={16} />
               </button>
             </div>
             <div className="modal-body">
               <div className="form-field">
-                <label className="form-label" htmlFor="exp-mod-name">Mod Name</label>
+                <label className="form-label" htmlFor="exp-mod-name">{t("explorer.modName")}</label>
                 <input id="exp-mod-name" className="text-input" value={modName} onChange={(e) => setModName(e.target.value)} required />
               </div>
               <div className="form-field">
-                <label className="form-label" htmlFor="exp-mod-ver">Version</label>
+                <label className="form-label" htmlFor="exp-mod-ver">{t("explorer.modVersion")}</label>
                 <input id="exp-mod-ver" className="text-input mono" value={modVersion} onChange={(e) => setModVersion(e.target.value)} />
               </div>
               <div className="form-field">
-                <label className="form-label" htmlFor="exp-mod-desc">Description</label>
-                <input id="exp-mod-desc" className="text-input" value={modDesc} onChange={(e) => setModDesc(e.target.value)} placeholder="Optional summary" />
+                <label className="form-label" htmlFor="exp-mod-desc">{t("explorer.modDescription")}</label>
+                <input id="exp-mod-desc" className="text-input" value={modDesc} onChange={(e) => setModDesc(e.target.value)} placeholder={t("explorer.modDescPlaceholder")} />
               </div>
               <div className="form-field">
-                <label className="form-label" htmlFor="exp-mod-dir">Output Folder</label>
+                <label className="form-label" htmlFor="exp-mod-dir">{t("explorer.outputFolder")}</label>
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     id="exp-mod-dir"
@@ -1260,7 +1498,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={async () => {
-                      const chosen = await pickFolderDialog("Choose Mod Export Folder", modOutDir);
+                      const chosen = await pickFolderDialog(t("explorer.outputFolder"), modOutDir);
                       if (chosen) setModOutDir(chosen);
                     }}
                   >
@@ -1270,11 +1508,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
                 <input type="checkbox" checked={autoInstall} onChange={(e) => setAutoInstall(e.target.checked)} />
-                Install directly into Mod Manager after export
+                {t("explorer.autoInstallMod")}
               </label>
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn btn-secondary" onClick={() => setExportOpen(false)}>{t("settings.cancel")}</button>
+              <button type="button" className="btn btn-secondary" onClick={() => setExportOpen(false)}>
+                {t("settings.cancel")}
+              </button>
               <button type="submit" className="btn btn-primary" disabled={exportBusy || !modName.trim()}>
                 <PackagePlus size={13} /> {t("explorer.exportModPackage")}
               </button>
