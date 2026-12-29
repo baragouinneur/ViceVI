@@ -541,6 +541,103 @@ impl IndexDb {
         tx.commit()?;
         Ok(removed)
     }
+
+    /// Return `(unresolved_name64_set, unresolved_joaat_set)` for local string harvesting.
+    pub fn unresolved_hash_sets(
+        &self,
+    ) -> IndexResult<(
+        std::collections::HashSet<u64>,
+        std::collections::HashSet<u32>,
+    )> {
+        let mut h64_set = std::collections::HashSet::new();
+        let mut j_set = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT name64_hex, joaat_hex FROM entries WHERE name_source = 'unresolved'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (n64_hex, j_hex) = row?;
+            if let Ok(v) = u64::from_str_radix(
+                n64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            ) {
+                h64_set.insert(v);
+            }
+            if let Some(jh) = j_hex {
+                if let Ok(v) =
+                    u32::from_str_radix(jh.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                {
+                    j_set.insert(v);
+                }
+            }
+        }
+        Ok((h64_set, j_set))
+    }
+
+    /// List decoded-size-bounded text/metadata archive entries suitable for local string harvesting.
+    pub fn list_harvestable_entries(
+        &self,
+        max_decoded_size: u64,
+    ) -> IndexResult<Vec<HarvestableEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.virtual_path, a.disk_path, e.name64_hex, e.type_id, e.asset_kind, e.decoded_size
+             FROM entries e
+             JOIN archives a ON a.id = e.archive_id
+             WHERE a.status = 'ok'
+               AND e.asset_kind IN ('xml_text', 'metadata_psin', 'metadata_rbf0', 'text_table')
+               AND e.decoded_size > 0
+               AND e.decoded_size <= ?1
+             ORDER BY a.virtual_path, e.entry_index",
+        )?;
+        let max_i64 = i64::try_from(max_decoded_size).unwrap_or(i64::MAX);
+        let mapped = stmt.query_map(params![max_i64], |r| {
+            let arch_vpath: String = r.get(0)?;
+            let disk_path: String = r.get(1)?;
+            let n64_hex: String = r.get(2)?;
+            let type_id: i64 = r.get(3)?;
+            let asset_kind: String = r.get(4)?;
+            let decoded_size: i64 = r.get(5)?;
+            Ok((
+                arch_vpath,
+                disk_path,
+                n64_hex,
+                type_id,
+                asset_kind,
+                decoded_size,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped {
+            let (arch_vpath, disk_path, n64_hex, type_id, asset_kind, decoded_size) = row?;
+            let Ok(h64) = u64::from_str_radix(
+                n64_hex.trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            ) else {
+                continue;
+            };
+            out.push(HarvestableEntry {
+                archive_virtual_path: arch_vpath,
+                disk_path,
+                name64: h64,
+                type_id: type_id.clamp(0, 255) as u8,
+                asset_kind,
+                decoded_size: decoded_size.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestableEntry {
+    pub archive_virtual_path: String,
+    pub disk_path: String,
+    pub name64: u64,
+    pub type_id: u8,
+    pub asset_kind: String,
+    pub decoded_size: u64,
 }
 
 pub(crate) fn map_entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {

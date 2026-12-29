@@ -5,6 +5,7 @@ pub mod audio;
 pub mod metadata;
 pub mod model;
 pub mod raw;
+pub mod research;
 pub mod texture;
 
 use serde::{Deserialize, Serialize};

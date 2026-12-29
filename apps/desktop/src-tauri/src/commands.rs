@@ -9,6 +9,7 @@ use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::{rbf0_to_xml, xml_to_rbf0};
 use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
 use vicevi_assets::raw::inspect_raw;
+use vicevi_assets::research::{inspect_research, ResearchReport};
 use vicevi_assets::texture::codec::{
     decode_png_rgba, dxgi_format_name, encode_png_rgba, resize_rgba_bilinear,
 };
@@ -21,16 +22,20 @@ use vicevi_assets::{
 use vicevi_crypto::{PlatformKind, PlatformProfile};
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
-    auto_detect_installations, run_index, search_entries as run_search, ArchiveRow,
-    DetectedInstallation, EntryListPage, EntryRow, EntrySortField, IndexConfig, IndexDb,
-    IndexHandle, IndexProgress, ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery,
-    SearchResultPage, SortDir,
+    auto_detect_installations, run_harvest, run_index, search_entries as run_search, ArchiveRow,
+    DetectedInstallation, EntryListPage, EntryRow, EntrySortField, HarvestConfig, HarvestHandle,
+    HarvestProgress, HarvestProgressSink, IndexConfig, IndexDb, IndexHandle, IndexProgress,
+    ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery, SearchResultPage, SortDir,
 };
 use vicevi_mods::{
-    ChangeSetState, DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager,
-    ModManifest, ModMeta, ModPatch, PatchOp, StagedChange,
+    apply_patch, parse_archive_chain, sha256_hex, ApplyPresetResult, ChangeSetState, DeployOptions,
+    DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager, ModManifest, ModMeta,
+    ModPatch, ModPreset, PatchOp, PresetStore, StagedChange,
 };
-use vicevi_rpf9::{check_edits, name64, verify_archive, Archive, VerifyReport};
+use vicevi_rpf9::{
+    check_edits, name64, verify_archive, Archive, RawColumnSample, SectionBChunkSummary,
+    VerifyReport,
+};
 
 const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
 const SANDBOX_MARKER_FILE: &str = ".vicevi-sandbox";
@@ -1563,7 +1568,7 @@ pub fn check_deploy(
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
-    mgr.check_deploy(&prof.game_dir, keys.as_ref())
+    mgr.check_deploy_with_depth(&prof.game_dir, keys.as_ref(), prof.max_nested_depth)
         .map_err(|e| e.to_string())
 }
 
@@ -1573,15 +1578,22 @@ pub fn deploy_mods(
     profile_id: String,
     target_dir: String,
     confirm_original_mutation: bool,
+    reencrypt_ctr: Option<bool>,
+    reencrypt_toc: Option<bool>,
 ) -> Result<DeployReceipt, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
-    mgr.deploy(
+    mgr.deploy_with_options(
         &prof.game_dir,
         &PathBuf::from(target_dir),
         keys.as_ref(),
-        confirm_original_mutation,
+        &DeployOptions {
+            confirm_original_mutation,
+            reencrypt_ctr: reencrypt_ctr.unwrap_or(false),
+            reencrypt_toc: reencrypt_toc.unwrap_or(false),
+            max_nested_depth: prof.max_nested_depth,
+        },
     )
     .map_err(|e| e.to_string())
 }
@@ -1608,6 +1620,14 @@ pub struct ExportedAudioStream {
     pub ext: String,
     pub mime: String,
     pub data_base64: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportModResult {
+    pub out_dir: String,
+    pub total_patches: usize,
+    pub structural_patches: usize,
+    pub binary_patches: usize,
 }
 
 #[tauri::command]
@@ -1660,6 +1680,7 @@ pub fn revert_all_staged_changes(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn export_staged_as_mod(
     state: State<'_, AppState>,
     profile_id: String,
@@ -1668,17 +1689,30 @@ pub fn export_staged_as_mod(
     description: String,
     out_dir: String,
     install_into_manager: bool,
-) -> Result<String, String> {
+    prefer_structural: Option<bool>,
+) -> Result<ExportModResult, String> {
     let (_, pdir, _) = state.profile(&profile_id)?;
     let ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
-    let exported = ws
-        .export_as_mod_package(&mod_name, &version, &description, &PathBuf::from(&out_dir))
+    let stats = ws
+        .export_as_mod_package_with_options(
+            &mod_name,
+            &version,
+            &description,
+            &PathBuf::from(&out_dir),
+            prefer_structural.unwrap_or(true),
+        )
         .map_err(|e| e.to_string())?;
     if install_into_manager {
         let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
-        mgr.install_folder(&exported).map_err(|e| e.to_string())?;
+        mgr.install_folder(&stats.out_dir)
+            .map_err(|e| e.to_string())?;
     }
-    Ok(exported.display().to_string())
+    Ok(ExportModResult {
+        out_dir: stats.out_dir.display().to_string(),
+        total_patches: stats.total_patches,
+        structural_patches: stats.structural_patches,
+        binary_patches: stats.binary_patches,
+    })
 }
 
 #[tauri::command]
@@ -3607,7 +3641,9 @@ pub struct ArchiveHeaderInfo {
     pub types_present: Vec<u8>,
     pub columns: Vec<ArchiveColumnInfo>,
     pub unknown_columns_hex: Vec<String>,
+    pub unknown_columns_detail: Vec<RawColumnSample>,
     pub section_b_chunk_ids: Vec<u16>,
+    pub section_b_chunks: Vec<SectionBChunkSummary>,
     pub unpreserved_section_b_chunks: Vec<u16>,
     pub signature_status: String,
     pub can_rebuild_safely: bool,
@@ -3691,7 +3727,9 @@ fn build_archive_header_info(
         types_present: archive.toc.types_present.clone(),
         columns,
         unknown_columns_hex,
+        unknown_columns_detail: archive.toc.unknown_column_samples.clone(),
         section_b_chunk_ids: archive.toc.section_b_chunk_ids.clone(),
+        section_b_chunks: archive.toc.section_b_summaries.clone(),
         unpreserved_section_b_chunks: archive.toc.unpreserved_section_b_chunks.clone(),
         signature_status: report.signature_status,
         can_rebuild_safely: plan.can_rebuild,
@@ -3846,6 +3884,447 @@ pub fn open_release_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("Failed to open browser: {e}"))?;
     }
     Ok(())
+}
+
+const MAX_PATCH_PREVIEW_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PatchPreviewResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub base_sha256: String,
+    pub patched_sha256: Option<String>,
+    pub before_text: String,
+    pub after_text: String,
+    pub byte_delta: i64,
+}
+
+struct TauriHarvestSink {
+    app: AppHandle,
+    profile_id: String,
+}
+
+impl HarvestProgressSink for TauriHarvestSink {
+    fn on_progress(&self, progress: &HarvestProgress) {
+        let _ = self.app.emit(
+            "harvest-progress",
+            serde_json::json!({
+                "profile_id": self.profile_id,
+                "progress": progress,
+            }),
+        );
+    }
+}
+
+fn open_archive_any_sep(
+    game_dir: &std::path::Path,
+    archive_virtual_path: &str,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    max_nested_depth: usize,
+) -> Result<Archive, String> {
+    let trimmed = archive_virtual_path.trim();
+    if trimmed.contains("::") {
+        let chain = parse_archive_chain(trimmed, max_nested_depth).map_err(|e| e.to_string())?;
+        let root_segs = safe_virtual_rel_path(&chain[0])?;
+        let mut root_path = game_dir.to_path_buf();
+        for seg in root_segs {
+            root_path.push(seg);
+        }
+        let contained = ensure_within_dir(game_dir, &root_path)?;
+        let mut arch = Archive::open_file(&contained, keys).map_err(|e| e.to_string())?;
+        for seg in &chain[1..] {
+            let h_full = if let Some(hx) = seg.strip_prefix("0x").or_else(|| seg.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hx, 16).unwrap_or_else(|_| name64(seg))
+            } else {
+                name64(seg)
+            };
+            let stem = seg
+                .strip_suffix(".rpf")
+                .or_else(|| seg.strip_suffix(".RPF"))
+                .unwrap_or(seg);
+            let h_stem = name64(stem);
+            let base = seg.rsplit_once('/').map(|(_, b)| b).unwrap_or(seg);
+            let h_base = name64(base);
+            let h_base_stem = name64(
+                base.strip_suffix(".rpf")
+                    .or_else(|| base.strip_suffix(".RPF"))
+                    .unwrap_or(base),
+            );
+            let entry = arch
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.is_nested_rpf()
+                        && (e.name64 == h_full
+                            || e.name64 == h_stem
+                            || e.name64 == h_base
+                            || e.name64 == h_base_stem)
+                })
+                .cloned()
+                .ok_or_else(|| format!("nested segment '{seg}' not found"))?;
+            arch = arch.open_nested(&entry, keys).map_err(|e| e.to_string())?;
+        }
+        Ok(arch)
+    } else {
+        open_nested_chain(game_dir, trimmed, keys)
+    }
+}
+
+fn preview_text_snippet(bytes: &[u8]) -> String {
+    let slice = &bytes[..bytes.len().min(MAX_PATCH_PREVIEW_BYTES)];
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_string(),
+        Err(_) => format!(
+            "[binary payload: {} bytes]\n{}",
+            bytes.len(),
+            slice
+                .iter()
+                .take(128)
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    }
+}
+
+fn preview_mod_patch_helper(
+    archive: &Archive,
+    patch: &ModPatch,
+    package_root: Option<&std::path::Path>,
+    keys: &dyn vicevi_crypto::KeyProvider,
+) -> Result<PatchPreviewResult, String> {
+    let trimmed = patch.path.trim();
+    let h64 = if let Some(hx) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hx, 16).unwrap_or_else(|_| name64(trimmed))
+    } else {
+        name64(trimmed)
+    };
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && patch.type_id.is_none_or(|t| e.location.type_id == t))
+        .ok_or_else(|| {
+            format!(
+                "entry '{}' (0x{h64:016x}) not found in '{}'",
+                patch.path, archive.path_label
+            )
+        })?;
+    let original = archive.read_entry(entry, keys).map_err(|e| e.to_string())?;
+    let base_sha256 = sha256_hex(&original);
+    let before_text = preview_text_snippet(&original);
+    match apply_patch(&original, patch, package_root) {
+        Ok(patched) => {
+            let patched_sha256 = sha256_hex(&patched);
+            let after_text = preview_text_snippet(&patched);
+            let byte_delta = patched.len() as i64 - original.len() as i64;
+            Ok(PatchPreviewResult {
+                ok: true,
+                error: None,
+                base_sha256,
+                patched_sha256: Some(patched_sha256),
+                before_text,
+                after_text,
+                byte_delta,
+            })
+        }
+        Err(e) => Ok(PatchPreviewResult {
+            ok: false,
+            error: Some(e.to_string()),
+            base_sha256,
+            patched_sha256: None,
+            before_text,
+            after_text: String::new(),
+            byte_delta: 0,
+        }),
+    }
+}
+
+fn inspect_entry_research_helper(
+    archive: &Archive,
+    entry_name64_hex: &str,
+    type_id: u8,
+    asset_kind: &str,
+    keys: &dyn vicevi_crypto::KeyProvider,
+) -> Result<ResearchReport, String> {
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .ok_or_else(|| format!("entry {entry_name64_hex} (type {type_id}) not found"))?;
+    let data = archive.read_entry(entry, keys).map_err(|e| e.to_string())?;
+    let virtual_size = if entry.is_resource {
+        entry
+            .location
+            .virtual_word
+            .map(|w| (w & 0x7FFF_FFF0) as usize)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(inspect_research(asset_kind, &data, virtual_size))
+}
+
+#[tauri::command]
+pub fn start_harvest(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    scan_exe: bool,
+    scan_archives: bool,
+) -> Result<HarvestProgress, String> {
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let names_path = pdir.join("names.json");
+    let names_arc = state.names_for(&prof, &names_path);
+
+    let handle = HarvestHandle::new();
+    let initial = HarvestProgress {
+        phase: "starting".into(),
+        ..Default::default()
+    };
+    handle.update(initial.clone());
+    if let Ok(mut guard) = state.harvest_handles.lock() {
+        if let Some(prev) = guard.get(&prof.id) {
+            prev.cancel();
+        }
+        guard.insert(prof.id.clone(), handle.clone());
+    }
+
+    let pid = prof.id.clone();
+    let sink = TauriHarvestSink {
+        app,
+        profile_id: pid,
+    };
+    let config = HarvestConfig {
+        scan_exe,
+        scan_archives,
+        ..Default::default()
+    };
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(), String> {
+            let mut db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+            let mut names = names_arc
+                .lock()
+                .map_err(|_| "names lock poisoned".to_string())?;
+            run_harvest(
+                &prof,
+                &mut db,
+                &mut names,
+                keys.as_ref(),
+                &config,
+                &handle,
+                &sink,
+            )
+            .map_err(|e| e.to_string())?;
+            names.save_json(&names_path).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            let mut snap = handle.snapshot();
+            snap.phase = "error".into();
+            snap.finished = true;
+            snap.error = Some(err);
+            handle.update(snap.clone());
+            sink.on_progress(&snap);
+        }
+    });
+    Ok(initial)
+}
+
+#[tauri::command]
+pub fn cancel_harvest(state: State<'_, AppState>, profile_id: String) -> Result<bool, String> {
+    let guard = state
+        .harvest_handles
+        .lock()
+        .map_err(|_| "harvest lock poisoned")?;
+    if let Some(h) = guard.get(&profile_id) {
+        h.cancel();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub fn export_harvested_dictionary(
+    state: State<'_, AppState>,
+    profile_id: String,
+    dest_path: String,
+    as_tsv: bool,
+) -> Result<usize, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let names_path = pdir.join("names.json");
+    let names_arc = state.names_for(&prof, &names_path);
+    let names = names_arc.lock().map_err(|_| "names lock poisoned")?;
+    names
+        .export_harvested_dictionary(&PathBuf::from(dest_path), as_tsv)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_mod_presets(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<ModPreset>, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    Ok(store.list().to_vec())
+}
+
+#[tauri::command]
+pub fn save_mod_preset(
+    state: State<'_, AppState>,
+    profile_id: String,
+    preset_id: Option<String>,
+    name: String,
+    description: String,
+) -> Result<ModPreset, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    let mut store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    store
+        .save_preset(preset_id.as_deref(), &name, &description, mgr.list_mods())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn apply_mod_preset(
+    state: State<'_, AppState>,
+    profile_id: String,
+    preset_id: String,
+) -> Result<ApplyPresetResult, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    store
+        .apply_preset(&preset_id, &mut mgr)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_mod_preset(
+    state: State<'_, AppState>,
+    profile_id: String,
+    preset_id: String,
+) -> Result<bool, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    store.delete_preset(&preset_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_mod_preset(
+    state: State<'_, AppState>,
+    profile_id: String,
+    preset_id: String,
+) -> Result<String, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    store
+        .export_preset_json(&preset_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_mod_preset(
+    state: State<'_, AppState>,
+    profile_id: String,
+    json_content: String,
+) -> Result<ModPreset, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut store = PresetStore::open(&pdir).map_err(|e| e.to_string())?;
+    store
+        .import_preset_json(&json_content)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn read_mod_manifest(
+    state: State<'_, AppState>,
+    profile_id: String,
+    mod_id: String,
+) -> Result<ModManifest, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.read_manifest(&mod_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_mod_manifest(
+    state: State<'_, AppState>,
+    profile_id: String,
+    mod_id: Option<String>,
+    manifest: ModManifest,
+) -> Result<InstalledMod, String> {
+    let (_, pdir, _) = state.profile(&profile_id)?;
+    let mut mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+    mgr.save_manifest(mod_id.as_deref(), &manifest)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn preview_mod_patch(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    patch: ModPatch,
+    mod_id: Option<String>,
+) -> Result<PatchPreviewResult, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let package_root = if let Some(mid) = mod_id.filter(|s| !s.trim().is_empty()) {
+        let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
+        mgr.list_mods()
+            .iter()
+            .find(|m| m.id == mid)
+            .map(|m| m.package_dir.clone())
+    } else {
+        None
+    };
+    let archive = open_archive_any_sep(
+        &prof.game_dir,
+        &archive_virtual_path,
+        keys.as_ref(),
+        prof.max_nested_depth,
+    )?;
+    preview_mod_patch_helper(&archive, &patch, package_root.as_deref(), keys.as_ref())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_entry_research(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    asset_kind: String,
+) -> Result<ResearchReport, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let archive = open_archive_any_sep(
+        &prof.game_dir,
+        &archive_virtual_path,
+        keys.as_ref(),
+        prof.max_nested_depth,
+    )?;
+    inspect_entry_research_helper(
+        &archive,
+        &entry_name64_hex,
+        type_id,
+        &asset_kind,
+        keys.as_ref(),
+    )
 }
 
 #[cfg(test)]
@@ -4377,5 +4856,52 @@ not_a_hash  ViceVI_bad.exe
         assert!(info.columns.iter().any(|c| c.name == "name64" && c.known));
         assert!(info.can_rebuild_safely);
         assert!(info.rebuild_refusals.is_empty());
+        assert!(!info.section_b_chunks.is_empty());
+    }
+
+    #[test]
+    fn v045_research_and_patch_preview_helpers_work_on_synthetic_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        generate_synthetic_game_dir(tmp.path()).unwrap();
+        let mat =
+            vicevi_crypto::scan_pe64_key_material(&tmp.path().join("game_scarlett_master.exe"))
+                .unwrap();
+        let keys = vicevi_crypto::MemoryKeyProvider::from_discovered("synthetic-test", mat);
+        let archive = Archive::open_file(&tmp.path().join("common.rpf"), &keys).unwrap();
+        let entry = archive
+            .find_entry_by_name64(name64("data/version.txt"))
+            .unwrap();
+        let orig = archive.read_entry(entry, &keys).unwrap();
+        let orig_str = String::from_utf8_lossy(&orig).to_string();
+
+        // Read-only Research report
+        let report = inspect_entry_research_helper(
+            &archive,
+            &format!("0x{:016x}", entry.name64),
+            entry.location.type_id,
+            "xml_text",
+            &keys,
+        )
+        .unwrap();
+        assert!(report.read_only);
+        assert_eq!(report.byte_len, orig.len());
+
+        // Live patch preview (valid text replace)
+        let first_word = orig_str.split_whitespace().next().unwrap_or("1");
+        let patch = ModPatch {
+            archive: Some("common.rpf".into()),
+            path: "data/version.txt".into(),
+            type_id: Some(entry.location.type_id),
+            base_sha256: Some(sha256_hex(&orig)),
+            file: None,
+            op: vec![PatchOp::Text {
+                find: first_word.to_string(),
+                replace: "VICEVI_TEST".into(),
+                count: orig_str.matches(first_word).count(),
+            }],
+        };
+        let preview = preview_mod_patch_helper(&archive, &patch, None, &keys).unwrap();
+        assert!(preview.ok, "preview failed: {:?}", preview.error);
+        assert!(preview.after_text.contains("VICEVI_TEST"));
     }
 }

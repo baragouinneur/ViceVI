@@ -36,7 +36,10 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
   - **3D Drawables (`.zdr` / `.zdd`):** Interactive Three.js WebGL orbit viewport (wireframe + AABB) and glTF 2.0 (`.glb`) export.
   - **Audio (`AWC` / `ADAT`):** 200-bin peak waveform scrubber, WAV/Opus stream export, and WAV stream replacement.
   - **Metadata & Text (`PSIN`, `RBF0`, XML, JSON, `0DRP` GXT):** Syntax-highlighted editor, structured text table inspector, and read-only hex + Shannon entropy fallback for unverified binaries.
-- **Mod Manager & Pre-Flight:** Load-order management, ZIP/folder install, structural conflict auto-merge diagnostics, atomic deployment receipts, and rollback.
+- **Mod Manager & Pre-Flight:** Visual `mod.toml` creator/editor with live patch diff preview, named load-order presets (`mods/presets.json` with JSON import/export and missing-mod warnings), HTML5 drag-and-drop reordering, structural conflict auto-merge diagnostics, opt-in CTR/TOC re-encryption deploy flags, atomic deployment receipts, and rollback.
+- **Retail `RPF9` Repack Engine (`v0.4.5`):** Preserves `COL_GROUP_TAG`, known inline/array columns, and Section B chunks (`3`, `4`, `11`) verbatim with locked entry order; keeps untouched AES-256-CTR entries bit-exact while edited entries default to cleartext (opt-in `reencrypt_ctr` / `reencrypt_toc`); supports recursive bottom-up nested `.rpf` repacking (`a.rpf::b.rpf`) up to `max_nested_depth`.
+- **Local String Harvester & Structural Auto-Diff (`v0.4.5`):** Streamed PE64 + archive harvester (text, XML, `PSIN`, `RBF0`, `GXT`) with progress/cancel and TXT/TSV dictionary export (`Tools → Harvest Local Names…` or `vicevi harvest`); round-trip verified structural auto-diff export for GXT, JSON, and UTF-8 XML edits.
+- **Read-Only Research / Experimental Mode (`v0.4.5`):** Opt-in Settings toggle (**OFF by default**) revealing a clickable amber `Research (RO)` status badge, read-only inspector dissectors (`PSIN`, `BK2`, `SGD5`, `zscript`, `AWC` `0x02`/`0x05`, `.zdr`/`.zdd` LODs & shader group, generic binary fallback), and Section B/unknown TOC column hex samples. Never writes or repacks unverified formats.
 
 ---
 
@@ -66,7 +69,7 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
 | [`crates/vicevi-index`](crates/vicevi-index)       | Multi-profile management, moved-folder relinking, persistent SQLite WAL + FTS5 indexer with pause/resume/cancel, whitelisted SQL sorting, and fuzzy search                        |
 | [`crates/vicevi-mods`](crates/vicevi-mods)         | Edit Mode `ChangeSet` sandbox (`mods/workspace/`), `mod.toml` v2 packaging, SHA-256 structural patching, conflict detection, pre-flight check, atomic deploy & rollback           |
 | [`crates/vicevi-fixtures`](crates/vicevi-fixtures) | Zero-copyright synthetic GTA VI directory generator (PE64 exe, signed+encrypted RPF9s, textures, PSIN, GXT, RBF0, drawable, AWC)                                                  |
-| [`crates/vicevi-cli`](crates/vicevi-cli)           | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`)                                                          |
+| [`crates/vicevi-cli`](crates/vicevi-cli)           | Standalone CLI (`fixtures`, `detect`, `profile`, `index`, `harvest`, `ls`, `search`, `info`, `verify`, `extract`, `convert`, `mod`)                                               |
 | [`apps/desktop`](apps/desktop)                     | Tauri 2 Rust IPC backend + React/TypeScript desktop studio (see [DESIGN.md](DESIGN.md))                                                                                           |
 
 ---

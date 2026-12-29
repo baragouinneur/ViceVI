@@ -11,6 +11,7 @@ interface ArchiveInspectModalProps {
   profileId: string;
   archiveVirtualPath: string;
   initialTab?: ArchiveInspectTab;
+  researchMode?: boolean;
   onClose: () => void;
 }
 
@@ -18,6 +19,7 @@ export const ArchiveInspectModal: React.FC<ArchiveInspectModalProps> = ({
   profileId,
   archiveVirtualPath,
   initialTab = "integrity",
+  researchMode = false,
   onClose,
 }) => {
   const { t, locale } = useI18n();
@@ -351,6 +353,64 @@ export const ArchiveInspectModal: React.FC<ArchiveInspectModalProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {info.section_b_chunks && info.section_b_chunks.length > 0 && (
+                <>
+                  <span className="sidebar-section-header" style={{ padding: 0 }}>
+                    {t("archInspect.sectionBTable")}
+                  </span>
+                  <div className="kv-card" style={{ maxHeight: 180, overflowY: "auto" }}>
+                    <table className="entry-table" style={{ fontSize: 11 }}>
+                      <thead>
+                        <tr>
+                          <th>{t("archInspect.chunkId")}</th>
+                          <th className="right">{t("archInspect.chunkOffset")}</th>
+                          <th className="right">{t("archInspect.chunkSize")}</th>
+                          <th>{t("archInspect.chunkPreserved")}</th>
+                          <th>{t("archInspect.chunkSample")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {info.section_b_chunks.map((ch, i) => (
+                          <tr key={`${ch.id}-${ch.offset}-${i}`}>
+                            <td className="mono">{ch.id}</td>
+                            <td className="mono tabular right">0x{ch.offset.toString(16)}</td>
+                            <td className="mono tabular right">{ch.size} B</td>
+                            <td>
+                              <span className={`pill pill-mono ${ch.preserved ? "pill-green" : "pill-amber"}`}>
+                                {ch.preserved ? t("archInspect.yes") : t("archInspect.no")}
+                              </span>
+                            </td>
+                            <td className="mono truncate" style={{ maxWidth: 260, fontSize: 10 }}>
+                              {ch.hex_sample || "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+
+              {researchMode && info.unknown_columns_detail && info.unknown_columns_detail.length > 0 && (
+                <>
+                  <span className="sidebar-section-header" style={{ padding: 0, color: "#fbbf24" }}>
+                    {t("archInspect.unknownColSamples")}
+                  </span>
+                  <div className="kv-card" style={{ display: "flex", flexDirection: "column", gap: 6, padding: 10 }}>
+                    {info.unknown_columns_detail.map((uc, i) => (
+                      <div key={i} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span className="mono" style={{ fontSize: 11, color: "#fbbf24" }}>
+                          hash={uc.hash} · count={uc.value_count} · stride={uc.stride} · trailer={uc.is_trailer ? "1" : "0"}
+                        </span>
+                        <pre className="mono" style={{ margin: 0, fontSize: 10, padding: 6, background: "var(--bg)", borderRadius: 4, overflowX: "auto" }}>
+                          {uc.hex_sample || "—"}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </>
           ) : null}
         </div>

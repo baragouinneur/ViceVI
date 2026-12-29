@@ -37,7 +37,7 @@ describe("i18n translations parity and hygiene", () => {
     expect(emptyEn).toEqual([]);
     expect(emptyFr).toEqual([]);
 
-    const staleVersion = /\b0\.3\.\d+\b/;
+    const staleVersion = /\b0\.(?:3\.\d+|4\.0)\b/;
     for (const key of enKeys) {
       expect(translations.en[key as keyof typeof translations.en]).not.toMatch(staleVersion);
       expect(translations.fr[key as keyof typeof translations.fr]).not.toMatch(staleVersion);

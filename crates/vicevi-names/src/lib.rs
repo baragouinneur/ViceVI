@@ -364,6 +364,39 @@ impl NameRegistry {
         let data = fs::read(path)?;
         Ok(serde_json::from_slice(&data)?)
     }
+
+    /// Return all locally harvested entries sorted by stem, then hash.
+    pub fn harvested_entries(&self) -> Vec<(u64, String)> {
+        let mut out: Vec<(u64, String)> = self
+            .harvested_name64
+            .iter()
+            .map(|(h, s)| (*h, s.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// Export locally harvested names atomically as plain `.txt` (`stem`) or `.tsv` (`0xhash\tstem`).
+    pub fn export_harvested_dictionary(&self, path: &Path, as_tsv: bool) -> NameResult<usize> {
+        use std::io::Write;
+        let entries = self.harvested_entries();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        for (h, stem) in &entries {
+            if as_tsv {
+                writeln!(tmp, "0x{h:016x}\t{stem}")?;
+            } else {
+                writeln!(tmp, "{stem}")?;
+            }
+        }
+        tmp.flush()?;
+        tmp.persist(path).map_err(|e| NameError::Io(e.error))?;
+        Ok(entries.len())
+    }
 }
 
 /// Normalize a candidate name: lowercase ASCII, forward slashes, strip leading `./` or `/`.
@@ -496,5 +529,43 @@ mod tests {
         reg.set_custom_label(2, Some(shared_j), Some("label_b".into()));
         reg.set_custom_label(1, Some(shared_j), None);
         assert_eq!(reg.resolve_hash_only(shared_j), Some("label_b"));
+    }
+
+    #[test]
+    fn export_harvested_dictionary_roundtrip() {
+        let p = PlatformProfile::xbox_series();
+        let mut reg = NameRegistry::new();
+        reg.insert_harvested_name("vehicles/miami_gt");
+        reg.insert_harvested_name("audio/siren_loop");
+        assert_eq!(reg.harvested_entries().len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let txt_path = dir.path().join("harvested.txt");
+        let tsv_path = dir.path().join("harvested.tsv");
+        assert_eq!(
+            reg.export_harvested_dictionary(&txt_path, false).unwrap(),
+            2
+        );
+        assert_eq!(reg.export_harvested_dictionary(&tsv_path, true).unwrap(), 2);
+
+        let mut reg_txt = NameRegistry::new();
+        let s_txt = reg_txt.import_dictionary_file(&txt_path).unwrap();
+        assert_eq!(s_txt.entries_added, 2);
+        assert_eq!(s_txt.mismatched_hashes, 0);
+        assert!(
+            reg_txt
+                .resolve(name64("vehicles/miami_gt"), None, 0xFF, &p)
+                .is_resolved
+        );
+
+        let mut reg_tsv = NameRegistry::new();
+        let s_tsv = reg_tsv.import_dictionary_file(&tsv_path).unwrap();
+        assert_eq!(s_tsv.entries_added, 2);
+        assert_eq!(s_tsv.mismatched_hashes, 0);
+        assert!(
+            reg_tsv
+                .resolve(name64("audio/siren_loop"), None, 0xFF, &p)
+                .is_resolved
+        );
     }
 }

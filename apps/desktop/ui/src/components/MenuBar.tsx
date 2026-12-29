@@ -47,6 +47,7 @@ interface MenuBarProps {
   onImportHashDict?: () => void;
   onVerifyArchiveIntegrity?: () => void;
   onVerifyPreFlight?: () => void;
+  onOpenHarvester?: () => void;
   onOpenShortcuts: () => void;
   onCheckForUpdates: () => void;
   onOpenAbout: () => void;
@@ -80,6 +81,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onImportHashDict,
   onVerifyArchiveIntegrity,
   onVerifyPreFlight,
+  onOpenHarvester,
   onOpenShortcuts,
   onCheckForUpdates,
   onOpenAbout,
@@ -191,6 +193,11 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         label: t("menu.importHashDict"),
         disabled: !hasProfile,
         onClick: onImportHashDict ?? onOpenSettings,
+      },
+      {
+        label: t("menu.harvestNames"),
+        disabled: !hasProfile || !onOpenHarvester,
+        onClick: onOpenHarvester,
       },
       {
         label: t("menu.verifyArchiveIntegrity"),

@@ -176,6 +176,63 @@ pub struct ColumnDesc {
     pub extra: u32,
 }
 
+/// Raw decrypted bytes of a preserved Section B chunk (`3`, `4`, `11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedSectionBChunk {
+    pub id: u16,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Summary metadata for a Section B chunk surfaced in archive inspection & Research Mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionBChunkSummary {
+    pub id: u16,
+    pub offset: usize,
+    pub size: usize,
+    pub preserved: bool,
+    pub hex_sample: String,
+}
+
+/// Verbatim preserved fixed-stride inline TOC column from `KNOWN_EXTRA_INLINE_COLS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedInlineColumn {
+    pub hash: u64,
+    pub stride: u16,
+    pub is_trailer: bool,
+    pub extra: u32,
+    pub values: Vec<Vec<u8>>,
+    pub entry_indices: Vec<Option<u32>>,
+}
+
+/// Descriptor + raw element buffer for one slot of an out-of-line array TOC column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedArraySlot {
+    pub elem_size: u8,
+    pub meta_byte: u8,
+    pub raw_elements: Vec<u8>,
+}
+
+/// Verbatim preserved out-of-line array TOC column from `KNOWN_ARRAY_COLS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedArrayColumn {
+    pub hash: u64,
+    pub is_trailer: bool,
+    pub extra: u32,
+    pub slots: Vec<PreservedArraySlot>,
+    pub entry_indices: Vec<Option<u32>>,
+}
+
+/// Raw bounded sample of an unknown TOC column for Research Mode diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawColumnSample {
+    pub hash: u64,
+    pub value_count: u32,
+    pub stride: u16,
+    pub is_trailer: bool,
+    pub extra: u32,
+    pub hex_sample: String,
+}
+
 /// Complete parsed TOC plus snapshot slices required for RSA-2048 signature verification.
 #[derive(Debug, Clone)]
 pub struct ParsedToc {
@@ -184,7 +241,9 @@ pub struct ParsedToc {
     pub types_present: Vec<u8>,
     pub columns: Vec<ColumnDesc>,
     pub unknown_columns: Vec<u64>,
+    pub unknown_column_samples: Vec<RawColumnSample>,
     pub has_array_columns: bool,
+    pub has_unpreserved_array_columns: bool,
     pub has_extra_inline_columns: bool,
     pub has_joaat_column: bool,
     pub has_digest_column: bool,
@@ -192,6 +251,10 @@ pub struct ParsedToc {
     pub has_group_tag_column: bool,
     pub section_b_chunk_ids: Vec<u16>,
     pub unpreserved_section_b_chunks: Vec<u16>,
+    pub preserved_section_b_chunks: Vec<PreservedSectionBChunk>,
+    pub section_b_summaries: Vec<SectionBChunkSummary>,
+    pub preserved_inline_columns: Vec<PreservedInlineColumn>,
+    pub preserved_array_columns: Vec<PreservedArrayColumn>,
     pub chunk_key: Option<TocKeyChunk>,
     pub signature: Option<SignatureChunk>,
     /// Pre-decryption/partially-decrypted buffer matching what the game verifier hashes:
@@ -423,7 +486,13 @@ pub fn parse_toc(
         .filter(|id| {
             !matches!(
                 *id,
-                CHUNK_ID_TOC_KEY | CHUNK_ID_TRAILING_KEY | CHUNK_ID_SIGNATURE | CHUNK_ID_TYPES
+                CHUNK_ID_TOC_KEY
+                    | CHUNK_ID_LINKED
+                    | CHUNK_ID_TEX_HASHES
+                    | CHUNK_ID_TRAILING_KEY
+                    | CHUNK_ID_SIGNATURE
+                    | CHUNK_ID_TYPES
+                    | CHUNK_ID_MAP_KINDS
             )
         })
         .collect();
@@ -735,13 +804,203 @@ pub fn parse_toc(
         });
     }
 
+    // Capture Section B chunk byte spans (after stream-2 decryption).
+    let mut sorted_b_offsets: Vec<usize> = chunk_dir_entries.iter().map(|(_, o)| *o).collect();
+    sorted_b_offsets.sort_unstable();
+    sorted_b_offsets.dedup();
+    let mut preserved_section_b_chunks = Vec::new();
+    let mut section_b_summaries = Vec::with_capacity(chunk_dir_entries.len());
+    for &(id, b_abs) in &chunk_dir_entries {
+        let end = sorted_b_offsets
+            .iter()
+            .copied()
+            .find(|&o| o > b_abs)
+            .unwrap_or(layout.sec_b_end)
+            .min(layout.sec_b_end);
+        let raw = work.get(b_abs..end).unwrap_or(&[]);
+        let preserved = matches!(
+            id,
+            CHUNK_ID_TOC_KEY
+                | CHUNK_ID_LINKED
+                | CHUNK_ID_TEX_HASHES
+                | CHUNK_ID_SIGNATURE
+                | CHUNK_ID_TYPES
+                | CHUNK_ID_MAP_KINDS
+        );
+        if matches!(
+            id,
+            CHUNK_ID_LINKED | CHUNK_ID_TEX_HASHES | CHUNK_ID_MAP_KINDS
+        ) {
+            preserved_section_b_chunks.push(PreservedSectionBChunk {
+                id,
+                raw_bytes: raw.to_vec(),
+            });
+        }
+        section_b_summaries.push(SectionBChunkSummary {
+            id,
+            offset: b_abs,
+            size: raw.len(),
+            preserved,
+            hex_sample: to_hex_sample(raw, 64),
+        });
+    }
+
+    // Capture preserved extra inline columns, out-of-line array columns, and unknown column samples.
+    let mut preserved_inline_columns = Vec::new();
+    let mut preserved_array_columns = Vec::new();
+    let mut unknown_column_samples = Vec::new();
+    let mut has_unpreserved_array_columns = false;
+
+    for (c_idx, col) in columns.iter().enumerate() {
+        let is_trailer_sec = c_idx >= main_cols;
+        let (idx_base, row_stride, data_base, section_limit) = if !is_trailer_sec {
+            (
+                layout.sec_d_start,
+                main_cols * idx_w as usize,
+                layout.sec_e_start,
+                layout.toc_end,
+            )
+        } else {
+            let t_cols = col_count - main_cols;
+            (
+                layout.trailer_idx_start,
+                t_cols * idx_w as usize,
+                layout.trailer_data_start,
+                layout.front_size,
+            )
+        };
+        let col_slot = if !is_trailer_sec {
+            c_idx
+        } else {
+            c_idx - main_cols
+        };
+        let mut entry_indices = Vec::with_capacity(entry_count.min(200_000));
+        for e_idx in 0..entry_count {
+            let idx_off = idx_base + e_idx * row_stride + col_slot * idx_w as usize;
+            entry_indices.push(read_index(&work, idx_off, idx_w)?.map(|v| v as u32));
+        }
+
+        if KNOWN_EXTRA_INLINE_COLS.contains(&col.hash) {
+            let mut values = Vec::with_capacity((col.value_count as usize).min(200_000));
+            let stride = col.stride as usize;
+            let mut valid = true;
+            for vi in 0..col.value_count as usize {
+                let off_opt = data_base
+                    .checked_add(col.data_offset as usize)
+                    .and_then(|v| v.checked_add(vi.checked_mul(stride)?));
+                let Some(val_off) = off_opt else {
+                    valid = false;
+                    break;
+                };
+                let Some(val_end) = val_off.checked_add(stride) else {
+                    valid = false;
+                    break;
+                };
+                if val_end > section_limit {
+                    valid = false;
+                    break;
+                }
+                values.push(work[val_off..val_end].to_vec());
+            }
+            if valid {
+                preserved_inline_columns.push(PreservedInlineColumn {
+                    hash: col.hash,
+                    stride: col.stride,
+                    is_trailer: is_trailer_sec,
+                    extra: col.extra,
+                    values,
+                    entry_indices,
+                });
+            } else {
+                has_unpreserved_array_columns = true;
+            }
+        } else if KNOWN_ARRAY_COLS.contains(&col.hash) {
+            if col.stride != 8 {
+                has_unpreserved_array_columns = true;
+                continue;
+            }
+            let mut slots = Vec::with_capacity((col.value_count as usize).min(200_000));
+            let mut valid = true;
+            for vi in 0..col.value_count as usize {
+                let off_opt = data_base
+                    .checked_add(col.data_offset as usize)
+                    .and_then(|v| v.checked_add(vi.checked_mul(8)?));
+                let Some(slot_off) = off_opt else {
+                    valid = false;
+                    break;
+                };
+                if slot_off.saturating_add(8) > section_limit {
+                    valid = false;
+                    break;
+                }
+                let rel = rd32(&work, slot_off)? as usize;
+                let cnt = rd16(&work, slot_off + 4)? as usize;
+                let elem_size = work[slot_off + 6];
+                let meta_byte = work[slot_off + 7];
+                let raw_elements = if cnt == 0 || elem_size == 0 {
+                    Vec::new()
+                } else {
+                    let Some(table_off) = slot_off.checked_add(rel) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(byte_len) = cnt.checked_mul(elem_size as usize) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(table_end) = table_off.checked_add(byte_len) else {
+                        valid = false;
+                        break;
+                    };
+                    if table_end > section_limit {
+                        valid = false;
+                        break;
+                    }
+                    work[table_off..table_end].to_vec()
+                };
+                slots.push(PreservedArraySlot {
+                    elem_size,
+                    meta_byte,
+                    raw_elements,
+                });
+            }
+            if valid {
+                preserved_array_columns.push(PreservedArrayColumn {
+                    hash: col.hash,
+                    is_trailer: is_trailer_sec,
+                    extra: col.extra,
+                    slots,
+                    entry_indices,
+                });
+            } else {
+                has_unpreserved_array_columns = true;
+            }
+        } else if !is_known_column(col.hash) {
+            let start = data_base
+                .saturating_add(col.data_offset as usize)
+                .min(section_limit);
+            let total_bytes = (col.value_count as usize).saturating_mul(col.stride as usize);
+            let end = start.saturating_add(total_bytes).min(section_limit);
+            unknown_column_samples.push(RawColumnSample {
+                hash: col.hash,
+                value_count: col.value_count,
+                stride: col.stride,
+                is_trailer: is_trailer_sec,
+                extra: col.extra,
+                hex_sample: to_hex_sample(&work[start..end], 64),
+            });
+        }
+    }
+
     Ok(ParsedToc {
         header: header.clone(),
         entries,
         types_present,
         columns,
         unknown_columns,
+        unknown_column_samples,
         has_array_columns,
+        has_unpreserved_array_columns,
         has_extra_inline_columns,
         has_joaat_column,
         has_digest_column,
@@ -749,9 +1008,22 @@ pub fn parse_toc(
         has_group_tag_column,
         section_b_chunk_ids,
         unpreserved_section_b_chunks,
+        preserved_section_b_chunks,
+        section_b_summaries,
+        preserved_inline_columns,
+        preserved_array_columns,
         chunk_key,
         signature,
         sig_check_buf,
         chunk_table_format_default,
     })
+}
+
+fn to_hex_sample(bytes: &[u8], max_bytes: usize) -> String {
+    bytes
+        .iter()
+        .take(max_bytes)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

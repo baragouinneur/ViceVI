@@ -87,6 +87,9 @@ interface SettingsModalProps {
   onApplyPendingUpdate: () => Promise<void>;
   droppedDictPath?: string | null;
   initialFocus?: "dict" | "updates" | null;
+  researchMode?: boolean;
+  onToggleResearchMode?: (enabled: boolean) => void;
+  onOpenHarvester?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -115,6 +118,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onApplyPendingUpdate,
   droppedDictPath,
   initialFocus = null,
+  researchMode = false,
+  onToggleResearchMode,
+  onOpenHarvester,
 }) => {
   const { t, locale, preference, setPreference } = useI18n();
   const [addingProfile, setAddingProfile] = useState(false);
@@ -817,6 +823,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {dictStats.lines_read} {t("settings.dictLinesRead")} · +{dictStats.entries_added} {t("settings.dictAdded")} · {dictStats.entries_updated ?? 0} {t("settings.dictUpdated")} · {dictStats.mismatched_hashes} {t("settings.dictMismatches")}
                 </span>
               )}
+              {onOpenHarvester && (
+                <div style={{ display: "flex", justifyContent: "flex-start" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy || !activeProfile}
+                    onClick={() => {
+                      onClose();
+                      onOpenHarvester();
+                    }}
+                  >
+                    <BookOpen size={12} />
+                    <span>{t("settings.openHarvester")}</span>
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="settings-section">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <FlaskConical size={15} color="#fbbf24" />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <strong style={{ fontSize: 13.5 }}>{t("settings.researchModeTitle")}</strong>
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                      {t("settings.researchModeDesc")}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  id="toggle-research-mode"
+                  aria-checked={researchMode}
+                  aria-label={t("settings.researchModeTitle")}
+                  className="switch"
+                  onClick={() => onToggleResearchMode?.(!researchMode)}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
             </section>
 
             <section className="settings-section" id="settings-updates-section" ref={updatesSectionRef}>

@@ -373,11 +373,135 @@ export interface ArchiveHeaderInfo {
   types_present: number[];
   columns: ArchiveColumnInfo[];
   unknown_columns_hex: string[];
+  unknown_columns_detail: RawColumnSample[];
   section_b_chunk_ids: number[];
+  section_b_chunks: SectionBChunkSummary[];
   unpreserved_section_b_chunks: number[];
   signature_status: string;
   can_rebuild_safely: boolean;
   rebuild_refusals: string[];
+}
+
+export interface SectionBChunkSummary {
+  id: number;
+  offset: number;
+  size: number;
+  preserved: boolean;
+  hex_sample: string;
+}
+
+export interface RawColumnSample {
+  hash: number;
+  value_count: number;
+  stride: number;
+  is_trailer: boolean;
+  extra: number;
+  hex_sample: string;
+}
+
+export interface HarvestProgress {
+  phase: string;
+  sources_scanned: number;
+  sources_total: number;
+  bytes_scanned: number;
+  names_discovered: number;
+  entries_updated: number;
+  current_source: string | null;
+  finished: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export interface ModPresetEntry {
+  mod_id: string;
+  mod_name: string;
+  enabled: boolean;
+  load_order: number;
+}
+
+export interface ModPreset {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  entries: ModPresetEntry[];
+}
+
+export interface ApplyPresetResult {
+  preset_id: string;
+  applied_count: number;
+  missing_mods: string[];
+}
+
+export interface ModMeta {
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  target_archive: string;
+}
+
+export type PatchOp =
+  | { type: "text"; find: string; replace: string; count: number }
+  | { type: "xml"; path: string; attr?: string | null; value: string; expect?: string | null }
+  | { type: "json"; path: string; value: unknown; expect?: unknown }
+  | { type: "gxt"; key: string; value: string; expect?: string | null }
+  | { type: "bytes"; offset: number; expect: string; data: string };
+
+export interface ModPatch {
+  path: string;
+  archive?: string | null;
+  type_id?: number | null;
+  base_sha256?: string | null;
+  file?: string | null;
+  op: PatchOp[];
+}
+
+export interface ModManifest {
+  mod: ModMeta;
+  patch: ModPatch[];
+}
+
+export interface PatchPreviewResult {
+  ok: boolean;
+  error: string | null;
+  base_sha256: string;
+  patched_sha256: string | null;
+  before_text: string;
+  after_text: string;
+  byte_delta: number;
+}
+
+export interface ExportModResult {
+  out_dir: string;
+  total_patches: number;
+  structural_patches: number;
+  binary_patches: number;
+}
+
+export interface ResearchField {
+  label: string;
+  value: string;
+}
+
+export interface ResearchSection {
+  title: string;
+  summary: string;
+  fields: ResearchField[];
+  hex_sample: string | null;
+}
+
+export interface ResearchReport {
+  format_id: string;
+  confidence: string;
+  read_only: boolean;
+  byte_len: number;
+  magic_hex: string;
+  entropy: number;
+  warnings: string[];
+  sections: ResearchSection[];
+  raw_strings: string[];
 }
 
 export type UpdateCheckStatus =

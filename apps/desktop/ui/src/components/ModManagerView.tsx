@@ -4,26 +4,35 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
+  Download,
+  FileEdit,
   FolderGit2,
   FolderOpen,
   GitMerge,
+  GripVertical,
   History,
   Layers,
   ListOrdered,
   Package,
+  Plus,
   RefreshCw,
   Rocket,
+  Save,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { pickFileDialog, pickFolderDialog } from "../api/dialogs";
+import { viceviApi } from "../api/vicevi";
 import { useI18n } from "../i18n";
 import type {
   DeployPreflight,
   DeployReceipt,
   GameProfile,
   InstalledMod,
+  ModPreset,
 } from "../types/vicevi";
+import { ModEditorModal } from "./ModEditorModal";
 
 type ModSubView = "installed" | "load_order" | "receipts" | "conflicts";
 
@@ -40,9 +49,16 @@ interface ModManagerViewProps {
   onUninstallMod: (modId: string) => Promise<void>;
   onInstallModPackage: (packagePath: string) => Promise<void>;
   onRefreshPreflight: () => Promise<void>;
-  onDeploy: (targetDir: string, confirmOriginalMutation: boolean) => Promise<void>;
+  onRefreshMods?: () => Promise<void>;
+  onDeploy: (
+    targetDir: string,
+    confirmOriginalMutation: boolean,
+    reencryptCtr?: boolean,
+    reencryptToc?: boolean
+  ) => Promise<void>;
   onRollback: (receiptId: string) => Promise<void>;
   onOpenExplorer: () => void;
+  onToast?: (kind: "success" | "error" | "warn", text: string) => void;
 }
 
 export const ModManagerView: React.FC<ModManagerViewProps> = ({
@@ -58,23 +74,47 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   onUninstallMod,
   onInstallModPackage,
   onRefreshPreflight,
+  onRefreshMods,
   onDeploy,
   onRollback,
   onOpenExplorer,
+  onToast,
 }) => {
   const { t } = useI18n();
+  const notify = (kind: "success" | "error" | "warn", text: string) => {
+    onToast?.(kind, text);
+  };
   const [subView, setSubView] = useState<ModSubView>("installed");
   const [archiveFilter, setArchiveFilter] = useState<string>("all");
   const [installOpen, setInstallOpen] = useState(false);
   const [installPath, setInstallPath] = useState("");
   const [targetDir, setTargetDir] = useState(`${profile.game_dir}/mods`);
   const [confirmOriginal, setConfirmOriginal] = useState(false);
+  const [reencryptCtr, setReencryptCtr] = useState(false);
+  const [reencryptToc, setReencryptToc] = useState(false);
   const [uninstallTarget, setUninstallTarget] = useState<InstalledMod | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const [presets, setPresets] = useState<ModPreset[]>([]);
+  const [presetName, setPresetName] = useState("");
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingModId, setEditingModId] = useState<string | null>(null);
+  const [dragModId, setDragModId] = useState<string | null>(null);
+
+  const loadPresets = async () => {
+    try {
+      const list = await viceviApi.listModPresets(profile.id);
+      setPresets(list);
+    } catch {
+      setPresets([]);
+    }
+  };
 
   useEffect(() => {
     setTargetDir(`${profile.game_dir}/mods`);
     setArchiveFilter("all");
+    void loadPresets();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile.id, profile.game_dir]);
 
   useEffect(() => {
@@ -157,6 +197,89 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
     await onReorderMods(ids);
   };
 
+  const handleDropOnMod = async (targetModId: string) => {
+    if (!dragModId || dragModId === targetModId) {
+      setDragModId(null);
+      return;
+    }
+    const ids = sortedMods.map((m) => m.id);
+    const fromIdx = ids.indexOf(dragModId);
+    const toIdx = ids.indexOf(targetModId);
+    if (fromIdx < 0 || toIdx < 0) {
+      setDragModId(null);
+      return;
+    }
+    const [item] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, item);
+    setDragModId(null);
+    await onReorderMods(ids);
+  };
+
+  const handleSavePreset = async () => {
+    const name = presetName.trim();
+    if (!name) {
+      notify("warn", t("presets.nameRequired"));
+      return;
+    }
+    try {
+      await viceviApi.saveModPreset(profile.id, null, name, "");
+      setPresetName("");
+      await loadPresets();
+      notify("success", `${t("presets.saved")} ${name}`);
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleApplyPreset = async (presetId: string) => {
+    try {
+      const res = await viceviApi.applyModPreset(profile.id, presetId);
+      await onRefreshMods?.();
+      await onRefreshPreflight();
+      if (res.missing_mods.length > 0) {
+        notify("warn", `${t("presets.missingMods")} ${res.missing_mods.join(", ")}`);
+      } else {
+        notify("success", `${t("presets.applied")} (${res.applied_count})`);
+      }
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleDeletePreset = async (presetId: string) => {
+    try {
+      await viceviApi.deleteModPreset(profile.id, presetId);
+      await loadPresets();
+      notify("success", t("presets.deleted"));
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleExportPreset = async (preset: ModPreset) => {
+    try {
+      const json = await viceviApi.exportModPreset(profile.id, preset.id);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(json);
+      }
+      notify("success", `${t("presets.exported")} ${preset.name}`);
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
+  const handleImportPreset = async () => {
+    const raw = window.prompt(t("presets.importPrompt"));
+    if (!raw?.trim()) return;
+    try {
+      const imported = await viceviApi.importModPreset(profile.id, raw);
+      await loadPresets();
+      notify("success", `${t("presets.imported")} ${imported.name}`);
+    } catch (err) {
+      notify("error", String(err));
+    }
+  };
+
   const handleDeployClick = async () => {
     const normTarget = targetDir.trim().replace(/[\\/]+$/, "").toLowerCase();
     const normGame = profile.game_dir.trim().replace(/[\\/]+$/, "").toLowerCase();
@@ -166,7 +289,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
     }
     setBusy(true);
     try {
-      await onDeploy(targetDir.trim(), false);
+      await onDeploy(targetDir.trim(), false, reencryptCtr, reencryptToc);
     } finally {
       setBusy(false);
     }
@@ -283,6 +406,88 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
 
             <section className="sidebar-section">
               <div className="sidebar-section-header">
+                <span>{t("presets.title")}</span>
+                <button
+                  type="button"
+                  className="btn-icon btn-icon-bare"
+                  title={t("presets.import")}
+                  aria-label={t("presets.import")}
+                  onClick={() => void handleImportPreset()}
+                >
+                  <Upload size={11} />
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+                <input
+                  className="text-input"
+                  style={{ flex: 1, fontSize: 11, padding: "4px 6px" }}
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder={t("presets.namePlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  title={t("presets.saveCurrent")}
+                  aria-label={t("presets.saveCurrent")}
+                  onClick={() => void handleSavePreset()}
+                >
+                  <Save size={11} />
+                </button>
+              </div>
+              {presets.length === 0 ? (
+                <span style={{ fontSize: 11, color: "var(--subtle)", padding: "2px 4px" }}>
+                  {t("presets.empty")}
+                </span>
+              ) : (
+                presets.map((p) => (
+                  <div
+                    key={p.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "3px 4px",
+                      borderRadius: 4,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="sidebar-item"
+                      style={{ flex: 1, padding: "3px 6px", fontSize: 11.5 }}
+                      onClick={() => void handleApplyPreset(p.id)}
+                      title={t("presets.apply")}
+                    >
+                      <span className="truncate">{p.name}</span>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--subtle)" }}>
+                        {p.entries.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon btn-icon-bare"
+                      title={t("presets.export")}
+                      aria-label={`${t("presets.export")} ${p.name}`}
+                      onClick={() => void handleExportPreset(p)}
+                    >
+                      <Download size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon btn-icon-bare btn-danger-ghost"
+                      title={t("presets.delete")}
+                      aria-label={`${t("presets.delete")} ${p.name}`}
+                      onClick={() => void handleDeletePreset(p.id)}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </section>
+
+            <section className="sidebar-section">
+              <div className="sidebar-section-header">
                 <span>{t("mods.archiveCoverage")}</span>
                 {archiveFilter !== "all" && (
                   <button
@@ -364,10 +569,23 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                 </span>
               )}
             </div>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onRefreshPreflight}>
-              <CheckSquare size={12} color="var(--accent)" />
-              <span>{t("mods.checkPreFlight")}</span>
-            </button>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setEditingModId(null);
+                  setEditorOpen(true);
+                }}
+              >
+                <Plus size={12} />
+                <span>{t("modEditor.newBtn")}</span>
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onRefreshPreflight}>
+                <CheckSquare size={12} color="var(--accent)" />
+                <span>{t("mods.checkPreFlight")}</span>
+              </button>
+            </div>
           </div>
 
           <div className="pane-center-scroll">
@@ -394,8 +612,18 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                     const patchCount = mod.patch_count ?? 0;
 
                     return (
-                      <div key={mod.id} className="mod-grid-row mod-row">
+                      <div
+                        key={mod.id}
+                        className="mod-grid-row mod-row"
+                        draggable
+                        onDragStart={() => setDragModId(mod.id)}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => void handleDropOnMod(mod.id)}
+                        data-testid={`mod-row-${mod.id}`}
+                        style={dragModId === mod.id ? { opacity: 0.5 } : undefined}
+                      >
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                          <GripVertical size={12} color="var(--subtle)" style={{ cursor: "grab" }} />
                           <span className="mono tabular" style={{ width: 20, fontSize: 11.5, color: "var(--muted)" }}>
                             {String(realIdx + 1).padStart(2, "0")}
                           </span>
@@ -474,6 +702,18 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                         </div>
 
                         <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-icon btn-icon-sm"
+                            title={t("modEditor.editBtn")}
+                            aria-label={`${t("modEditor.editBtn")} ${mod.name}`}
+                            onClick={() => {
+                              setEditingModId(mod.id);
+                              setEditorOpen(true);
+                            }}
+                          >
+                            <FileEdit size={12} />
+                          </button>
                           <button
                             type="button"
                             role="switch"
@@ -672,6 +912,25 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                 </div>
               </div>
 
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={reencryptCtr}
+                    onChange={(e) => setReencryptCtr(e.target.checked)}
+                  />
+                  <span>{t("mods.reencryptCtr")}</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={reencryptToc}
+                    onChange={(e) => setReencryptToc(e.target.checked)}
+                  />
+                  <span>{t("mods.reencryptToc")}</span>
+                </label>
+              </div>
+
               <button
                 type="button"
                 className="btn btn-primary btn-full"
@@ -822,7 +1081,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                   setConfirmOriginal(false);
                   setBusy(true);
                   try {
-                    await onDeploy(targetDir.trim(), true);
+                    await onDeploy(targetDir.trim(), true, reencryptCtr, reencryptToc);
                   } finally {
                     setBusy(false);
                   }
@@ -890,6 +1149,18 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
           </div>
         </div>
       )}
+
+      <ModEditorModal
+        open={editorOpen}
+        profileId={profile.id}
+        editingModId={editingModId}
+        onClose={() => setEditorOpen(false)}
+        onSaved={async () => {
+          await onRefreshMods?.();
+          await onRefreshPreflight();
+        }}
+        onToast={notify}
+      />
     </>
   );
 };

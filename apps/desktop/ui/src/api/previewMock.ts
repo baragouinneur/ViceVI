@@ -1,4 +1,5 @@
 import type {
+  ApplyPresetResult,
   ArchiveHeaderInfo,
   ArchiveRow,
   AssetPreview,
@@ -8,16 +9,23 @@ import type {
   DetectedInstallation,
   EntryRow,
   ExportedAudioStream,
+  ExportModResult,
   ExtractResult,
   GameProfile,
+  HarvestProgress,
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
   KeySourceStatus,
+  ModManifest,
+  ModPatch,
+  ModPreset,
+  PatchPreviewResult,
   PendingUpdate,
   PlatformKind,
   ProfileStoreData,
   ProfileValidation,
+  ResearchReport,
   SearchQuery,
   SearchResultPage,
   StagedChange,
@@ -43,16 +51,16 @@ function isPreviewUpdateSimulated(): boolean {
 
 function makeSimulatedPendingUpdate(): PendingUpdate {
   return {
-    version: "0.4.1",
+    version: "0.4.6",
     current_version: __APP_VERSION__,
-    file_path: "/cache/updates/ViceVI_0.4.1_x64-setup.exe",
-    file_name: "ViceVI_0.4.1_x64-setup.exe",
+    file_path: "/cache/updates/ViceVI_0.4.6_x64-setup.exe",
+    file_name: "ViceVI_0.4.6_x64-setup.exe",
     sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     bytes_written: 18_420_000,
     install_mode: "windows_nsis",
     auto_apply_supported: true,
     release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
-    release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.1",
+    release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.6",
     downloaded_at: "2026-12-27T18:00:00Z",
   };
 }
@@ -1106,7 +1114,12 @@ export const previewMock = {
       { hash_hex: "0xb6f5bdb2c66da2e9", name: "digest", value_count: 14, stride: 8, is_trailer: true, known: true },
     ],
     unknown_columns_hex: [],
+    unknown_columns_detail: [],
     section_b_chunk_ids: [6, 9],
+    section_b_chunks: [
+      { id: 6, offset: 80, size: 272, preserved: true, hex_sample: "01 00 01 00 a4 9c 2f 10 38 7b c1 e4" },
+      { id: 9, offset: 352, size: 16, preserved: true, hex_sample: "04 00 20 40 6f 00 00 00 00 00 00 00" },
+    ],
     unpreserved_section_b_chunks: [],
     signature_status: "valid",
     can_rebuild_safely: true,
@@ -1614,21 +1627,32 @@ export const previewMock = {
     version: string,
     description: string,
     outDir: string,
-    installIntoManager: boolean
-  ): Promise<string> => {
+    installIntoManager: boolean,
+    preferStructural = true
+  ): Promise<ExportModResult> => {
+    const total = state.editState.changes.length;
+    const structural = preferStructural
+      ? state.editState.changes.filter((c) => c.kind === "text" || c.kind === "gxt").length
+      : 0;
     if (installIntoManager) {
       state.mods.push({
         id: `mod-${Date.now()}`,
         name: modName,
         version,
-        description: description || `Exported from ${state.editState.changes.length} staged change(s)`,
+        description: description || `Exported from ${total} staged change(s)`,
         package_dir: outDir,
         enabled: true,
         load_order: state.mods.length,
         installed_at: new Date().toISOString(),
+        patch_count: total,
       });
     }
-    return outDir;
+    return {
+      out_dir: outDir,
+      total_patches: total,
+      structural_patches: structural,
+      binary_patches: Math.max(0, total - structural),
+    };
   },
 
   listMods: async (): Promise<InstalledMod[]> => structuredClone(state.mods),
@@ -1841,19 +1865,19 @@ export const previewMock = {
     if (simulated && isOfficial) {
       return {
         current_version: __APP_VERSION__,
-        latest_version: "0.4.1",
+        latest_version: "0.4.6",
         update_available: true,
         status: "update_available",
-        message: `Update available: v0.4.1 (installed: v${__APP_VERSION__}).`,
-        release_name: "ViceVI v0.4.1",
+        message: `Update available: v0.4.6 (installed: v${__APP_VERSION__}).`,
+        release_name: "ViceVI v0.4.6",
         release_notes: "Silent background auto-updater stability fixes and faster RPF9 indexing.",
         published_at: "2026-12-27T18:00:00Z",
-        release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.1",
+        release_url: "https://github.com/baragouinneur/ViceVI/releases/tag/v0.4.6",
         download_url:
-          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.1/ViceVI_0.4.1_x64-setup.exe",
-        download_name: "ViceVI_0.4.1_x64-setup.exe",
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.6/ViceVI_0.4.6_x64-setup.exe",
+        download_name: "ViceVI_0.4.6_x64-setup.exe",
         checksums_url:
-          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.1/SHA256SUMS.txt",
+          "https://github.com/baragouinneur/ViceVI/releases/download/v0.4.6/SHA256SUMS.txt",
         is_official_repo: true,
         checked_repo: repo?.trim() || "baragouinneur/ViceVI",
         install_mode: "windows_nsis",
@@ -1898,7 +1922,7 @@ export const previewMock = {
       const pending = makeSimulatedPendingUpdate();
       return {
         status: "ready" as const,
-        message: "Update v0.4.1 downloaded and SHA-256 verified.",
+        message: "Update v0.4.6 downloaded and SHA-256 verified.",
         install_mode: "windows_nsis" as const,
         pending,
       };
@@ -1914,7 +1938,7 @@ export const previewMock = {
   applyUpdateAndRestart: async () => ({
     restarting: true,
     action: "nsis_silent",
-    message: "UI Preview: simulated silent NSIS update & relaunch for v0.4.1.",
+    message: "UI Preview: simulated silent NSIS update & relaunch for v0.4.6.",
   }),
 
   revealInFileManager: async (
@@ -1935,4 +1959,203 @@ export const previewMock = {
     }
     window.open(url, "_blank", "noopener,noreferrer");
   },
+
+  // v0.4.5 Preview Sandbox Mocks
+  startHarvest: async (
+    _profileId: string,
+    scanExe: boolean,
+    scanArchives: boolean
+  ): Promise<HarvestProgress> => ({
+    phase: "done",
+    sources_scanned: (scanExe ? 1 : 0) + (scanArchives ? 2 : 0),
+    sources_total: (scanExe ? 1 : 0) + (scanArchives ? 2 : 0),
+    bytes_scanned: 4_194_304,
+    names_discovered: 3,
+    entries_updated: 3,
+    current_source: null,
+    finished: true,
+    cancelled: false,
+    error: null,
+  }),
+
+  cancelHarvest: async (): Promise<boolean> => true,
+
+  exportHarvestedDictionary: async (_destPath: string, _asTsv: boolean): Promise<number> => 3,
+
+  onHarvestProgress: async (
+    _handler?: (profileId: string, progress: HarvestProgress) => void
+  ): Promise<() => void> => () => {},
+
+  listModPresets: async (): Promise<ModPreset[]> => structuredClone(mockPresets),
+
+  saveModPreset: async (
+    presetId: string | null,
+    name: string,
+    description: string
+  ): Promise<ModPreset> => {
+    const now = new Date().toISOString();
+    const entries = state.mods.map((m, i) => ({
+      mod_id: m.id,
+      mod_name: m.name,
+      enabled: m.enabled,
+      load_order: i,
+    }));
+    const existing = presetId ? mockPresets.find((p) => p.id === presetId) : undefined;
+    if (existing) {
+      existing.name = name;
+      existing.description = description;
+      existing.updated_at = now;
+      existing.entries = entries;
+      return structuredClone(existing);
+    }
+    const created: ModPreset = {
+      id: `preset-${Date.now()}`,
+      name,
+      description,
+      created_at: now,
+      updated_at: now,
+      entries,
+    };
+    mockPresets.push(created);
+    return structuredClone(created);
+  },
+
+  applyModPreset: async (presetId: string): Promise<ApplyPresetResult> => {
+    const p = mockPresets.find((x) => x.id === presetId);
+    if (!p) throw new Error(`Preset '${presetId}' not found`);
+    const missing: string[] = [];
+    let applied = 0;
+    for (const e of p.entries) {
+      const m = state.mods.find((x) => x.id === e.mod_id || x.name === e.mod_name);
+      if (m) {
+        m.enabled = e.enabled;
+        m.load_order = e.load_order;
+        applied++;
+      } else {
+        missing.push(e.mod_name);
+      }
+    }
+    state.mods.sort((a, b) => a.load_order - b.load_order);
+    return { preset_id: p.id, applied_count: applied, missing_mods: missing };
+  },
+
+  deleteModPreset: async (presetId: string): Promise<boolean> => {
+    const before = mockPresets.length;
+    mockPresets = mockPresets.filter((p) => p.id !== presetId);
+    return mockPresets.length !== before;
+  },
+
+  exportModPreset: async (presetId: string): Promise<string> => {
+    const p = mockPresets.find((x) => x.id === presetId);
+    if (!p) throw new Error(`Preset '${presetId}' not found`);
+    return JSON.stringify(p, null, 2);
+  },
+
+  importModPreset: async (jsonContent: string): Promise<ModPreset> => {
+    const parsed = JSON.parse(jsonContent) as ModPreset;
+    const now = new Date().toISOString();
+    const copy: ModPreset = {
+      ...parsed,
+      id: `preset-${Date.now()}`,
+      updated_at: now,
+      created_at: parsed.created_at || now,
+    };
+    mockPresets.push(copy);
+    return structuredClone(copy);
+  },
+
+  readModManifest: async (modId: string): Promise<ModManifest> => {
+    const m = state.mods.find((x) => x.id === modId);
+    return {
+      mod: {
+        name: m?.name ?? "Demo Mod",
+        version: m?.version ?? "1.0.0",
+        description: m?.description ?? "",
+        author: "ViceVI",
+        target_archive: m?.target_archives?.[0] ?? "common.rpf",
+      },
+      patch: [
+        {
+          path: "data/version.txt",
+          archive: null,
+          type_id: 255,
+          base_sha256: null,
+          file: null,
+          op: [{ type: "text", find: "1.0", replace: "1.0-mod", count: 1 }],
+        },
+      ],
+    };
+  },
+
+  saveModManifest: async (modId: string | null, manifest: ModManifest): Promise<InstalledMod> => {
+    const existing = modId ? state.mods.find((m) => m.id === modId) : undefined;
+    if (existing) {
+      existing.name = manifest.mod.name;
+      existing.version = manifest.mod.version;
+      existing.description = manifest.mod.description;
+      existing.patch_count = manifest.patch.length;
+      return structuredClone(existing);
+    }
+    const created: InstalledMod = {
+      id: `mod-${Date.now()}`,
+      name: manifest.mod.name,
+      version: manifest.mod.version,
+      description: manifest.mod.description,
+      package_dir: `mods/packages/${manifest.mod.name}`,
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+      target_archives: manifest.mod.target_archive ? [manifest.mod.target_archive] : [],
+      patch_count: manifest.patch.length,
+    };
+    state.mods.push(created);
+    return structuredClone(created);
+  },
+
+  previewModPatch: async (_arch: string, patch: ModPatch): Promise<PatchPreviewResult> => {
+    const before = "version=1.0.2\nmode=retail\n";
+    let after = before;
+    for (const op of patch.op) {
+      if (op.type === "text" && op.find) {
+        after = after.replace(op.find, op.replace);
+      }
+    }
+    return {
+      ok: true,
+      error: null,
+      base_sha256: "00".repeat(32),
+      patched_sha256: "11".repeat(32),
+      before_text: before,
+      after_text: after,
+      byte_delta: after.length - before.length,
+    };
+  },
+
+  inspectEntryResearch: async (
+    _arch: string,
+    _hash: string,
+    assetKind: string
+  ): Promise<ResearchReport> => ({
+    format_id: `Research Diagnostic (${assetKind})`,
+    confidence: "research",
+    read_only: true,
+    byte_len: 1024,
+    magic_hex: "50 53 49 4e 00 00 04 00 4c 53 4e 53",
+    entropy: 5.42,
+    warnings: ["UI Preview read-only diagnostic sample. Writing is disabled."],
+    sections: [
+      {
+        title: "Header",
+        summary: "1024 bytes, read-only",
+        fields: [
+          { label: "Kind", value: assetKind },
+          { label: "Mode", value: "read-only" },
+        ],
+        hex_sample: "50 53 49 4e 00 00 04 00 4c 53 4e 53 00 00 00 10",
+      },
+    ],
+    raw_strings: ["PSIN", "LSNS", "vicevi_preview"],
+  }),
 };
+
+let mockPresets: ModPreset[] = [];
