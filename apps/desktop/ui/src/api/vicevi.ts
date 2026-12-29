@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ApplyPresetResult,
   ApplyUpdateResult,
   ArchiveHeaderInfo,
   ArchiveRow,
@@ -18,16 +19,23 @@ import type {
   EntrySortField,
   ExportedAudioStream,
   ExportedBinary,
+  ExportModResult,
   ExtractResult,
   GameProfile,
+  HarvestProgress,
   ImportNameDictionaryStats,
   IndexProgress,
   InstalledMod,
   KeySourceStatus,
+  ModManifest,
+  ModPatch,
+  ModPreset,
+  PatchPreviewResult,
   PendingUpdate,
   PlatformKind,
   ProfileStoreData,
   ProfileValidation,
+  ResearchReport,
   SearchQuery,
   SearchResultPage,
   SortDir,
@@ -321,18 +329,28 @@ export const viceviApi = {
     version: string,
     description: string,
     outDir: string,
-    installIntoManager: boolean
+    installIntoManager: boolean,
+    preferStructural = true
   ) =>
     !isUsingPreviewSandbox()
-      ? invoke<string>("export_staged_as_mod", {
+      ? invoke<ExportModResult>("export_staged_as_mod", {
           profileId,
           modName,
           version,
           description,
           outDir,
           installIntoManager,
+          preferStructural,
         })
-      : previewMock.exportStagedAsMod(profileId, modName, version, description, outDir, installIntoManager),
+      : previewMock.exportStagedAsMod(
+          profileId,
+          modName,
+          version,
+          description,
+          outDir,
+          installIntoManager,
+          preferStructural
+        ),
 
   // Mod Manager
   listMods: (profileId: string) =>
@@ -370,9 +388,21 @@ export const viceviApi = {
       ? invoke<DeployPreflight>("check_deploy", { profileId })
       : previewMock.checkDeploy(),
 
-  deployMods: (profileId: string, targetDir: string, confirmOriginalMutation = false) =>
+  deployMods: (
+    profileId: string,
+    targetDir: string,
+    confirmOriginalMutation = false,
+    reencryptCtr = false,
+    reencryptToc = false
+  ) =>
     !isUsingPreviewSandbox()
-      ? invoke<DeployReceipt>("deploy_mods", { profileId, targetDir, confirmOriginalMutation })
+      ? invoke<DeployReceipt>("deploy_mods", {
+          profileId,
+          targetDir,
+          confirmOriginalMutation,
+          reencryptCtr,
+          reencryptToc,
+        })
       : previewMock.deployMods(profileId, targetDir),
 
   listDeployReceipts: (profileId: string) =>
@@ -556,6 +586,103 @@ export const viceviApi = {
           typeId: typeId ?? null,
         })
       : previewMock.revealInFileManager(targetKind, archiveVirtualPath),
+
+  // v0.4.5 Harvester, Presets, Manifest Editor, Patch Preview & Read-Only Research
+  startHarvest: (profileId: string, scanExe: boolean, scanArchives: boolean) =>
+    !isUsingPreviewSandbox()
+      ? invoke<HarvestProgress>("start_harvest", { profileId, scanExe, scanArchives })
+      : previewMock.startHarvest(profileId, scanExe, scanArchives),
+
+  cancelHarvest: (profileId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<boolean>("cancel_harvest", { profileId })
+      : previewMock.cancelHarvest(),
+
+  exportHarvestedDictionary: (profileId: string, destPath: string, asTsv: boolean) =>
+    !isUsingPreviewSandbox()
+      ? invoke<number>("export_harvested_dictionary", { profileId, destPath, asTsv })
+      : previewMock.exportHarvestedDictionary(destPath, asTsv),
+
+  onHarvestProgress: (
+    handler: (profileId: string, progress: HarvestProgress) => void
+  ): Promise<UnlistenFn> =>
+    !isUsingPreviewSandbox()
+      ? listen<{ profile_id: string; progress: HarvestProgress }>("harvest-progress", (e) =>
+          handler(e.payload.profile_id, e.payload.progress)
+        )
+      : previewMock.onHarvestProgress(handler),
+
+  listModPresets: (profileId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ModPreset[]>("list_mod_presets", { profileId })
+      : previewMock.listModPresets(),
+
+  saveModPreset: (profileId: string, presetId: string | null, name: string, description: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ModPreset>("save_mod_preset", { profileId, presetId, name, description })
+      : previewMock.saveModPreset(presetId, name, description),
+
+  applyModPreset: (profileId: string, presetId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ApplyPresetResult>("apply_mod_preset", { profileId, presetId })
+      : previewMock.applyModPreset(presetId),
+
+  deleteModPreset: (profileId: string, presetId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<boolean>("delete_mod_preset", { profileId, presetId })
+      : previewMock.deleteModPreset(presetId),
+
+  exportModPreset: (profileId: string, presetId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<string>("export_mod_preset", { profileId, presetId })
+      : previewMock.exportModPreset(presetId),
+
+  importModPreset: (profileId: string, jsonContent: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ModPreset>("import_mod_preset", { profileId, jsonContent })
+      : previewMock.importModPreset(jsonContent),
+
+  readModManifest: (profileId: string, modId: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ModManifest>("read_mod_manifest", { profileId, modId })
+      : previewMock.readModManifest(modId),
+
+  saveModManifest: (profileId: string, modId: string | null, manifest: ModManifest) =>
+    !isUsingPreviewSandbox()
+      ? invoke<InstalledMod>("save_mod_manifest", { profileId, modId, manifest })
+      : previewMock.saveModManifest(modId, manifest),
+
+  previewModPatch: (
+    profileId: string,
+    archiveVirtualPath: string,
+    patch: ModPatch,
+    modId?: string | null
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<PatchPreviewResult>("preview_mod_patch", {
+          profileId,
+          archiveVirtualPath,
+          patch,
+          modId: modId ?? null,
+        })
+      : previewMock.previewModPatch(archiveVirtualPath, patch),
+
+  inspectEntryResearch: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    assetKind: string
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ResearchReport>("inspect_entry_research", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          assetKind,
+        })
+      : previewMock.inspectEntryResearch(archiveVirtualPath, entryName64Hex, assetKind),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

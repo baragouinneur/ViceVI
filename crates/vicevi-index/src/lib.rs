@@ -1,12 +1,18 @@
 //! Frontend-independent GTA VI game discovery, profiles, and incremental SQLite indexer.
 
 pub mod db;
+pub mod harvester;
 pub mod indexer;
 pub mod profiles;
 pub mod search;
 
 pub use db::{
-    ArchiveRow, EntryListPage, EntryRow, EntrySortField, IndexDb, NewEntryRecord, SortDir,
+    ArchiveRow, EntryListPage, EntryRow, EntrySortField, HarvestableEntry, IndexDb, NewEntryRecord,
+    SortDir,
+};
+pub use harvester::{
+    run_harvest, HarvestConfig, HarvestHandle, HarvestProgress, HarvestProgressSink, HarvestStats,
+    NoopHarvestSink,
 };
 pub use indexer::{
     run_index, IndexConfig, IndexHandle, IndexProgress, IndexState, NoopProgressSink, ProgressSink,

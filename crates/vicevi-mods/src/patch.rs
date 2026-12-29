@@ -47,6 +47,33 @@ pub(crate) fn safe_relative_path(rel: &str) -> ModResult<PathBuf> {
     Ok(normalized)
 }
 
+/// Parse an archive specification that may target nested `.rpf` containers separated by `::`
+/// (e.g., `common.rpf::levels/nested.rpf`).
+/// Validates every segment via `safe_relative_path` and enforces `nested_depth <= max_depth`.
+pub fn parse_archive_chain(spec: &str, max_depth: usize) -> ModResult<Vec<String>> {
+    if spec.is_empty() {
+        return Err(ModError::SafetyRefusal(
+            "empty archive specification is not allowed".into(),
+        ));
+    }
+    let parts: Vec<String> = spec.split("::").map(str::to_string).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(ModError::SafetyRefusal(format!(
+            "empty segment in archive chain '{spec}'"
+        )));
+    }
+    let nested_depth = parts.len().saturating_sub(1);
+    if nested_depth > max_depth {
+        return Err(ModError::SafetyRefusal(format!(
+            "archive chain '{spec}' nesting depth {nested_depth} exceeds maximum {max_depth}"
+        )));
+    }
+    for part in &parts {
+        safe_relative_path(part)?;
+    }
+    Ok(parts)
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);

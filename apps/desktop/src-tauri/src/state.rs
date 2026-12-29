@@ -36,6 +36,7 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
 pub struct AppState {
     pub profiles: Mutex<ProfileStore>,
     pub index_handles: Mutex<HashMap<String, IndexHandle>>,
+    pub harvest_handles: Mutex<HashMap<String, vicevi_index::HarvestHandle>>,
     pub key_cache: Mutex<HashMap<String, Arc<dyn KeyProvider>>>,
     pub names_cache: Mutex<HashMap<String, Arc<Mutex<NameRegistry>>>>,
 }
@@ -46,6 +47,7 @@ impl AppState {
         Self {
             profiles: Mutex::new(store),
             index_handles: Mutex::new(HashMap::new()),
+            harvest_handles: Mutex::new(HashMap::new()),
             key_cache: Mutex::new(HashMap::new()),
             names_cache: Mutex::new(HashMap::new()),
         }

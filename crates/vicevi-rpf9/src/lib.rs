@@ -18,11 +18,16 @@ pub use hash::{entry_stored_digest, joaat, joaat_raw, murmur3_x64_128_lo64, name
 pub use header::{Header, HEADER_SIZE, RPF9_MAGIC};
 pub use read::Archive;
 pub use source::{ArchiveSource, FileSource, MemorySource, SubSliceSource};
-pub use toc::{Entry, EntryLocation, ParsedToc, StorageForm};
+pub use toc::{
+    Entry, EntryLocation, ParsedToc, PreservedArrayColumn, PreservedArraySlot,
+    PreservedInlineColumn, PreservedSectionBChunk, RawColumnSample, SectionBChunkSummary,
+    StorageForm,
+};
 pub use verify::{verify_archive, verify_resource_placement, VerifyIssue, VerifyReport};
 pub use write::{
     build_rpf9_bytes, check_edits, encode_chunks, encode_resource_payload, patch_in_place,
-    rebuild_archive, ArchiveEdit, EditPlan, EditPlanEntry, RebuildCryptoOptions, WriteItem,
+    rebuild_archive, ArchiveEdit, EditPlan, EditPlanEntry, PreservedTocExtras,
+    RebuildCryptoOptions, WriteItem,
 };
 
 use thiserror::Error;

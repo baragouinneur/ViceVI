@@ -17,8 +17,9 @@ use vicevi_crypto::{
 };
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
-    auto_detect_installations, run_index, search_entries, IndexConfig, IndexDb, IndexHandle,
-    IndexProgress, ProfileStore, ProgressSink, SearchQuery,
+    auto_detect_installations, run_harvest, run_index, search_entries, HarvestConfig,
+    HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress, NoopHarvestSink, ProfileStore,
+    ProgressSink, SearchQuery,
 };
 use vicevi_mods::{ModManager, ModManifest};
 use vicevi_names::NameRegistry;
@@ -57,6 +58,18 @@ enum Commands {
         full: bool,
         #[arg(long, default_value_t = 8)]
         max_depth: usize,
+    },
+    /// Harvest matching entry names locally from the profile's executable and indexed archives.
+    Harvest {
+        profile: String,
+        #[arg(long)]
+        no_exe: bool,
+        #[arg(long)]
+        no_archives: bool,
+        #[arg(long)]
+        export: Option<PathBuf>,
+        #[arg(long)]
+        tsv: bool,
     },
     /// List entries inside an RPF9 archive (supports nested archives).
     Ls {
@@ -318,6 +331,64 @@ async fn main() -> Result<()> {
             }
             store.save()?;
             println!("{}", serde_json::to_string_pretty(&prog)?);
+        }
+        Commands::Harvest {
+            profile,
+            no_exe,
+            no_archives,
+            export,
+            tsv,
+        } => {
+            let store = ProfileStore::load_default()?;
+            let prof = store
+                .find(&profile)
+                .with_context(|| format!("profile '{profile}' not found"))?
+                .clone();
+            let keys = load_keys_for_path(
+                &prof.game_dir,
+                prof.exe_path.as_deref(),
+                prof.external_tables_path.as_deref(),
+                prof.external_keys_path.as_deref(),
+            )?;
+            let names_path = store.profile_names_path(&prof.id);
+            let mut names = if names_path.exists() {
+                NameRegistry::load_json(&names_path).unwrap_or_default()
+            } else {
+                NameRegistry::new()
+            };
+            let mut db = IndexDb::open(&store.profile_db_path(&prof.id))?;
+            let cfg = HarvestConfig {
+                scan_exe: !no_exe,
+                scan_archives: !no_archives,
+                ..Default::default()
+            };
+            let handle = HarvestHandle::new();
+            let stats = run_harvest(
+                &prof,
+                &mut db,
+                &mut names,
+                keys.as_ref(),
+                &cfg,
+                &handle,
+                &NoopHarvestSink,
+            )?;
+            names.save_json(&names_path)?;
+            let exported_count = if let Some(out_path) = export {
+                Some(names.export_harvested_dictionary(&out_path, tsv)?)
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "sources_scanned": stats.sources_scanned,
+                    "bytes_scanned": stats.bytes_scanned,
+                    "names_discovered": stats.names_discovered,
+                    "entries_updated": stats.entries_updated,
+                    "cancelled": stats.cancelled,
+                    "exported_count": exported_count,
+                }))?
+            );
         }
         Commands::Ls {
             archive,

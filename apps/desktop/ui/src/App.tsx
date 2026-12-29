@@ -7,6 +7,7 @@ import { ArchiveInspectModal, type ArchiveInspectTab } from "./components/Archiv
 import { DiffCompareModal, type DiffTarget } from "./components/DiffCompareModal";
 import { ExplorerEmptyState } from "./components/ExplorerEmptyState";
 import { ExplorerView, type SearchFilters } from "./components/ExplorerView";
+import { HarvestModal } from "./components/HarvestModal";
 import { MenuBar } from "./components/MenuBar";
 import { ModManagerView } from "./components/ModManagerView";
 import { OnboardingView } from "./components/OnboardingView";
@@ -27,6 +28,7 @@ import type {
   EntryRow,
   EntrySortField,
   GameProfile,
+  HarvestProgress,
   IndexProgress,
   InstalledMod,
   KeySourceStatus,
@@ -52,6 +54,7 @@ interface ToastMessage {
 const PAGE_SIZE = 500;
 const SEARCH_PAGE_SIZE = 250;
 const AUTO_UPDATE_STORAGE_KEY = "vicevi.autoUpdate";
+const RESEARCH_MODE_STORAGE_KEY = "vicevi.researchMode";
 const EMPTY_SEARCH_FILTERS: SearchFilters = { extension: "", assetKind: "", specCoverage: "" };
 
 export function App() {
@@ -118,6 +121,8 @@ export function App() {
   const activeAudioStreamRef = useRef(0);
 
   const [progress, setProgress] = useState<IndexProgress | null>(null);
+  const [harvestOpen, setHarvestOpen] = useState(false);
+  const [harvestProgress, setHarvestProgress] = useState<HarvestProgress | null>(null);
   const [batchProgress, setBatchProgress] = useState<BatchExtractProgress | null>(null);
   const [editState, setEditState] = useState<ChangeSetState>({
     edit_mode_enabled: false,
@@ -133,6 +138,13 @@ export function App() {
       return saved === null ? true : saved === "true";
     } catch {
       return true;
+    }
+  });
+  const [researchMode, setResearchMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(RESEARCH_MODE_STORAGE_KEY) === "true";
+    } catch {
+      return false;
     }
   });
   const [pendingUpdate, setPendingUpdate] = useState<PendingUpdate | null>(null);
@@ -168,6 +180,47 @@ export function App() {
       // ignore restricted storage
     }
   }, []);
+
+  const handleToggleResearchMode = useCallback((enabled: boolean) => {
+    setResearchMode(enabled);
+    try {
+      window.localStorage.setItem(RESEARCH_MODE_STORAGE_KEY, enabled ? "true" : "false");
+    } catch {
+      // ignore restricted storage
+    }
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void viceviApi
+      .onHarvestProgress((profileId, prog) => {
+        if (!activeProfile || profileId !== activeProfile.id) return;
+        setHarvestProgress(prog);
+        if (prog.finished && prog.entries_updated > 0 && selectedArchivePath) {
+          void viceviApi
+            .listArchiveEntriesPaged(
+              activeProfile.id,
+              selectedArchivePath,
+              PAGE_SIZE,
+              0,
+              sortBy,
+              sortDir
+            )
+            .then((page) => {
+              setEntries(page.items);
+              setTotalInArchive(page.total_in_archive);
+              setHasMore(page.has_more);
+            })
+            .catch(() => {});
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [activeProfile, selectedArchivePath, sortBy, sortDir]);
 
   const handleAutoCheckAndDownload = useCallback(async () => {
     const outcome = await viceviApi.autoCheckAndDownloadUpdate();
@@ -996,21 +1049,26 @@ export function App() {
     version: string,
     description: string,
     outDir: string,
-    installIntoManager: boolean
+    installIntoManager: boolean,
+    preferStructural: boolean
   ) => {
     if (!activeProfile) return;
     try {
-      const dir = await viceviApi.exportStagedAsMod(
+      const res = await viceviApi.exportStagedAsMod(
         activeProfile.id,
         modName,
         version,
         description,
         outDir,
-        installIntoManager
+        installIntoManager,
+        preferStructural
       );
       setMods(await viceviApi.listMods(activeProfile.id));
       setPreflight(await viceviApi.checkDeploy(activeProfile.id));
-      pushToast("success", `${t("toast.exportedMod")} ${dir}`);
+      pushToast(
+        "success",
+        `${t("toast.exportedMod")} ${res.out_dir} (${res.structural_patches} ${t("explorer.structuralCount")}, ${res.binary_patches} ${t("explorer.binaryCount")})`
+      );
     } catch (err) {
       pushToast("error", String(err));
     }
@@ -1248,6 +1306,7 @@ export function App() {
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
         onRefreshIndex={() => void handleStartIndex(false)}
         onImportHashDict={() => openSettings("dict")}
+        onOpenHarvester={() => setHarvestOpen(true)}
         onVerifyArchiveIntegrity={() => {
           const arch = selectedArchivePath ?? archives[0]?.virtual_path;
           if (arch) setInspectTarget({ archivePath: arch, tab: "integrity" });
@@ -1435,6 +1494,7 @@ export function App() {
           onOpenExpandedModel={() => setExpandedModelOpen(true)}
           onOpenModManager={() => setView("mods")}
           onReindex={() => void handleStartIndex(true)}
+          researchMode={researchMode}
         />
       )}
 
@@ -1494,9 +1554,18 @@ export function App() {
               pushToast("error", String(err));
             }
           }}
-          onDeploy={async (targetDir, confirmOriginal) => {
+          onRefreshMods={async () => {
+            setMods(await viceviApi.listMods(activeProfile.id));
+          }}
+          onDeploy={async (targetDir, confirmOriginal, reencryptCtr, reencryptToc) => {
             try {
-              const rec = await viceviApi.deployMods(activeProfile.id, targetDir, confirmOriginal);
+              const rec = await viceviApi.deployMods(
+                activeProfile.id,
+                targetDir,
+                confirmOriginal,
+                reencryptCtr,
+                reencryptToc
+              );
               setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
               pushToast("success", `${t("toast.deployed")} #${rec.id}`);
             } catch (err) {
@@ -1513,6 +1582,7 @@ export function App() {
             }
           }}
           onOpenExplorer={() => setView("explorer")}
+          onToast={pushToast}
         />
       )}
 
@@ -1537,6 +1607,8 @@ export function App() {
         isPreviewMode={previewMode}
         isOnboarding={view === "onboarding"}
         detectedCount={profiles.length + detected.length}
+        researchMode={researchMode}
+        onOpenResearchSettings={() => openSettings(null)}
       />
 
       {settingsOpen && (
@@ -1606,6 +1678,9 @@ export function App() {
           onApplyPendingUpdate={handleApplyPendingUpdate}
           droppedDictPath={droppedDictPath}
           initialFocus={settingsInitialFocus}
+          researchMode={researchMode}
+          onToggleResearchMode={handleToggleResearchMode}
+          onOpenHarvester={() => setHarvestOpen(true)}
         />
       )}
 
@@ -1716,7 +1791,19 @@ export function App() {
           profileId={activeProfile.id}
           archiveVirtualPath={inspectTarget.archivePath}
           initialTab={inspectTarget.tab}
+          researchMode={researchMode}
           onClose={() => setInspectTarget(null)}
+        />
+      )}
+
+      {activeProfile && (
+        <HarvestModal
+          open={harvestOpen}
+          profileId={activeProfile.id}
+          progress={harvestProgress}
+          onProgressUpdate={setHarvestProgress}
+          onClose={() => setHarvestOpen(false)}
+          onToast={pushToast}
         />
       )}
 

@@ -138,8 +138,10 @@ interface ExplorerViewProps {
     version: string,
     description: string,
     outDir: string,
-    installIntoManager: boolean
+    installIntoManager: boolean,
+    preferStructural: boolean
   ) => Promise<void>;
+  researchMode?: boolean;
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
   onOpenExpandedModel: () => void;
@@ -279,6 +281,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onRevertChange,
   onRevertAll,
   onExportAsMod,
+  researchMode = false,
   onPageHex,
   onExportAudioStream,
   onOpenExpandedModel,
@@ -295,6 +298,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [modDesc, setModDesc] = useState("");
   const [modOutDir, setModOutDir] = useState(`${profile.game_dir}/mods/exported-mod`);
   const [autoInstall, setAutoInstall] = useState(true);
+  const [preferStructural, setPreferStructural] = useState(true);
   const [exportBusy, setExportBusy] = useState(false);
   const [renameSignal, setRenameSignal] = useState(0);
   const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
@@ -753,7 +757,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     e.preventDefault();
     setExportBusy(true);
     try {
-      await onExportAsMod(modName.trim(), modVersion.trim() || "1.0.0", modDesc.trim(), modOutDir.trim(), autoInstall);
+      await onExportAsMod(
+        modName.trim(),
+        modVersion.trim() || "1.0.0",
+        modDesc.trim(),
+        modOutDir.trim(),
+        autoInstall,
+        preferStructural
+      );
       setExportOpen(false);
     } finally {
       setExportBusy(false);
@@ -1399,10 +1410,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
         {rightPaneOpen && (
           <InspectorPane
+            profileId={profile.id}
             entry={selectedEntry}
             preview={preview}
             loading={previewLoading}
             editMode={editMode}
+            researchMode={researchMode}
             isStaged={
               !!selectedEntry &&
               stagedKeys.has(`${selectedEntry.archive_path}::${selectedEntry.name64_hex}`)
@@ -1506,6 +1519,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   </button>
                 </div>
               </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={preferStructural}
+                  onChange={(e) => setPreferStructural(e.target.checked)}
+                />
+                {t("explorer.preferStructural")}
+              </label>
               <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
                 <input type="checkbox" checked={autoInstall} onChange={(e) => setAutoInstall(e.target.checked)} />
                 {t("explorer.autoInstallMod")}

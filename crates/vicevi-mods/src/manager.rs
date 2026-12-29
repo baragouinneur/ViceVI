@@ -2,7 +2,7 @@
 //! verification, verified SHA-256 backups, atomic deployment, and 1-click rollback.
 
 use crate::manifest::{ModManifest, ModPatch};
-use crate::patch::{apply_op, apply_patch, safe_relative_path, sha256_file};
+use crate::patch::{apply_op, apply_patch, parse_archive_chain, safe_relative_path, sha256_file};
 use crate::{ModError, ModResult};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -11,9 +11,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use vicevi_crypto::KeyProvider;
+use vicevi_crypto::{KeyProvider, TOC_KEY_DEFAULT};
 use vicevi_rpf9::{
     check_edits, name64, patch_in_place, rebuild_archive, verify_archive, Archive, ArchiveEdit,
+    Entry, RebuildCryptoOptions,
 };
 
 const MAX_ZIP_ENTRIES: usize = 4096;
@@ -85,6 +86,62 @@ pub struct DeployReceipt {
     pub written_files: Vec<PathBuf>,
     pub backups: Vec<(PathBuf, PathBuf, String)>, // (original_or_target, backup_file, sha256)
     pub mods_included: Vec<String>,
+}
+
+/// Deployment options controlling safety confirmation, nested `.rpf` depth, and opt-in re-encryption.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployOptions {
+    #[serde(default)]
+    pub confirm_original_mutation: bool,
+    #[serde(default)]
+    pub reencrypt_ctr: bool,
+    #[serde(default)]
+    pub reencrypt_toc: bool,
+    #[serde(default = "default_max_nested_depth")]
+    pub max_nested_depth: usize,
+}
+
+fn default_max_nested_depth() -> usize {
+    8
+}
+
+impl Default for DeployOptions {
+    fn default() -> Self {
+        Self {
+            confirm_original_mutation: false,
+            reencrypt_ctr: false,
+            reencrypt_toc: false,
+            max_nested_depth: default_max_nested_depth(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArchiveNode {
+    patches: Vec<(String, PathBuf, ModPatch)>,
+    children: BTreeMap<String, ArchiveNode>,
+}
+
+impl ArchiveNode {
+    fn insert(&mut self, nested_segments: &[String], item: (String, PathBuf, ModPatch)) {
+        if let Some((first, rest)) = nested_segments.split_first() {
+            self.children
+                .entry(first.clone())
+                .or_default()
+                .insert(rest, item);
+        } else {
+            self.patches.push(item);
+        }
+    }
+
+    fn total_patch_count(&self) -> usize {
+        self.patches.len()
+            + self
+                .children
+                .values()
+                .map(ArchiveNode::total_patch_count)
+                .sum::<usize>()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -292,11 +349,22 @@ impl ModManager {
         self.save()
     }
 
-    /// Collect enabled patches grouped by archive, detecting conflicts canonically by
+    /// Collect enabled patches grouped by archive specification, detecting conflicts canonically by
     /// `(archive, entry_hash64, type_id)` and distinguishing structural auto-merge from whole-file overrides.
     #[allow(clippy::type_complexity)]
     pub fn collect_active_patches(
         &self,
+    ) -> ModResult<(
+        BTreeMap<String, Vec<(String, PathBuf, ModPatch)>>,
+        Vec<ConflictReport>,
+    )> {
+        self.collect_active_patches_with_depth(default_max_nested_depth())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn collect_active_patches_with_depth(
+        &self,
+        max_nested_depth: usize,
     ) -> ModResult<(
         BTreeMap<String, Vec<(String, PathBuf, ModPatch)>>,
         Vec<ConflictReport>,
@@ -321,7 +389,7 @@ impl ModManager {
                         m.name, patch.path
                     )));
                 }
-                safe_relative_path(&archive)?;
+                parse_archive_chain(&archive, max_nested_depth)?;
                 let is_whole = patch.file.is_some();
                 let h64 = parse_entry_hash64(&patch.path);
                 let key = (archive.clone(), h64, patch.type_id);
@@ -363,20 +431,32 @@ impl ModManager {
         game_dir: &Path,
         keys: &dyn KeyProvider,
     ) -> ModResult<DeployPreflight> {
-        let (grouped, conflicts) = self.collect_active_patches()?;
+        self.check_deploy_with_depth(game_dir, keys, default_max_nested_depth())
+    }
+
+    /// Pre-flight check every enabled mod against `game_dir`, allowing a custom `max_nested_depth`.
+    pub fn check_deploy_with_depth(
+        &self,
+        game_dir: &Path,
+        keys: &dyn KeyProvider,
+        max_nested_depth: usize,
+    ) -> ModResult<DeployPreflight> {
+        let (grouped, conflicts) = self.collect_active_patches_with_depth(max_nested_depth)?;
+        let tree = build_archive_tree(grouped, max_nested_depth)?;
         let mut archives_plan = Vec::new();
         let mut errors = Vec::new();
 
-        for (archive_rel, patches) in grouped {
-            let safe_rel = safe_relative_path(&archive_rel)?;
+        for (outer_rel, node) in tree {
+            let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
+            let total_patches = node.total_patch_count();
             if !src_path.exists() {
                 let msg = format!("target archive not found: {}", src_path.display());
                 errors.push(msg.clone());
                 archives_plan.push(DeployArchivePlan {
-                    archive: archive_rel,
+                    archive: outer_rel,
                     mode: "refused".into(),
-                    patch_count: patches.len(),
+                    patch_count: total_patches,
                     refusals: vec![msg],
                 });
                 continue;
@@ -385,45 +465,26 @@ impl ModManager {
                 Ok(a) => a,
                 Err(e) => {
                     let msg = e.to_string();
-                    errors.push(format!("{archive_rel}: {msg}"));
+                    errors.push(format!("{outer_rel}: {msg}"));
                     archives_plan.push(DeployArchivePlan {
-                        archive: archive_rel,
+                        archive: outer_rel,
                         mode: "refused".into(),
-                        patch_count: patches.len(),
+                        patch_count: total_patches,
                         refusals: vec![msg],
                     });
                     continue;
                 }
             };
-            match resolve_edits_for_archive(&archive, &patches, keys) {
-                Ok(edits) => {
-                    let plan = check_edits(&archive, &edits);
-                    let mode = if !plan.can_rebuild {
-                        errors.extend(plan.refusals.clone());
-                        "refused"
-                    } else if plan.can_patch_in_place {
-                        "in_place_signed"
-                    } else {
-                        "full_rebuild"
-                    };
-                    archives_plan.push(DeployArchivePlan {
-                        archive: archive_rel,
-                        mode: mode.into(),
-                        patch_count: patches.len(),
-                        refusals: plan.refusals,
-                    });
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    errors.push(format!("{archive_rel}: {msg}"));
-                    archives_plan.push(DeployArchivePlan {
-                        archive: archive_rel,
-                        mode: "refused".into(),
-                        patch_count: patches.len(),
-                        refusals: vec![msg],
-                    });
-                }
+            let (mode, refusals) = check_deploy_node(&archive, &node, keys);
+            if mode == "refused" {
+                errors.extend(refusals.iter().map(|r| format!("{outer_rel}: {r}")));
             }
+            archives_plan.push(DeployArchivePlan {
+                archive: outer_rel,
+                mode,
+                patch_count: total_patches,
+                refusals,
+            });
         }
 
         Ok(DeployPreflight {
@@ -434,10 +495,7 @@ impl ModManager {
         })
     }
 
-    /// Atomically deploy all enabled mods into `target_dir`.
-    /// Never mutates `game_dir` unless `target_dir == game_dir` AND `confirm_original_mutation == true`
-    /// (in which case streaming SHA-256 verified backups are created first).
-    /// If any archive fails mid-deploy, every earlier archive mutated/written in this run is rolled back.
+    /// Atomically deploy all enabled mods into `target_dir` with default `DeployOptions`.
     pub fn deploy(
         &mut self,
         game_dir: &Path,
@@ -445,36 +503,67 @@ impl ModManager {
         keys: &dyn KeyProvider,
         confirm_original_mutation: bool,
     ) -> ModResult<DeployReceipt> {
+        self.deploy_with_options(
+            game_dir,
+            target_dir,
+            keys,
+            &DeployOptions {
+                confirm_original_mutation,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Atomically deploy all enabled mods into `target_dir`, supporting nested `.rpf` repack
+    /// via `::` syntax and opt-in `reencrypt_ctr` / `reencrypt_toc`.
+    /// Never mutates `game_dir` unless `target_dir == game_dir` AND `opts.confirm_original_mutation == true`
+    /// (in which case streaming SHA-256 verified backups are created first).
+    /// If any archive fails mid-deploy, every earlier archive mutated/written in this run is rolled back.
+    pub fn deploy_with_options(
+        &mut self,
+        game_dir: &Path,
+        target_dir: &Path,
+        keys: &dyn KeyProvider,
+        opts: &DeployOptions,
+    ) -> ModResult<DeployReceipt> {
         let same_dir = target_dir.canonicalize().ok() == game_dir.canonicalize().ok()
             || target_dir == game_dir;
-        if same_dir && !confirm_original_mutation {
+        if same_dir && !opts.confirm_original_mutation {
             return Err(ModError::SafetyRefusal(
                 "Refusing to mutate original game directory without explicit user confirmation and verified backup".into(),
             ));
         }
 
-        let (grouped, _conflicts) = self.collect_active_patches()?;
+        let (grouped, _conflicts) =
+            self.collect_active_patches_with_depth(opts.max_nested_depth)?;
+        let tree = build_archive_tree(grouped, opts.max_nested_depth)?;
         let receipt_id = Uuid::new_v4().to_string();
         let backup_root = self.root_dir.join("backups").join(&receipt_id);
+        let temp_work = tempfile::tempdir_in(&self.root_dir)?;
         let mut written_files: Vec<PathBuf> = Vec::new();
         let mut backups: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
         let deploy_res: ModResult<()> = (|| {
-            for (archive_rel, patches) in grouped {
-                let safe_rel = safe_relative_path(&archive_rel)?;
+            for (outer_rel, node) in tree {
+                let safe_rel = safe_relative_path(&outer_rel)?;
                 let src_path = game_dir.join(&safe_rel);
                 let dst_path = target_dir.join(&safe_rel);
 
                 let archive = Archive::open_file(&src_path, keys)?;
-                let edits = resolve_edits_for_archive(&archive, &patches, keys)?;
+                let edits = apply_nested_node(&archive, &node, opts, keys, temp_work.path())?;
                 let plan = check_edits(&archive, &edits);
                 if !plan.can_rebuild {
                     return Err(ModError::Precondition(plan.refusals.join("; ")));
                 }
+                let can_in_place = node.children.is_empty()
+                    && plan.can_patch_in_place
+                    && !opts.reencrypt_toc
+                    && !opts.reencrypt_ctr;
+                let crypto_opts = build_crypto_options(&archive, opts, keys)?;
 
                 if same_dir {
                     fs::create_dir_all(&backup_root)?;
-                    let bkp_file = backup_root.join(archive_rel.replace(['/', '\\'], "_"));
+                    let bkp_file = backup_root.join(outer_rel.replace(['/', '\\'], "_"));
                     let orig_hash = sha256_file(&src_path)?;
                     fs::copy(&src_path, &bkp_file)?;
                     let bkp_hash = sha256_file(&bkp_file)?;
@@ -491,10 +580,10 @@ impl ModManager {
                         ".{}.vicevi-stage",
                         dst_path.file_name().unwrap_or_default().to_string_lossy()
                     ));
-                    let write_res = if plan.can_patch_in_place {
+                    let write_res = if can_in_place {
                         patch_in_place(&src_path, &stage_dst, &archive, &edits)
                     } else {
-                        rebuild_archive(&archive, &edits, &stage_dst, keys, None)
+                        rebuild_archive(&archive, &edits, &stage_dst, keys, crypto_opts.as_ref())
                     };
                     if let Err(e) = write_res {
                         let _ = fs::remove_file(&stage_dst);
@@ -506,10 +595,10 @@ impl ModManager {
                         return Err(e.into());
                     }
                 } else {
-                    if plan.can_patch_in_place {
+                    if can_in_place {
                         patch_in_place(&src_path, &dst_path, &archive, &edits)?;
                     } else {
-                        rebuild_archive(&archive, &edits, &dst_path, keys, None)?;
+                        rebuild_archive(&archive, &edits, &dst_path, keys, crypto_opts.as_ref())?;
                     }
                     drop(archive);
                 }
@@ -522,7 +611,7 @@ impl ModManager {
                 let rep = verify_archive(&check_arch, keys, true);
                 if !rep.is_ok() {
                     return Err(ModError::SafetyRefusal(format!(
-                        "post-deploy verification failed for {archive_rel}: {:?}",
+                        "post-deploy verification failed for {outer_rel}: {:?}",
                         rep.issues
                     )));
                 }
@@ -601,6 +690,308 @@ impl ModManager {
         self.save()?;
         Ok(true)
     }
+
+    /// Load an installed mod's `mod.toml` manifest for visual editing.
+    pub fn read_manifest(&self, mod_id: &str) -> ModResult<ModManifest> {
+        let m = self
+            .data
+            .mods
+            .iter()
+            .find(|m| m.id == mod_id)
+            .ok_or_else(|| ModError::Manifest(format!("mod '{mod_id}' not found")))?;
+        ModManifest::load(&m.package_dir.join("mod.toml"))
+    }
+
+    /// Create or update an installed mod's `mod.toml` manifest after validating paths.
+    pub fn save_manifest(
+        &mut self,
+        mod_id: Option<&str>,
+        manifest: &ModManifest,
+    ) -> ModResult<InstalledMod> {
+        if manifest.meta.name.trim().is_empty() {
+            return Err(ModError::Manifest("mod name cannot be empty".into()));
+        }
+        for p in &manifest.patch {
+            let arch = p
+                .archive
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(manifest.meta.target_archive.as_str());
+            if !arch.is_empty() {
+                parse_archive_chain(arch, default_max_nested_depth())?;
+            }
+            if let Some(ref f) = p.file {
+                if !f.is_empty() {
+                    safe_relative_path(f)?;
+                }
+            }
+        }
+        let (target_archives, patch_count) = manifest_metadata(manifest);
+
+        if let Some(id) = mod_id.filter(|s| !s.trim().is_empty()) {
+            let m = self
+                .data
+                .mods
+                .iter_mut()
+                .find(|m| m.id == id)
+                .ok_or_else(|| ModError::Manifest(format!("mod '{id}' not found")))?;
+            let manifest_path = m.package_dir.join("mod.toml");
+            let toml_text = toml::to_string_pretty(manifest)
+                .map_err(|e| ModError::Manifest(format!("TOML serialize failed: {e}")))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&m.package_dir)?;
+            tmp.write_all(toml_text.as_bytes())?;
+            tmp.flush()?;
+            tmp.persist(&manifest_path).map_err(|e| e.error)?;
+            m.name = manifest.meta.name.clone();
+            m.version = manifest.meta.version.clone();
+            m.description = manifest.meta.description.clone();
+            m.target_archives = target_archives;
+            m.patch_count = patch_count;
+            let updated = m.clone();
+            self.save()?;
+            Ok(updated)
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let dst = self.root_dir.join("packages").join(&id);
+            fs::create_dir_all(&dst)?;
+            if let Err(e) = manifest.save(&dst.join("mod.toml")) {
+                let _ = fs::remove_dir_all(&dst);
+                return Err(e);
+            }
+            let record = InstalledMod {
+                id,
+                name: manifest.meta.name.clone(),
+                version: manifest.meta.version.clone(),
+                description: manifest.meta.description.clone(),
+                package_dir: dst,
+                enabled: true,
+                load_order: self.data.mods.len(),
+                installed_at: Timestamp::now(),
+                target_archives,
+                patch_count,
+            };
+            self.data.mods.push(record.clone());
+            self.save()?;
+            Ok(record)
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build_archive_tree(
+    grouped: BTreeMap<String, Vec<(String, PathBuf, ModPatch)>>,
+    max_depth: usize,
+) -> ModResult<BTreeMap<String, ArchiveNode>> {
+    let mut tree: BTreeMap<String, ArchiveNode> = BTreeMap::new();
+    for (spec, patches) in grouped {
+        let chain = parse_archive_chain(&spec, max_depth)?;
+        let outer = chain[0].clone();
+        let nested = &chain[1..];
+        let node = tree.entry(outer).or_default();
+        for item in patches {
+            node.insert(nested, item);
+        }
+    }
+    Ok(tree)
+}
+
+fn find_nested_entry<'a>(archive: &'a Archive, segment: &str) -> ModResult<&'a Entry> {
+    let trimmed = segment.trim();
+    let h_full = parse_entry_hash64(trimmed);
+    let h_stem = trimmed
+        .strip_suffix(".rpf")
+        .or_else(|| trimmed.strip_suffix(".RPF"))
+        .map(name64);
+    let base = trimmed.rsplit_once('/').map(|(_, b)| b).unwrap_or(trimmed);
+    let h_base_stem = base
+        .strip_suffix(".rpf")
+        .or_else(|| base.strip_suffix(".RPF"))
+        .map(name64);
+    let h_base = name64(base);
+
+    archive
+        .entries()
+        .iter()
+        .find(|e| {
+            e.is_nested_rpf()
+                && (e.name64 == h_full
+                    || h_stem.is_some_and(|h| e.name64 == h)
+                    || e.name64 == h_base
+                    || h_base_stem.is_some_and(|h| e.name64 == h))
+        })
+        .ok_or_else(|| {
+            ModError::Precondition(format!(
+                "nested archive '{}' not found in '{}'",
+                segment, archive.path_label
+            ))
+        })
+}
+
+fn build_crypto_options(
+    archive: &Archive,
+    opts: &DeployOptions,
+    keys: &dyn KeyProvider,
+) -> ModResult<Option<RebuildCryptoOptions<'static>>> {
+    if !opts.reencrypt_ctr && !opts.reencrypt_toc {
+        return Ok(None);
+    }
+    if !opts.reencrypt_toc {
+        return Ok(Some(RebuildCryptoOptions {
+            encrypt_toc: false,
+            reencrypt_ctr: true,
+            outer_iv: [0u8; 16],
+            chunk1_key_id: 0,
+            chunk1_iv: [0u8; 16],
+            rsa_private_key: None,
+        }));
+    }
+    let outer_iv = keys.toc_iv(4).map_err(|e| {
+        ModError::Precondition(format!("cannot re-encrypt TOC (missing IV 4): {e}"))
+    })?;
+    keys.encrypt_tables().map_err(|e| {
+        ModError::Precondition(format!("cannot re-encrypt TOC (missing tables): {e}"))
+    })?;
+    keys.encrypt_key(TOC_KEY_DEFAULT).map_err(|e| {
+        ModError::Precondition(format!("cannot re-encrypt TOC (missing outer key): {e}"))
+    })?;
+    let (chunk1_key_id, chunk1_iv) = match archive.toc.chunk_key {
+        Some(ck) => (ck.key_id, ck.iv),
+        None => (TOC_KEY_DEFAULT, outer_iv),
+    };
+    keys.encrypt_key(chunk1_key_id).map_err(|e| {
+        ModError::Precondition(format!(
+            "cannot re-encrypt TOC (missing chunk1 key 0x{chunk1_key_id:08X}): {e}"
+        ))
+    })?;
+    Ok(Some(RebuildCryptoOptions {
+        encrypt_toc: true,
+        reencrypt_ctr: opts.reencrypt_ctr,
+        outer_iv,
+        chunk1_key_id,
+        chunk1_iv,
+        rsa_private_key: None,
+    }))
+}
+
+fn check_deploy_node(
+    archive: &Archive,
+    node: &ArchiveNode,
+    keys: &dyn KeyProvider,
+) -> (String, Vec<String>) {
+    let mut refusals = Vec::new();
+    let mut edits = match resolve_edits_for_archive(archive, &node.patches, keys) {
+        Ok(e) => e,
+        Err(e) => return ("refused".into(), vec![e.to_string()]),
+    };
+
+    for (seg, child_node) in &node.children {
+        let entry = match find_nested_entry(archive, seg) {
+            Ok(e) => e,
+            Err(e) => {
+                refusals.push(e.to_string());
+                continue;
+            }
+        };
+        if edits
+            .iter()
+            .any(|ed| ed.name64 == entry.name64 && ed.type_id == Some(entry.location.type_id))
+        {
+            refusals.push(format!(
+                "conflicting patch: nested archive '{seg}' is both replaced directly and patched inside"
+            ));
+            continue;
+        }
+        let child_bytes = match archive.read_entry(entry, keys) {
+            Ok(b) => b,
+            Err(e) => {
+                refusals.push(format!("{seg}: {e}"));
+                continue;
+            }
+        };
+        let child_arch = match Archive::open_bytes(child_bytes.clone(), seg, keys) {
+            Ok(a) => a,
+            Err(e) => {
+                refusals.push(format!("{seg}: {e}"));
+                continue;
+            }
+        };
+        let (child_mode, child_refusals) = check_deploy_node(&child_arch, child_node, keys);
+        if child_mode == "refused" {
+            for r in child_refusals {
+                refusals.push(format!("{seg}: {r}"));
+            }
+        }
+        drop(child_arch);
+        edits.push(ArchiveEdit {
+            name64: entry.name64,
+            joaat: entry.joaat,
+            type_id: Some(entry.location.type_id),
+            payload: child_bytes,
+            new_virtual_size: None,
+            allow_add: false,
+        });
+    }
+
+    let plan = check_edits(archive, &edits);
+    if !plan.can_rebuild {
+        refusals.extend(plan.refusals);
+    }
+    if !refusals.is_empty() {
+        ("refused".into(), refusals)
+    } else if node.children.is_empty() && plan.can_patch_in_place {
+        ("in_place_signed".into(), Vec::new())
+    } else {
+        ("full_rebuild".into(), Vec::new())
+    }
+}
+
+fn apply_nested_node(
+    archive: &Archive,
+    node: &ArchiveNode,
+    opts: &DeployOptions,
+    keys: &dyn KeyProvider,
+    work_dir: &Path,
+) -> ModResult<Vec<ArchiveEdit>> {
+    let mut edits = resolve_edits_for_archive(archive, &node.patches, keys)?;
+    for (seg, child_node) in &node.children {
+        let entry = find_nested_entry(archive, seg)?;
+        if edits
+            .iter()
+            .any(|ed| ed.name64 == entry.name64 && ed.type_id == Some(entry.location.type_id))
+        {
+            return Err(ModError::Precondition(format!(
+                "conflicting patch: nested archive '{seg}' is both replaced directly and patched inside"
+            )));
+        }
+        let child_bytes = archive.read_entry(entry, keys)?;
+        let child_arch = Archive::open_bytes(child_bytes, seg, keys)?;
+        let child_edits = apply_nested_node(&child_arch, child_node, opts, keys, work_dir)?;
+        let child_crypto = build_crypto_options(&child_arch, opts, keys)?;
+        let child_out = work_dir.join(format!("nested_{}.rpf", Uuid::new_v4()));
+        let res = rebuild_archive(
+            &child_arch,
+            &child_edits,
+            &child_out,
+            keys,
+            child_crypto.as_ref(),
+        );
+        drop(child_arch);
+        if let Err(e) = res {
+            let _ = fs::remove_file(&child_out);
+            return Err(e.into());
+        }
+        let rebuilt_bytes = fs::read(&child_out)?;
+        let _ = fs::remove_file(&child_out);
+        edits.push(ArchiveEdit {
+            name64: entry.name64,
+            joaat: entry.joaat,
+            type_id: Some(entry.location.type_id),
+            payload: rebuilt_bytes,
+            new_virtual_size: None,
+            allow_add: false,
+        });
+    }
+    Ok(edits)
 }
 
 /// Resolve and auto-merge structural patches targeting entries inside `archive`.
@@ -1017,6 +1408,193 @@ mod security_tests {
         assert!(
             !out_dir.path().join("a.rpf").exists(),
             "a.rpf must be rolled back"
+        );
+    }
+
+    #[test]
+    fn nested_two_level_rpf_preflight_deploy_and_rollback() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+        let h_msg = name64("data/msg.txt");
+        let h_leaf = name64("leaf");
+        let h_mid = name64("mid");
+
+        let orig_msg = b"hello from deep nested archive!".to_vec();
+        let (msg_stored, msg_chunks) = encode_chunks(&orig_msg, 3, 0x1_0000).unwrap();
+        let leaf_bytes = build_rpf9_bytes(
+            10,
+            0x7A00,
+            vec![WriteItem {
+                name64: h_msg,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: orig_msg.len() as u64,
+                stored_bytes: msg_stored,
+                chunk_format: Some(3),
+                chunks: msg_chunks,
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let mut leaf_padded = leaf_bytes.clone();
+        if !leaf_padded.len().is_multiple_of(16) {
+            leaf_padded.resize(leaf_padded.len().next_multiple_of(16), 0);
+        }
+        let mid_bytes = build_rpf9_bytes(
+            20,
+            0x7A00,
+            vec![WriteItem {
+                name64: h_leaf,
+                joaat: None,
+                type_id: 0,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: leaf_bytes.len() as u64,
+                stored_bytes: leaf_padded,
+                chunk_format: None,
+                chunks: Vec::new(),
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let mut mid_padded = mid_bytes.clone();
+        if !mid_padded.len().is_multiple_of(16) {
+            mid_padded.resize(mid_padded.len().next_multiple_of(16), 0);
+        }
+        let outer_bytes = build_rpf9_bytes(
+            30,
+            0x7A00,
+            vec![WriteItem {
+                name64: h_mid,
+                joaat: None,
+                type_id: 0,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: mid_bytes.len() as u64,
+                stored_bytes: mid_padded,
+                chunk_format: None,
+                chunks: Vec::new(),
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let outer_path = game.path().join("outer.rpf");
+        fs::write(&outer_path, &outer_bytes).unwrap();
+
+        let m_dir = profile.path().join("nested_mod");
+        fs::create_dir_all(&m_dir).unwrap();
+        let man = ModManifest {
+            meta: crate::manifest::ModMeta {
+                name: "DeepNestedMod".into(),
+                version: "1.0.0".into(),
+                description: "Patches 2-level nested RPF".into(),
+                author: "".into(),
+                target_archive: "outer.rpf::mid.rpf::leaf.rpf".into(),
+            },
+            patch: vec![ModPatch {
+                archive: None,
+                path: "data/msg.txt".into(),
+                type_id: Some(0xFF),
+                base_sha256: Some(sha256_hex(&orig_msg)),
+                file: None,
+                op: vec![PatchOp::Text {
+                    find: "deep nested".into(),
+                    replace: "REPACKED BOTTOM-UP!".into(),
+                    count: 1,
+                }],
+            }],
+        };
+        man.save(&m_dir.join("mod.toml")).unwrap();
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&m_dir).unwrap();
+
+        // Depth cap refuses 2-level chain when max_nested_depth == 1.
+        assert!(mgr
+            .check_deploy_with_depth(game.path(), &NoKeyProvider, 1)
+            .is_err());
+
+        let pf = mgr
+            .check_deploy_with_depth(game.path(), &NoKeyProvider, 8)
+            .unwrap();
+        assert!(pf.ok, "preflight failed: {:?}", pf.errors);
+        assert_eq!(pf.archives.len(), 1);
+        assert_eq!(pf.archives[0].archive, "outer.rpf");
+        assert_eq!(pf.archives[0].mode, "full_rebuild");
+
+        // Same-dir deploy + 3-level read-back + rollback.
+        let receipt = mgr
+            .deploy_with_options(
+                game.path(),
+                game.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: true,
+                    reencrypt_ctr: false,
+                    reencrypt_toc: false,
+                    max_nested_depth: 8,
+                },
+            )
+            .unwrap();
+
+        let outer_after = Archive::open_file(&outer_path, &NoKeyProvider).unwrap();
+        let mid_e = outer_after.find_entry_by_name64(h_mid).unwrap();
+        let mid_arch = Archive::open_bytes(
+            outer_after.read_entry(mid_e, &NoKeyProvider).unwrap(),
+            "mid.rpf",
+            &NoKeyProvider,
+        )
+        .unwrap();
+        let leaf_e = mid_arch.find_entry_by_name64(h_leaf).unwrap();
+        let leaf_arch = Archive::open_bytes(
+            mid_arch.read_entry(leaf_e, &NoKeyProvider).unwrap(),
+            "leaf.rpf",
+            &NoKeyProvider,
+        )
+        .unwrap();
+        let msg_e = leaf_arch.find_entry_by_name64(h_msg).unwrap();
+        assert_eq!(
+            leaf_arch.read_entry(msg_e, &NoKeyProvider).unwrap(),
+            b"hello from REPACKED BOTTOM-UP! archive!"
+        );
+        drop(leaf_arch);
+        drop(mid_arch);
+        drop(outer_after);
+
+        assert!(mgr.rollback(&receipt.id).unwrap());
+        let outer_restored = Archive::open_file(&outer_path, &NoKeyProvider).unwrap();
+        let mid_e2 = outer_restored.find_entry_by_name64(h_mid).unwrap();
+        let mid_arch2 = Archive::open_bytes(
+            outer_restored.read_entry(mid_e2, &NoKeyProvider).unwrap(),
+            "mid.rpf",
+            &NoKeyProvider,
+        )
+        .unwrap();
+        let leaf_e2 = mid_arch2.find_entry_by_name64(h_leaf).unwrap();
+        let leaf_arch2 = Archive::open_bytes(
+            mid_arch2.read_entry(leaf_e2, &NoKeyProvider).unwrap(),
+            "leaf.rpf",
+            &NoKeyProvider,
+        )
+        .unwrap();
+        let msg_e2 = leaf_arch2.find_entry_by_name64(h_msg).unwrap();
+        assert_eq!(
+            leaf_arch2.read_entry(msg_e2, &NoKeyProvider).unwrap(),
+            orig_msg
         );
     }
 }

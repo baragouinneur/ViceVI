@@ -19,8 +19,18 @@ pub struct StagedChange {
     pub kind: String, // "raw" | "texture" | "text" | "gxt" | "audio"
     pub base_sha256: String,
     pub staged_file: PathBuf,
+    #[serde(default)]
+    pub orig_file: Option<PathBuf>,
     pub new_size: u64,
     pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportModStats {
+    pub out_dir: PathBuf,
+    pub total_patches: usize,
+    pub structural_patches: usize,
+    pub binary_patches: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,6 +92,12 @@ impl EditWorkspace {
         let staged_file = staged_dir.join(format!("{id}.bin"));
         fs::write(&staged_file, new_payload)?;
 
+        // Preserve vanilla original bytes on first stage so iterative edits still diff from vanilla.
+        let orig_file = staged_dir.join(format!("{id}.orig.bin"));
+        if !orig_file.exists() {
+            fs::write(&orig_file, original_payload)?;
+        }
+
         let change = StagedChange {
             id: id.clone(),
             archive_rel_path: archive_rel_path.to_string(),
@@ -91,6 +107,7 @@ impl EditWorkspace {
             kind: kind.to_string(),
             base_sha256: sha256_hex(original_payload),
             staged_file,
+            orig_file: Some(orig_file),
             new_size: new_payload.len() as u64,
             updated_at: Timestamp::now(),
         };
@@ -109,6 +126,11 @@ impl EditWorkspace {
             let drop_it = c.archive_rel_path == archive_rel_path && c.id == id;
             if drop_it {
                 to_remove.push(c.staged_file.clone());
+                if let Some(ref orig) = c.orig_file {
+                    to_remove.push(orig.clone());
+                } else {
+                    to_remove.push(c.staged_file.with_file_name(format!("{}.orig.bin", c.id)));
+                }
             }
             !drop_it
         });
@@ -122,12 +144,18 @@ impl EditWorkspace {
     pub fn clear_all(&mut self) -> ModResult<()> {
         for c in &self.state.changes {
             let _ = fs::remove_file(&c.staged_file);
+            if let Some(ref orig) = c.orig_file {
+                let _ = fs::remove_file(orig);
+            } else {
+                let _ = fs::remove_file(c.staged_file.with_file_name(format!("{}.orig.bin", c.id)));
+            }
         }
         self.state.changes.clear();
         self.save()
     }
 
-    /// Export staged Edit Mode changes into a shareable `mod.toml` package directory.
+    /// Export staged Edit Mode changes into a shareable `mod.toml` package directory,
+    /// preferring minimal structural patches (XML/JSON/GXT) when `prefer_structural` is true.
     pub fn export_as_mod_package(
         &self,
         mod_name: &str,
@@ -135,20 +163,66 @@ impl EditWorkspace {
         description: &str,
         out_dir: &Path,
     ) -> ModResult<PathBuf> {
-        fs::create_dir_all(out_dir.join("files"))?;
+        self.export_as_mod_package_with_options(mod_name, version, description, out_dir, true)
+            .map(|s| s.out_dir)
+    }
+
+    /// Export staged Edit Mode changes with explicit control over structural auto-diff generation.
+    pub fn export_as_mod_package_with_options(
+        &self,
+        mod_name: &str,
+        version: &str,
+        description: &str,
+        out_dir: &Path,
+        prefer_structural: bool,
+    ) -> ModResult<ExportModStats> {
+        fs::create_dir_all(out_dir)?;
         let mut patches = Vec::new();
+        let mut structural_patches = 0usize;
+        let mut binary_patches = 0usize;
+
         for (idx, ch) in self.state.changes.iter().enumerate() {
-            let rel = format!("files/{idx}_{}.bin", ch.id);
-            fs::copy(&ch.staged_file, out_dir.join(&rel))?;
-            patches.push(ModPatch {
-                // Export canonical hash so typed extensions and custom labels never mismatch on deploy.
-                path: ch.entry_name64_hex.clone(),
-                archive: Some(ch.archive_rel_path.clone()),
-                type_id: Some(ch.type_id),
-                base_sha256: Some(ch.base_sha256.clone()),
-                file: Some(rel),
-                op: Vec::new(),
-            });
+            let maybe_ops = if prefer_structural {
+                let orig_path = ch.orig_file.clone().unwrap_or_else(|| {
+                    ch.staged_file.with_file_name(format!("{}.orig.bin", ch.id))
+                });
+                if orig_path.exists() {
+                    let orig_bytes = fs::read(&orig_path)?;
+                    let new_bytes = fs::read(&ch.staged_file)?;
+                    crate::diff_gen::generate_structural_ops(&ch.kind, &orig_bytes, &new_bytes)
+                        .filter(|ops| !ops.is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ops) = maybe_ops {
+                structural_patches += 1;
+                patches.push(ModPatch {
+                    path: ch.entry_name64_hex.clone(),
+                    archive: Some(ch.archive_rel_path.clone()),
+                    type_id: Some(ch.type_id),
+                    base_sha256: Some(ch.base_sha256.clone()),
+                    file: None,
+                    op: ops,
+                });
+            } else {
+                binary_patches += 1;
+                fs::create_dir_all(out_dir.join("files"))?;
+                let rel = format!("files/{idx}_{}.bin", ch.id);
+                fs::copy(&ch.staged_file, out_dir.join(&rel))?;
+                patches.push(ModPatch {
+                    // Export canonical hash so typed extensions and custom labels never mismatch on deploy.
+                    path: ch.entry_name64_hex.clone(),
+                    archive: Some(ch.archive_rel_path.clone()),
+                    type_id: Some(ch.type_id),
+                    base_sha256: Some(ch.base_sha256.clone()),
+                    file: Some(rel),
+                    op: Vec::new(),
+                });
+            }
         }
         let target_archive = self
             .state
@@ -167,6 +241,11 @@ impl EditWorkspace {
             patch: patches,
         };
         manifest.save(&out_dir.join("mod.toml"))?;
-        Ok(out_dir.to_path_buf())
+        Ok(ExportModStats {
+            out_dir: out_dir.to_path_buf(),
+            total_patches: structural_patches + binary_patches,
+            structural_patches,
+            binary_patches,
+        })
     }
 }

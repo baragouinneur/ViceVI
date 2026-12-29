@@ -21,6 +21,8 @@ interface StatusBarProps {
   isPreviewMode: boolean;
   isOnboarding?: boolean;
   detectedCount?: number;
+  researchMode?: boolean;
+  onOpenResearchSettings?: () => void;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
@@ -40,6 +42,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   isPreviewMode,
   isOnboarding = false,
   detectedCount = 0,
+  researchMode = false,
+  onOpenResearchSettings,
 }) => {
   const { t, locale } = useI18n();
   const [showWarnings, setShowWarnings] = useState(false);
@@ -86,6 +90,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             {t("status.devSandbox")}
           </span>
         ) : null}
+        {researchMode && (
+          <button
+            type="button"
+            className="pill pill-amber pill-mono"
+            style={{ padding: "1px 6px", fontSize: 10, cursor: "pointer", border: "1px solid rgba(245,158,11,0.5)" }}
+            onClick={onOpenResearchSettings}
+            title={t("research.badgeTitle")}
+          >
+            {t("research.badgeShort")}
+          </button>
+        )}
       </div>
 
       <div className="status-center">

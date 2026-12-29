@@ -151,6 +151,7 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     let keys = MemoryKeyProvider::from_discovered("synthetic", keymat);
     let crypto_opts = RebuildCryptoOptions {
         encrypt_toc: true,
+        reencrypt_ctr: false,
         outer_iv,
         chunk1_key_id: INNER_KEY_ID,
         chunk1_iv: inner_iv,

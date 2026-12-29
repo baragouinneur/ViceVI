@@ -1,7 +1,8 @@
 import React, { Suspense, useEffect, useState } from "react";
-import { Download, Edit2, Check, X, Layers, Box, GitCompareArrows } from "lucide-react";
+import { Download, Edit2, Check, X, Layers, Box, GitCompareArrows, FlaskConical } from "lucide-react";
+import { viceviApi } from "../api/vicevi";
 import { useI18n } from "../i18n";
-import type { AssetPreview, EntryRow, ExportedAudioStream } from "../types/vicevi";
+import type { AssetPreview, EntryRow, ExportedAudioStream, ResearchReport } from "../types/vicevi";
 import {
   assetKindLabel,
   assetKindShort,
@@ -11,6 +12,7 @@ import {
 } from "../utils/format";
 import { AudioInspector } from "./inspector/AudioInspector";
 import { RawHexInspector } from "./inspector/RawHexInspector";
+import { ResearchInspector } from "./inspector/ResearchInspector";
 import { TextureInspector } from "./inspector/TextureInspector";
 import { TextMetadataInspector } from "./inspector/TextMetadataInspector";
 import { TextTableInspector } from "./inspector/TextTableInspector";
@@ -20,10 +22,12 @@ const LazyModelInspector = React.lazy(() =>
 );
 
 interface InspectorPaneProps {
+  profileId?: string;
   entry: EntryRow | null;
   preview: AssetPreview | null;
   loading: boolean;
   editMode: boolean;
+  researchMode?: boolean;
   isStaged?: boolean;
   dragActive?: boolean;
   renameSignal?: number;
@@ -50,10 +54,12 @@ interface InspectorPaneProps {
 }
 
 export const InspectorPane: React.FC<InspectorPaneProps> = ({
+  profileId,
   entry,
   preview,
   loading,
   editMode,
+  researchMode = false,
   isStaged = false,
   dragActive = false,
   renameSignal = 0,
@@ -77,11 +83,50 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   const { t, locale } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
+  const [inspectorTab, setInspectorTab] = useState<"preview" | "research">("preview");
+  const [researchReport, setResearchReport] = useState<ResearchReport | null>(null);
+  const [researchLoading, setResearchLoading] = useState(false);
+  const [researchError, setResearchError] = useState<string | null>(null);
 
   useEffect(() => {
     setRenaming(false);
     setLabelDraft(entry?.display_name ?? "");
-  }, [entry?.name64_hex, entry?.display_name]);
+    setResearchReport(null);
+    setResearchError(null);
+  }, [entry?.name64_hex, entry?.display_name, entry?.archive_path]);
+
+  useEffect(() => {
+    if (!researchMode && inspectorTab === "research") {
+      setInspectorTab("preview");
+    }
+  }, [researchMode, inspectorTab]);
+
+  useEffect(() => {
+    if (!researchMode || inspectorTab !== "research" || !entry || !profileId) return;
+    let cancelled = false;
+    setResearchLoading(true);
+    setResearchError(null);
+    viceviApi
+      .inspectEntryResearch(
+        profileId,
+        entry.archive_path,
+        entry.name64_hex,
+        entry.type_id,
+        entry.asset_kind
+      )
+      .then((res) => {
+        if (!cancelled) setResearchReport(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setResearchError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setResearchLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [researchMode, inspectorTab, entry, profileId]);
 
   useEffect(() => {
     if (renameSignal > 0 && entry) {
@@ -183,105 +228,139 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
           </span>
         </div>
 
-        {isStaged && onOpenDiff && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "7px 10px",
-              borderRadius: "var(--radius-md)",
-              background: "var(--accent-soft)",
-              border: "1px solid var(--accent-border)",
-            }}
-          >
-            <span className="mono" style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
-              {t("inspector.stagedPath")}
-            </span>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenDiff}>
-              <GitCompareArrows size={12} />
-              <span>{t("inspector.compareStaged")}</span>
+        {researchMode && (
+          <div className="segmented" role="tablist" aria-label={t("research.tabLabel")}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "preview"}
+              className={`segmented-btn ${inspectorTab === "preview" ? "active" : ""}`}
+              onClick={() => setInspectorTab("preview")}
+            >
+              <span>{t("inspector.tabPreview")}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "research"}
+              className={`segmented-btn ${inspectorTab === "research" ? "active" : ""}`}
+              onClick={() => setInspectorTab("research")}
+            >
+              <FlaskConical size={11} color="#fbbf24" />
+              <span>{t("research.badgeShort")}</span>
             </button>
           </div>
         )}
 
-        {loading && (
-          <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
-            {t("inspector.decoding")}
-          </div>
-        )}
-
-        {!loading && preview?.payload.type === "textures" && (
-          <TextureInspector
-            textures={preview.payload.textures}
-            totalTextures={preview.payload.total_textures}
-            offset={preview.payload.offset}
-            editable={preview.editable}
-            warnings={preview.warnings}
-            dragActive={dragActive}
-            onExportDds={onExportTextureDds}
-            onReplaceTexture={onReplaceTexture}
-            onPageTextures={onPageTextures}
-            onActiveIndexChange={onActiveTextureIndexChange}
-            onAutoResizeChange={onTextureAutoResizeChange}
+        {researchMode && inspectorTab === "research" ? (
+          <ResearchInspector
+            report={researchReport}
+            loading={researchLoading}
+            error={researchError}
           />
-        )}
-
-        {!loading && preview?.payload.type === "model" && (
-          <Suspense
-            fallback={
-              <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
-                {t("inspector.loading3d")}
+        ) : (
+          <>
+            {isStaged && onOpenDiff && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "7px 10px",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--accent-border)",
+                }}
+              >
+                <span className="mono" style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
+                  {t("inspector.stagedPath")}
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenDiff}>
+                  <GitCompareArrows size={12} />
+                  <span>{t("inspector.compareStaged")}</span>
+                </button>
               </div>
-            }
-          >
-            <LazyModelInspector
-              filename={entry.display_name}
-              summary={preview.payload.summary}
-              glbBase64={preview.payload.glb_base64}
-              onRequestExpand={onOpenExpandedModel}
-            />
-          </Suspense>
-        )}
+            )}
 
-        {!loading && preview?.payload.type === "text" && (
-          <TextMetadataInspector
-            language={preview.payload.language}
-            content={preview.payload.content}
-            editable={preview.editable}
-            editMode={editMode}
-            warnings={preview.warnings}
-            onStageEdit={onStageTextEdit}
-          />
-        )}
+            {loading && (
+              <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
+                {t("inspector.decoding")}
+              </div>
+            )}
 
-        {!loading && preview?.payload.type === "text_table" && (
-          <TextTableInspector
-            entries={preview.payload.entries}
-            groups={preview.payload.groups}
-            stringPages={preview.payload.string_pages}
-            editMode={editMode}
-            onStageJson={onStageTextEdit}
-          />
-        )}
+            {!loading && preview?.payload.type === "textures" && (
+              <TextureInspector
+                textures={preview.payload.textures}
+                totalTextures={preview.payload.total_textures}
+                offset={preview.payload.offset}
+                editable={preview.editable}
+                warnings={preview.warnings}
+                dragActive={dragActive}
+                onExportDds={onExportTextureDds}
+                onReplaceTexture={onReplaceTexture}
+                onPageTextures={onPageTextures}
+                onActiveIndexChange={onActiveTextureIndexChange}
+                onAutoResizeChange={onTextureAutoResizeChange}
+              />
+            )}
 
-        {!loading && preview?.payload.type === "audio" && (
-          <AudioInspector
-            streams={preview.payload.streams}
-            dragActive={dragActive}
-            onExportStream={onExportAudioStream}
-            onReplaceStreamWav={onReplaceAudioWav}
-            onActiveStreamChange={onActiveAudioStreamChange}
-          />
-        )}
+            {!loading && preview?.payload.type === "model" && (
+              <Suspense
+                fallback={
+                  <div className="preview-frame" style={{ padding: 28, textAlign: "center", fontSize: 12, color: "var(--muted)" }}>
+                    {t("inspector.loading3d")}
+                  </div>
+                }
+              >
+                <LazyModelInspector
+                  filename={entry.display_name}
+                  summary={preview.payload.summary}
+                  glbBase64={preview.payload.glb_base64}
+                  onRequestExpand={onOpenExpandedModel}
+                />
+              </Suspense>
+            )}
 
-        {!loading && preview?.payload.type === "raw" && (
-          <RawHexInspector
-            info={preview.payload.info}
-            onPageHex={onPageHex}
-            onReplaceRawBin={onReplaceRawBin}
-          />
+            {!loading && preview?.payload.type === "text" && (
+              <TextMetadataInspector
+                language={preview.payload.language}
+                content={preview.payload.content}
+                editable={preview.editable}
+                editMode={editMode}
+                warnings={preview.warnings}
+                onStageEdit={onStageTextEdit}
+              />
+            )}
+
+            {!loading && preview?.payload.type === "text_table" && (
+              <TextTableInspector
+                entries={preview.payload.entries}
+                groups={preview.payload.groups}
+                stringPages={preview.payload.string_pages}
+                editMode={editMode}
+                onStageJson={onStageTextEdit}
+              />
+            )}
+
+            {!loading && preview?.payload.type === "audio" && (
+              <AudioInspector
+                streams={preview.payload.streams}
+                dragActive={dragActive}
+                onExportStream={onExportAudioStream}
+                onReplaceStreamWav={onReplaceAudioWav}
+                onActiveStreamChange={onActiveAudioStreamChange}
+              />
+            )}
+
+            {!loading && preview?.payload.type === "raw" && (
+              <RawHexInspector
+                info={preview.payload.info}
+                onPageHex={onPageHex}
+                onReplaceRawBin={onReplaceRawBin}
+              />
+            )}
+          </>
         )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

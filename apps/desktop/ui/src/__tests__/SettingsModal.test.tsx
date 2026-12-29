@@ -57,8 +57,8 @@ function renderSettings(overrides: Partial<React.ComponentProps<typeof SettingsM
     }),
     onFullReindex: vi.fn(),
     onCheckForUpdates: vi.fn().mockResolvedValue({
-      current_version: "0.4.0",
-      latest_version: "0.4.0",
+      current_version: "0.4.5",
+      latest_version: "0.4.5",
       update_available: false,
       status: "up_to_date",
       message: "Up to date",

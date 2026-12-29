@@ -6,8 +6,10 @@ use crate::hash::entry_stored_digest;
 use crate::header::{Header, HEADER_SIZE};
 use crate::read::Archive;
 use crate::toc::{
-    align_up, align_up_u64, Entry, StorageForm, CHUNK_ID_SIGNATURE, CHUNK_ID_TOC_KEY,
-    CHUNK_ID_TYPES, COL_CHUNKS, COL_DIGEST, COL_JOAAT, COL_LOC_24, COL_LOC_RESOURCE, COL_NAME64,
+    align_up, align_up_u64, Entry, PreservedArrayColumn, PreservedInlineColumn,
+    PreservedSectionBChunk, StorageForm, CHUNK_ID_SIGNATURE, CHUNK_ID_TOC_KEY, CHUNK_ID_TYPES,
+    COL_CHUNKS, COL_CIPHER, COL_DIGEST, COL_GROUP_TAG, COL_JOAAT, COL_LOC_24, COL_LOC_RESOURCE,
+    COL_NAME64,
 };
 use crate::verify::compute_entry_stored_digest_streaming;
 use crate::{RpfError, RpfResult};
@@ -22,7 +24,18 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use vicevi_crypto::{cbc_encrypt, KeyProvider, PlatformProfile, TOC_KEY_DEFAULT};
+use vicevi_crypto::{
+    cbc_encrypt, ctr_stripes, FileCipherParams, KeyProvider, PlatformProfile, TOC_KEY_DEFAULT,
+};
+
+/// Verbatim TOC metadata carried across a rebuild when entry indices remain unchanged.
+#[derive(Debug, Default)]
+pub struct PreservedTocExtras<'a> {
+    pub section_b_chunks: &'a [PreservedSectionBChunk],
+    pub inline_columns: &'a [PreservedInlineColumn],
+    pub array_columns: &'a [PreservedArrayColumn],
+    pub preserve_entry_order: bool,
+}
 
 /// A replacement or addition targeting an entry in an RPF9 archive.
 #[derive(Debug, Clone)]
@@ -61,9 +74,11 @@ pub struct EditPlan {
 
 /// Optional signing + encryption configuration (used by `vicevi-fixtures` synthetic generator
 /// or explicit user-owned keys). By default, `rebuild_archive` emits a clean cleartext TOC
-/// (`toc_cipher = 0`), matching `vicerpf` writing conventions.
+/// (`toc_cipher = 0`), untouched CTR entries remain encrypted verbatim, and modified entries
+/// are written in cleartext unless `reencrypt_ctr` is true.
 pub struct RebuildCryptoOptions<'a> {
     pub encrypt_toc: bool,
+    pub reencrypt_ctr: bool,
     pub outer_iv: [u8; 16],
     pub chunk1_key_id: u32,
     pub chunk1_iv: [u8; 16],
@@ -318,19 +333,9 @@ pub fn check_edits(archive: &Archive, edits: &[ArchiveEdit]) -> EditPlan {
             archive.toc.unknown_columns.len()
         ));
     }
-    if archive.toc.has_array_columns {
+    if archive.toc.has_unpreserved_array_columns {
         refusals.push(
-            "archive contains out-of-line array TOC columns that are not yet preserved; refusing rebuild to avoid corruption".into(),
-        );
-    }
-    if archive.toc.has_extra_inline_columns {
-        refusals.push(
-            "archive contains extra inline TOC columns that are not yet preserved; refusing rebuild to avoid corruption".into(),
-        );
-    }
-    if archive.toc.has_group_tag_column {
-        refusals.push(
-            "archive contains group_tag TOC column that is not yet preserved; refusing rebuild to avoid corruption".into(),
+            "archive contains out-of-line array TOC columns that could not be parsed verbatim; refusing rebuild to avoid corruption".into(),
         );
     }
     if !archive.toc.unpreserved_section_b_chunks.is_empty() {
@@ -339,11 +344,10 @@ pub fn check_edits(archive: &Archive, edits: &[ArchiveEdit]) -> EditPlan {
             archive.toc.unpreserved_section_b_chunks
         ));
     }
-    if archive.toc.has_cipher_column || archive.entries().iter().any(|e| e.cipher.is_some()) {
-        refusals.push(
-            "archive contains CTR-encrypted entries; refusing rebuild until CTR write support is implemented".into(),
-        );
-    }
+
+    let has_indexed_metadata = !archive.toc.preserved_section_b_chunks.is_empty()
+        || !archive.toc.preserved_array_columns.is_empty()
+        || !archive.toc.preserved_inline_columns.is_empty();
 
     let mut can_patch_in_place = true;
     for edit in edits {
@@ -414,14 +418,29 @@ pub fn check_edits(archive: &Archive, edits: &[ArchiveEdit]) -> EditPlan {
             }
         } else if edit.allow_add {
             can_patch_in_place = false;
-            let padded = align_up(edit.payload.len(), 16) as u64;
-            plan_entries.push(EditPlanEntry {
-                name64: edit.name64,
-                mode: "add".into(),
-                old_stored_size: 0,
-                new_stored_size: padded,
-                reason: None,
-            });
+            if has_indexed_metadata {
+                let msg = format!(
+                    "cannot add entry 0x{:016X} to archive with indexed Section B chunks or preserved extra TOC columns",
+                    edit.name64
+                );
+                refusals.push(msg.clone());
+                plan_entries.push(EditPlanEntry {
+                    name64: edit.name64,
+                    mode: "refused".into(),
+                    old_stored_size: 0,
+                    new_stored_size: 0,
+                    reason: Some(msg),
+                });
+            } else {
+                let padded = align_up(edit.payload.len(), 16) as u64;
+                plan_entries.push(EditPlanEntry {
+                    name64: edit.name64,
+                    mode: "add".into(),
+                    old_stored_size: 0,
+                    new_stored_size: padded,
+                    reason: None,
+                });
+            }
         } else {
             let msg = format!("entry 0x{:016X} not found in archive", edit.name64);
             refusals.push(msg.clone());
@@ -528,6 +547,8 @@ struct StreamWriteItem {
     decoded_size: u64,
     stored_len: u64,
     digest: u64,
+    cipher: Option<FileCipherParams>,
+    group_tag: Option<u64>,
     chunk_format: Option<u8>,
     chunks: Vec<ChunkDesc>,
     source: EntryPayloadSource,
@@ -557,6 +578,8 @@ pub fn rebuild_archive(
     let mut consumed = BTreeSet::new();
     let mut items = Vec::with_capacity(archive.entries().len() + edits.len());
 
+    let reencrypt_ctr = crypto_opts.is_some_and(|o| o.reencrypt_ctr);
+
     for old in archive.entries() {
         let matched = edit_map
             .get(&(old.name64, Some(old.location.type_id)))
@@ -565,7 +588,34 @@ pub fn rebuild_archive(
 
         if let Some(edit) = matched {
             consumed.insert((edit.name64, edit.type_id));
-            let (stored, chunks, fmt, vw, pw) = encode_replacement_for_entry(old, edit)?;
+            let (mut stored, chunks, fmt, vw, pw) = encode_replacement_for_entry(old, edit)?;
+            let out_cipher = if reencrypt_ctr {
+                if let Some(c) = old.cipher {
+                    if c.alg != 0x11 {
+                        return Err(RpfError::Crypto(format!(
+                            "unsupported file cipher alg 0x{:04X} for re-encrypt",
+                            c.alg
+                        )));
+                    }
+                    let enc_tables = keys
+                        .encrypt_tables()
+                        .map_err(|e| RpfError::Crypto(e.to_string()))?;
+                    let enc_key = keys
+                        .encrypt_key(c.key_id)
+                        .map_err(|e| RpfError::Crypto(e.to_string()))?;
+                    let target_slice = if old.is_resource {
+                        &mut stored[RESOURCE_LEAD_BYTES..]
+                    } else {
+                        &mut stored[..]
+                    };
+                    ctr_stripes(enc_tables, enc_key, &c, target_slice);
+                    Some(c)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let digest = entry_stored_digest(&stored);
             items.push(StreamWriteItem {
                 name64: old.name64,
@@ -578,6 +628,8 @@ pub fn rebuild_archive(
                 decoded_size: edit.payload.len() as u64,
                 stored_len: stored.len() as u64,
                 digest,
+                cipher: out_cipher,
+                group_tag: old.group_tag,
                 chunk_format: fmt,
                 chunks,
                 source: EntryPayloadSource::Owned(stored),
@@ -598,6 +650,8 @@ pub fn rebuild_archive(
                 decoded_size: old.location.decoded_size,
                 stored_len: old.location.stored_size,
                 digest,
+                cipher: old.cipher,
+                group_tag: old.group_tag,
                 chunk_format: old.chunk_format,
                 chunks: old.chunks.clone(),
                 source: EntryPayloadSource::ArchiveSlice {
@@ -609,10 +663,12 @@ pub fn rebuild_archive(
     }
 
     // Handle added entries.
+    let mut added_any = false;
     for edit in edits {
         if consumed.contains(&(edit.name64, edit.type_id)) || !edit.allow_add {
             continue;
         }
+        added_any = true;
         let type_id = edit.type_id.unwrap_or(0xFF);
         let (stored_bytes, chunks, chunk_format) = if type_id == 0 {
             let mut b = edit.payload.clone();
@@ -637,11 +693,20 @@ pub fn rebuild_archive(
             decoded_size: edit.payload.len() as u64,
             stored_len: stored_bytes.len() as u64,
             digest,
+            cipher: None,
+            group_tag: None,
             chunk_format,
             chunks,
             source: EntryPayloadSource::Owned(stored_bytes),
         });
     }
+
+    let preserved_extras = PreservedTocExtras {
+        section_b_chunks: &archive.toc.preserved_section_b_chunks,
+        inline_columns: &archive.toc.preserved_inline_columns,
+        array_columns: &archive.toc.preserved_array_columns,
+        preserve_entry_order: !added_any,
+    };
 
     let (front, offsets, total_size) = assemble_front_and_offsets(
         archive.header().archive_id,
@@ -649,6 +714,7 @@ pub fn rebuild_archive(
         &mut items,
         keys,
         crypto_opts,
+        Some(&preserved_extras),
     )?;
 
     // Atomic streaming write via temp file in same directory + read-back verification.
@@ -745,6 +811,18 @@ pub fn build_rpf9_bytes(
     keys: &dyn KeyProvider,
     crypto_opts: Option<&RebuildCryptoOptions<'_>>,
 ) -> RpfResult<Vec<u8>> {
+    build_rpf9_bytes_with_extras(archive_id, platform_tag, items, keys, crypto_opts, None)
+}
+
+/// Build an RPF9 archive byte image with optional preserved Section B chunks and extra TOC columns.
+pub fn build_rpf9_bytes_with_extras(
+    archive_id: u64,
+    platform_tag: u16,
+    items: Vec<WriteItem>,
+    keys: &dyn KeyProvider,
+    crypto_opts: Option<&RebuildCryptoOptions<'_>>,
+    preserved: Option<&PreservedTocExtras<'_>>,
+) -> RpfResult<Vec<u8>> {
     let mut stream_items: Vec<StreamWriteItem> = items
         .into_iter()
         .map(|it| {
@@ -761,6 +839,8 @@ pub fn build_rpf9_bytes(
                 decoded_size: it.decoded_size,
                 stored_len,
                 digest,
+                cipher: None,
+                group_tag: None,
                 chunk_format: it.chunk_format,
                 chunks: it.chunks,
                 source: EntryPayloadSource::Owned(it.stored_bytes),
@@ -774,6 +854,7 @@ pub fn build_rpf9_bytes(
         &mut stream_items,
         keys,
         crypto_opts,
+        preserved,
     )?;
 
     let total_usize = usize::try_from(total_size)
@@ -790,21 +871,30 @@ pub fn build_rpf9_bytes(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum ExtraColRef<'a> {
+    Inline(&'a PreservedInlineColumn),
+    Array(&'a PreservedArrayColumn),
+}
+
 fn assemble_front_and_offsets(
     archive_id: u64,
     platform_tag: u16,
     items: &mut [StreamWriteItem],
     keys: &dyn KeyProvider,
     crypto_opts: Option<&RebuildCryptoOptions<'_>>,
+    preserved: Option<&PreservedTocExtras<'_>>,
 ) -> RpfResult<(Vec<u8>, Vec<u64>, u64)> {
     let profile = PlatformProfile::xbox_series();
+    let preserve_order = preserved.is_some_and(|p| p.preserve_entry_order);
 
-    // Canonical retail binary-search sort order (FORMAT.md):
-    // entries without JOAAT come first sorted by name64; then entries with JOAAT sorted by u32.
-    items.sort_by_key(|it| match it.joaat {
-        None => (0u8, it.name64),
-        Some(j) => (1u8, j as u64),
-    });
+    // Canonical retail binary-search sort order when entry order isn't locked by preserved metadata.
+    if !preserve_order {
+        items.sort_by_key(|it| match it.joaat {
+            None => (0u8, it.name64),
+            Some(j) => (1u8, j as u64),
+        });
+    }
 
     for it in items.iter() {
         if it.stored_len % 16 != 0 {
@@ -819,6 +909,8 @@ fn assemble_front_and_offsets(
     let has_resource = items.iter().any(|i| i.is_resource);
     let has_regular = items.iter().any(|i| !i.is_resource);
     let has_joaat = items.iter().any(|i| i.joaat.is_some());
+    let has_cipher = items.iter().any(|i| i.cipher.is_some());
+    let has_group_tag = items.iter().any(|i| i.group_tag.is_some());
     let has_chunks = items.iter().any(|i| !i.chunks.is_empty());
 
     let types_set: BTreeSet<u8> = items.iter().map(|i| i.type_id).collect();
@@ -830,21 +922,64 @@ fn assemble_front_and_offsets(
         ))
     })?;
 
-    // Decide columns: keep clean canonical layout (main + digest trailer).
-    let mut main_col_hashes: Vec<(u64, u16)> = vec![(COL_NAME64, 8)];
+    // Collect preserved extra columns partitioned into main vs trailer.
+    let mut main_extras: Vec<ExtraColRef<'_>> = Vec::new();
+    let mut trailer_extras: Vec<ExtraColRef<'_>> = Vec::new();
+    if let Some(p) = preserved {
+        for ic in p.inline_columns {
+            if ic.entry_indices.len() == entry_count {
+                if ic.is_trailer {
+                    trailer_extras.push(ExtraColRef::Inline(ic));
+                } else {
+                    main_extras.push(ExtraColRef::Inline(ic));
+                }
+            }
+        }
+        for ac in p.array_columns {
+            if ac.entry_indices.len() == entry_count {
+                if ac.is_trailer {
+                    trailer_extras.push(ExtraColRef::Array(ac));
+                } else {
+                    main_extras.push(ExtraColRef::Array(ac));
+                }
+            }
+        }
+    }
+
+    // Main columns: core + optional cipher/group_tag + preserved main extras.
+    let mut main_col_hashes: Vec<(u64, u16, u32)> = vec![(COL_NAME64, 8, 0)];
     if has_joaat {
-        main_col_hashes.push((COL_JOAAT, 4));
+        main_col_hashes.push((COL_JOAAT, 4, 0));
     }
     if has_regular {
-        main_col_hashes.push((COL_LOC_24, 24));
+        main_col_hashes.push((COL_LOC_24, 24, 0));
     }
     if has_resource {
-        main_col_hashes.push((COL_LOC_RESOURCE, 20));
+        main_col_hashes.push((COL_LOC_RESOURCE, 20, 0));
+    }
+    if has_cipher {
+        main_col_hashes.push((COL_CIPHER, 64, 0));
+    }
+    if has_group_tag {
+        main_col_hashes.push((COL_GROUP_TAG, 8, 0));
     }
     if has_chunks {
-        main_col_hashes.push((COL_CHUNKS, 8));
+        main_col_hashes.push((COL_CHUNKS, 8, 0));
     }
-    let trailer_col_hashes: Vec<(u64, u16)> = vec![(COL_DIGEST, 8)];
+    for ex in &main_extras {
+        match ex {
+            ExtraColRef::Inline(ic) => main_col_hashes.push((ic.hash, ic.stride, ic.extra)),
+            ExtraColRef::Array(ac) => main_col_hashes.push((ac.hash, 8, ac.extra)),
+        }
+    }
+
+    let mut trailer_col_hashes: Vec<(u64, u16, u32)> = vec![(COL_DIGEST, 8, 0)];
+    for ex in &trailer_extras {
+        match ex {
+            ExtraColRef::Inline(ic) => trailer_col_hashes.push((ic.hash, ic.stride, ic.extra)),
+            ExtraColRef::Array(ac) => trailer_col_hashes.push((ac.hash, 8, ac.extra)),
+        }
+    }
 
     let total_cols = main_col_hashes.len() + trailer_col_hashes.len();
     let index_width: u8 = if entry_count < 0xFF {
@@ -858,7 +993,7 @@ fn assemble_front_and_offsets(
     let encrypt_toc = crypto_opts.is_some_and(|o| o.encrypt_toc);
     let sign_toc = crypto_opts.is_some_and(|o| o.rsa_private_key.is_some());
 
-    // Section A chunks: [1: key] (if enc), [6: signature] (if sign), [9: types].
+    // Section A chunks: [1: key] (if enc), [6: signature] (if sign), [9: types], [3/4/11 preserved].
     let mut chunk_ids: Vec<(u16, Vec<u8>)> = Vec::new();
     let mut sig_rel_in_b = 0usize;
     if encrypt_toc {
@@ -880,8 +1015,17 @@ fn assemble_front_and_offsets(
     c9.push(types_len_u8);
     c9.extend_from_slice(&types_vec);
     c9.resize(align_up(c9.len(), 16), 0);
-    let c9_len = c9.len();
+    let mut sec_b_stream2_len = c9.len();
     chunk_ids.push((CHUNK_ID_TYPES, c9));
+
+    if let Some(p) = preserved {
+        for ch in p.section_b_chunks {
+            let mut raw = ch.raw_bytes.clone();
+            raw.resize(align_up(raw.len(), 16), 0);
+            sec_b_stream2_len += raw.len();
+            chunk_ids.push((ch.id, raw));
+        }
+    }
 
     let sec_a_len = align_up(chunk_ids.len() * 8, 16);
     let mut sec_b = Vec::new();
@@ -900,8 +1044,12 @@ fn assemble_front_and_offsets(
     let sec_b_len = align_up(sec_b.len(), 16);
     sec_b.resize(sec_b_len, 0);
 
-    // When encrypting+signing, stream 1 covers A + B up to chunk 9 (so chunk 9 is in stream 2).
-    let sec_b_tail_len = if encrypt_toc { c9_len as u32 } else { 0u32 };
+    // When encrypting+signing, stream 1 covers A + chunk 1 + chunk 6; stream 2 covers chunk 9 + preserved chunks.
+    let sec_b_tail_len = if encrypt_toc {
+        sec_b_stream2_len as u32
+    } else {
+        0u32
+    };
 
     let sec_a_start = HEADER_SIZE;
     let sec_b_start = sec_a_start + sec_a_len;
@@ -911,26 +1059,51 @@ fn assemble_front_and_offsets(
     let sec_d_len = entry_count * main_col_hashes.len() * index_width as usize;
     let sec_e_start = align_up(sec_d_start + sec_d_len, 8);
 
-    // Build main column values (Section E) and out-of-line chunk tables.
+    // Build main column values (Section E) and out-of-line chunk/array tables.
     let mut col_e_data = Vec::new();
-    let mut col_e_descs: Vec<(u64, u32, u32, u16)> = Vec::new(); // (hash, count, offset, stride)
+    let mut col_e_descs: Vec<(u64, u32, u32, u16, u32)> = Vec::new(); // (hash, count, offset, stride, extra)
     let mut main_indices: Vec<Vec<Option<u32>>> =
         vec![vec![None; main_col_hashes.len()]; entry_count];
 
     let mut chunk_table_rel_base = 0usize;
-    let mut chunk_table_bytes = Vec::new();
-    for (ci, &(hash, stride)) in main_col_hashes.iter().enumerate() {
+    let mut pending_main_arrays: Vec<(usize, &PreservedArrayColumn)> = Vec::new();
+
+    for (ci, &(hash, stride, extra)) in main_col_hashes.iter().enumerate() {
         let data_off = u32::try_from(col_e_data.len())
             .map_err(|_| RpfError::WriteRefused("TOC section E exceeds 4 GiB".into()))?;
         if hash == COL_CHUNKS {
             col_e_data.resize(col_e_data.len() + entry_count * 8, 0);
-            col_e_descs.push((hash, entry_count as u32, data_off, stride));
+            col_e_descs.push((hash, entry_count as u32, data_off, stride, extra));
             for (ei, it) in items.iter().enumerate() {
                 if !it.chunks.is_empty() {
                     main_indices[ei][ci] = Some(ei as u32);
                 }
             }
             chunk_table_rel_base = data_off as usize;
+        } else if let Some(ex) = main_extras.iter().find(|e| match e {
+            ExtraColRef::Inline(ic) => ic.hash == hash,
+            ExtraColRef::Array(ac) => ac.hash == hash,
+        }) {
+            match ex {
+                ExtraColRef::Inline(ic) => {
+                    for v in &ic.values {
+                        col_e_data.extend_from_slice(v);
+                    }
+                    for (ei, idx) in ic.entry_indices.iter().enumerate() {
+                        main_indices[ei][ci] = *idx;
+                    }
+                    col_e_descs.push((hash, ic.values.len() as u32, data_off, ic.stride, ic.extra));
+                }
+                ExtraColRef::Array(ac) => {
+                    let slot_base = col_e_data.len();
+                    col_e_data.resize(slot_base + ac.slots.len() * 8, 0);
+                    for (ei, idx) in ac.entry_indices.iter().enumerate() {
+                        main_indices[ei][ci] = *idx;
+                    }
+                    pending_main_arrays.push((slot_base, ac));
+                    col_e_descs.push((hash, ac.slots.len() as u32, data_off, 8, ac.extra));
+                }
+            }
         } else {
             let mut val_count = 0u32;
             for (ei, it) in items.iter().enumerate() {
@@ -959,15 +1132,39 @@ fn assemble_front_and_offsets(
                         main_indices[ei][ci] = Some(val_count);
                         val_count += 1;
                     }
+                    COL_CIPHER => {
+                        if let Some(c) = it.cipher {
+                            let mut rec = [0u8; 64];
+                            rec[0..4].copy_from_slice(&c.key_id.to_le_bytes());
+                            rec[4..6].copy_from_slice(&c.alg.to_le_bytes());
+                            rec[6..22].copy_from_slice(&c.iv);
+                            rec[0x18..0x20].copy_from_slice(&c.head.to_le_bytes());
+                            rec[0x20..0x28].copy_from_slice(&c.enc.to_le_bytes());
+                            rec[0x28..0x30].copy_from_slice(&c.skip.to_le_bytes());
+                            rec[0x30..0x38].copy_from_slice(&c.tail.to_le_bytes());
+                            rec[0x38..0x3C].copy_from_slice(&c.flags.to_le_bytes());
+                            col_e_data.extend_from_slice(&rec);
+                            main_indices[ei][ci] = Some(val_count);
+                            val_count += 1;
+                        }
+                    }
+                    COL_GROUP_TAG => {
+                        if let Some(gt) = it.group_tag {
+                            col_e_data.extend_from_slice(&gt.to_le_bytes());
+                            main_indices[ei][ci] = Some(val_count);
+                            val_count += 1;
+                        }
+                    }
                     _ => {}
                 }
             }
-            col_e_descs.push((hash, val_count, data_off, stride));
+            col_e_descs.push((hash, val_count, data_off, stride, extra));
         }
     }
 
     let chunk_run_start = align_up(col_e_data.len(), 8);
     col_e_data.resize(chunk_run_start, 0);
+    let mut chunk_table_bytes = Vec::new();
 
     if has_chunks {
         for (ei, it) in items.iter().enumerate() {
@@ -997,16 +1194,61 @@ fn assemble_front_and_offsets(
         }
     }
     col_e_data.extend_from_slice(&chunk_table_bytes);
+    write_preserved_array_payloads(&mut col_e_data, &pending_main_arrays)?;
     let toc_end = align_up(sec_e_start + col_e_data.len(), 16);
 
-    // Trailer: digest column over stored bytes (already computed streamingly).
+    // Trailer: digest column + preserved trailer extras.
     let trailer_idx_start = toc_end;
     let trailer_idx_len = entry_count * trailer_col_hashes.len() * index_width as usize;
     let trailer_data_start = align_up(trailer_idx_start + trailer_idx_len, 8);
     let mut trailer_data = Vec::with_capacity(entry_count * 8);
-    for it in items.iter() {
-        trailer_data.extend_from_slice(&it.digest.to_le_bytes());
+    let mut trailer_descs: Vec<(u64, u32, u32, u16, u32)> = Vec::new();
+    let mut trailer_indices: Vec<Vec<Option<u32>>> =
+        vec![vec![None; trailer_col_hashes.len()]; entry_count];
+    let mut pending_trailer_arrays: Vec<(usize, &PreservedArrayColumn)> = Vec::new();
+
+    for (ti, &(hash, stride, extra)) in trailer_col_hashes.iter().enumerate() {
+        let data_off = u32::try_from(trailer_data.len())
+            .map_err(|_| RpfError::WriteRefused("TOC trailer exceeds 4 GiB".into()))?;
+        if hash == COL_DIGEST {
+            for (ei, it) in items.iter().enumerate() {
+                trailer_data.extend_from_slice(&it.digest.to_le_bytes());
+                trailer_indices[ei][ti] = Some(ei as u32);
+            }
+            trailer_descs.push((hash, entry_count as u32, data_off, stride, extra));
+        } else if let Some(ex) = trailer_extras.iter().find(|e| match e {
+            ExtraColRef::Inline(ic) => ic.hash == hash,
+            ExtraColRef::Array(ac) => ac.hash == hash,
+        }) {
+            match ex {
+                ExtraColRef::Inline(ic) => {
+                    for v in &ic.values {
+                        trailer_data.extend_from_slice(v);
+                    }
+                    for (ei, idx) in ic.entry_indices.iter().enumerate() {
+                        trailer_indices[ei][ti] = *idx;
+                    }
+                    trailer_descs.push((
+                        hash,
+                        ic.values.len() as u32,
+                        data_off,
+                        ic.stride,
+                        ic.extra,
+                    ));
+                }
+                ExtraColRef::Array(ac) => {
+                    let slot_base = trailer_data.len();
+                    trailer_data.resize(slot_base + ac.slots.len() * 8, 0);
+                    for (ei, idx) in ac.entry_indices.iter().enumerate() {
+                        trailer_indices[ei][ti] = *idx;
+                    }
+                    pending_trailer_arrays.push((slot_base, ac));
+                    trailer_descs.push((hash, ac.slots.len() as u32, data_off, 8, ac.extra));
+                }
+            }
+        }
     }
+    write_preserved_array_payloads(&mut trailer_data, &pending_trailer_arrays)?;
     let front_size = align_up(trailer_data_start + trailer_data.len(), 16);
 
     // Layout payload bytes starting at 4 KiB boundary after TOC.
@@ -1034,7 +1276,7 @@ fn assemble_front_and_offsets(
     }
 
     // Patch location column values now that offsets are finalized.
-    for (ci, &(hash, stride)) in main_col_hashes.iter().enumerate() {
+    for (ci, &(hash, stride, _)) in main_col_hashes.iter().enumerate() {
         let base_off = col_e_descs[ci].2 as usize;
         for (ei, it) in items.iter().enumerate() {
             let Some(vi) = main_indices[ei][ci] else {
@@ -1090,21 +1332,23 @@ fn assemble_front_and_offsets(
     front[sec_b_start..sec_b_start + sec_b.len()].copy_from_slice(&sec_b);
 
     // Section C descriptors.
-    for (ci, &(hash, count, data_off, stride)) in col_e_descs.iter().enumerate() {
+    for (ci, &(hash, count, data_off, stride, extra)) in col_e_descs.iter().enumerate() {
         let o = sec_c_start + ci * 24;
         front[o..o + 8].copy_from_slice(&hash.to_le_bytes());
         front[o + 8..o + 12].copy_from_slice(&count.to_le_bytes());
         front[o + 12..o + 16].copy_from_slice(&data_off.to_le_bytes());
         front[o + 16..o + 18].copy_from_slice(&stride.to_le_bytes());
         front[o + 18..o + 20].copy_from_slice(&0u16.to_le_bytes());
+        front[o + 20..o + 24].copy_from_slice(&extra.to_le_bytes());
     }
-    for (ti, &(hash, stride)) in trailer_col_hashes.iter().enumerate() {
+    for (ti, &(hash, count, data_off, stride, extra)) in trailer_descs.iter().enumerate() {
         let o = sec_c_start + (main_col_hashes.len() + ti) * 24;
         front[o..o + 8].copy_from_slice(&hash.to_le_bytes());
-        front[o + 8..o + 12].copy_from_slice(&(entry_count as u32).to_le_bytes());
-        front[o + 12..o + 16].copy_from_slice(&0u32.to_le_bytes());
+        front[o + 8..o + 12].copy_from_slice(&count.to_le_bytes());
+        front[o + 12..o + 16].copy_from_slice(&data_off.to_le_bytes());
         front[o + 16..o + 18].copy_from_slice(&stride.to_le_bytes());
         front[o + 18..o + 20].copy_from_slice(&1u16.to_le_bytes());
+        front[o + 20..o + 24].copy_from_slice(&extra.to_le_bytes());
     }
 
     // Section D indices.
@@ -1117,9 +1361,11 @@ fn assemble_front_and_offsets(
     front[sec_e_start..sec_e_start + col_e_data.len()].copy_from_slice(&col_e_data);
 
     // Trailer indices & values.
-    for ei in 0..entry_count {
-        let o = trailer_idx_start + ei * index_width as usize;
-        write_index(&mut front, o, index_width, Some(ei as u32));
+    for (ei, row) in trailer_indices.iter().enumerate() {
+        for (ti, val) in row.iter().enumerate() {
+            let o = trailer_idx_start + (ei * trailer_col_hashes.len() + ti) * index_width as usize;
+            write_index(&mut front, o, index_width, *val);
+        }
     }
     front[trailer_data_start..trailer_data_start + trailer_data.len()]
         .copy_from_slice(&trailer_data);
@@ -1205,6 +1451,39 @@ fn assemble_front_and_offsets(
 
     let _ = profile;
     Ok((front, offsets, payload_cursor))
+}
+
+fn write_preserved_array_payloads(
+    buf: &mut Vec<u8>,
+    pending: &[(usize, &PreservedArrayColumn)],
+) -> RpfResult<()> {
+    for &(slot_base, ac) in pending {
+        for (vi, slot) in ac.slots.iter().enumerate() {
+            let slot_off = slot_base + vi * 8;
+            let count = if slot.elem_size == 0 {
+                0u16
+            } else {
+                u16::try_from(slot.raw_elements.len() / slot.elem_size as usize).map_err(|_| {
+                    RpfError::WriteRefused("preserved array column slot count overflow".into())
+                })?
+            };
+            let rel = if slot.raw_elements.is_empty() {
+                0u32
+            } else {
+                let target_off = align_up(buf.len(), 8);
+                buf.resize(target_off, 0);
+                buf.extend_from_slice(&slot.raw_elements);
+                u32::try_from(target_off - slot_off).map_err(|_| {
+                    RpfError::WriteRefused("preserved array column rel offset overflow".into())
+                })?
+            };
+            buf[slot_off..slot_off + 4].copy_from_slice(&rel.to_le_bytes());
+            buf[slot_off + 4..slot_off + 6].copy_from_slice(&count.to_le_bytes());
+            buf[slot_off + 6] = slot.elem_size;
+            buf[slot_off + 7] = slot.meta_byte;
+        }
+    }
+    Ok(())
 }
 
 fn write_index(buf: &mut [u8], off: usize, width: u8, val: Option<u32>) {
@@ -1331,14 +1610,409 @@ mod tests {
         .unwrap();
 
         let mut arch = Archive::open_bytes(bytes, "retail.rpf", &NoKeyProvider).unwrap();
-        arch.toc.has_cipher_column = true;
-        arch.toc.has_array_columns = true;
-        arch.toc.has_extra_inline_columns = true;
-        arch.toc.has_group_tag_column = true;
-        arch.toc.unpreserved_section_b_chunks = vec![3, 11];
+        arch.toc.unknown_columns = vec![0xDEAD_BEEF_CAFE_BABE];
+        arch.toc.has_unpreserved_array_columns = true;
+        arch.toc.unpreserved_section_b_chunks = vec![99];
         let plan = check_edits(&arch, &[]);
         assert!(!plan.can_rebuild);
-        assert_eq!(plan.refusals.len(), 5);
+        assert_eq!(plan.refusals.len(), 3);
+
+        // Adding entries is refused when indexed Section B chunks or preserved columns exist.
+        arch.toc.unknown_columns.clear();
+        arch.toc.has_unpreserved_array_columns = false;
+        arch.toc.unpreserved_section_b_chunks.clear();
+        arch.toc
+            .preserved_section_b_chunks
+            .push(PreservedSectionBChunk {
+                id: 3,
+                raw_bytes: vec![0x11; 16],
+            });
+        let add_plan = check_edits(
+            &arch,
+            &[ArchiveEdit {
+                name64: name64("new.txt"),
+                joaat: None,
+                type_id: Some(0xFF),
+                payload: b"new".to_vec(),
+                new_virtual_size: None,
+                allow_add: true,
+            }],
+        );
+        assert!(!add_plan.can_rebuild);
+        assert_eq!(add_plan.entries.len(), 1);
+        assert_eq!(add_plan.entries[0].mode, "refused");
+    }
+
+    #[test]
+    fn round_trip_preserves_retail_columns_section_b_and_entry_order() {
+        use crate::toc::{
+            PreservedArraySlot, CHUNK_ID_LINKED, CHUNK_ID_MAP_KINDS, KNOWN_ARRAY_COLS,
+            KNOWN_EXTRA_INLINE_COLS,
+        };
+
+        // Intentionally pick names whose hashes are out of ascending order when ordered [first, second].
+        let h_a = 0x9000_0000_0000_0002u64;
+        let h_b = 0x1000_0000_0000_0001u64;
+        let p_a = b"entry A original content".to_vec();
+        let p_b = b"entry B untouched content!".to_vec();
+        let (s_a, c_a) = encode_chunks(&p_a, 3, 0x1_0000).unwrap();
+        let (s_b, c_b) = encode_chunks(&p_b, 3, 0x1_0000).unwrap();
+
+        let sec_b = vec![
+            PreservedSectionBChunk {
+                id: CHUNK_ID_LINKED,
+                raw_bytes: vec![0x33u8; 16],
+            },
+            PreservedSectionBChunk {
+                id: CHUNK_ID_MAP_KINDS,
+                raw_bytes: (0u8..16u8).collect(),
+            },
+        ];
+        let inline_cols = vec![
+            PreservedInlineColumn {
+                hash: KNOWN_EXTRA_INLINE_COLS[0], // 28B collision box
+                stride: 28,
+                is_trailer: false,
+                extra: 0x1234,
+                values: vec![vec![0xA1u8; 28], vec![0xB2u8; 28]],
+                entry_indices: vec![Some(0), Some(1)],
+            },
+            PreservedInlineColumn {
+                hash: KNOWN_EXTRA_INLINE_COLS[1], // 4B zmap parent joaat
+                stride: 4,
+                is_trailer: false,
+                extra: 0,
+                values: vec![0xCAFE_BABEu32.to_le_bytes().to_vec()],
+                entry_indices: vec![Some(0), None],
+            },
+        ];
+        let array_cols = vec![PreservedArrayColumn {
+            hash: KNOWN_ARRAY_COLS[0],
+            is_trailer: false,
+            extra: 0x55,
+            slots: vec![
+                PreservedArraySlot {
+                    elem_size: 4,
+                    meta_byte: 0x07,
+                    raw_elements: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                },
+                PreservedArraySlot {
+                    elem_size: 4,
+                    meta_byte: 0x00,
+                    raw_elements: Vec::new(),
+                },
+            ],
+            entry_indices: vec![Some(0), Some(1)],
+        }];
+        let extras = PreservedTocExtras {
+            section_b_chunks: &sec_b,
+            inline_columns: &inline_cols,
+            array_columns: &array_cols,
+            preserve_entry_order: true,
+        };
+
+        let mut items = vec![
+            StreamWriteItem {
+                name64: h_a,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: p_a.len() as u64,
+                stored_len: s_a.len() as u64,
+                digest: entry_stored_digest(&s_a),
+                cipher: None,
+                group_tag: Some(0xDEAD_0001_0002_0003),
+                chunk_format: Some(3),
+                chunks: c_a,
+                source: EntryPayloadSource::Owned(s_a.clone()),
+            },
+            StreamWriteItem {
+                name64: h_b,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: p_b.len() as u64,
+                stored_len: s_b.len() as u64,
+                digest: entry_stored_digest(&s_b),
+                cipher: None,
+                group_tag: Some(0xFEED_0004_0005_0006),
+                chunk_format: Some(3),
+                chunks: c_b,
+                source: EntryPayloadSource::Owned(s_b.clone()),
+            },
+        ];
+
+        let (front, offsets, total_size) =
+            assemble_front_and_offsets(7, 0x7A00, &mut items, &NoKeyProvider, None, Some(&extras))
+                .unwrap();
+        let mut raw = vec![0u8; total_size as usize];
+        raw[..front.len()].copy_from_slice(&front);
+        for (i, it) in items.iter().enumerate() {
+            if let EntryPayloadSource::Owned(ref b) = it.source {
+                let off = offsets[i] as usize;
+                raw[off..off + b.len()].copy_from_slice(b);
+            }
+        }
+
+        let arch = Archive::open_bytes(raw, "retail_meta.rpf", &NoKeyProvider).unwrap();
+        assert_eq!(arch.entries()[0].name64, h_a);
+        assert_eq!(arch.entries()[1].name64, h_b);
+        assert_eq!(arch.entries()[0].group_tag, Some(0xDEAD_0001_0002_0003));
+        assert_eq!(arch.entries()[1].group_tag, Some(0xFEED_0004_0005_0006));
+        assert_eq!(arch.toc.preserved_section_b_chunks, sec_b);
+        assert_eq!(arch.toc.preserved_inline_columns, inline_cols);
+        assert_eq!(arch.toc.preserved_array_columns, array_cols);
+        assert!(arch.toc.unknown_columns.is_empty());
+        assert!(!arch.toc.has_unpreserved_array_columns);
+        assert!(arch.toc.unpreserved_section_b_chunks.is_empty());
+
+        // Adding a new entry must be refused on this archive.
+        assert!(
+            !check_edits(
+                &arch,
+                &[ArchiveEdit {
+                    name64: 0x2222,
+                    joaat: None,
+                    type_id: Some(0xFF),
+                    payload: b"extra".to_vec(),
+                    new_virtual_size: None,
+                    allow_add: true,
+                }],
+            )
+            .can_rebuild
+        );
+
+        // Replacing entry A preserves order, group tags, extra columns, array columns, and Section B chunks.
+        let dir = tempdir().unwrap();
+        let out_path = dir.path().join("rebuilt_retail.rpf");
+        let new_a = b"entry A replaced with much longer payload so offsets shift cleanly!".to_vec();
+        rebuild_archive(
+            &arch,
+            &[ArchiveEdit {
+                name64: h_a,
+                joaat: None,
+                type_id: Some(0xFF),
+                payload: new_a.clone(),
+                new_virtual_size: None,
+                allow_add: false,
+            }],
+            &out_path,
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+
+        let reopened = Archive::open_file(&out_path, &NoKeyProvider).unwrap();
+        assert!(verify_archive(&reopened, &NoKeyProvider, true).is_ok());
+        assert_eq!(reopened.entries()[0].name64, h_a);
+        assert_eq!(reopened.entries()[1].name64, h_b);
+        assert_eq!(reopened.entries()[0].group_tag, Some(0xDEAD_0001_0002_0003));
+        assert_eq!(reopened.entries()[1].group_tag, Some(0xFEED_0004_0005_0006));
+        assert_eq!(reopened.toc.preserved_section_b_chunks, sec_b);
+        assert_eq!(reopened.toc.preserved_inline_columns, inline_cols);
+        assert_eq!(reopened.toc.preserved_array_columns, array_cols);
+        assert_eq!(
+            reopened
+                .read_entry(&reopened.entries()[0], &NoKeyProvider)
+                .unwrap(),
+            new_a
+        );
+        assert_eq!(
+            reopened
+                .read_entry(&reopened.entries()[1], &NoKeyProvider)
+                .unwrap(),
+            p_b
+        );
+    }
+
+    #[test]
+    fn round_trip_preserves_untouched_ctr_and_supports_reencrypt_ctr() {
+        use vicevi_crypto::{
+            exe_scanner::DiscoveredKeyMaterial, KeyBlob, MemoryKeyProvider, TableSet,
+        };
+
+        const FILE_KEY_ID: u32 = 0x2000_0001;
+        let raw_key = [0x5Au8; 32];
+        let mut decrypt_keys = HashMap::new();
+        let mut encrypt_keys = HashMap::new();
+        decrypt_keys.insert(FILE_KEY_ID, KeyBlob::from_standard_aes256_decrypt(&raw_key));
+        encrypt_keys.insert(FILE_KEY_ID, KeyBlob::from_standard_aes256_encrypt(&raw_key));
+        let keys = MemoryKeyProvider::from_discovered(
+            "test-ctr",
+            DiscoveredKeyMaterial {
+                exe_sha256: String::new(),
+                image_base: 0,
+                decrypt_tables: Some(TableSet::standard_decrypt()),
+                encrypt_tables: Some(TableSet::standard_encrypt()),
+                decrypt_keys,
+                encrypt_keys,
+                toc_ivs: HashMap::new(),
+                rsa_public_keys_der: HashMap::new(),
+            },
+        );
+
+        let h1 = name64("secret_edit.txt");
+        let h2 = name64("secret_keep.txt");
+        let p1 = b"first ctr payload before replacement!!!!".to_vec();
+        let p2 = b"second ctr payload must remain encrypted!".to_vec();
+        let (mut s1, c1) = encode_chunks(&p1, 3, 0x1_0000).unwrap();
+        let (mut s2, c2) = encode_chunks(&p2, 3, 0x1_0000).unwrap();
+
+        let cipher1 = FileCipherParams {
+            key_id: FILE_KEY_ID,
+            alg: 0x11,
+            iv: [0x12u8; 16],
+            head: 16,
+            enc: 16,
+            skip: 0,
+            tail: 0,
+            flags: 0,
+        };
+        let cipher2 = FileCipherParams {
+            key_id: FILE_KEY_ID,
+            alg: 0x11,
+            iv: [0x34u8; 16],
+            head: 16,
+            enc: 16,
+            skip: 0,
+            tail: 0,
+            flags: 0,
+        };
+        let s1_plain_orig = s1.clone();
+        let s2_plain_orig = s2.clone();
+        ctr_stripes(
+            keys.encrypt_tables().unwrap(),
+            keys.encrypt_key(FILE_KEY_ID).unwrap(),
+            &cipher1,
+            &mut s1,
+        );
+        ctr_stripes(
+            keys.encrypt_tables().unwrap(),
+            keys.encrypt_key(FILE_KEY_ID).unwrap(),
+            &cipher2,
+            &mut s2,
+        );
+        assert_ne!(s1, s1_plain_orig);
+        assert_ne!(s2, s2_plain_orig);
+        let s2_cipher_orig = s2.clone();
+
+        let mut items = vec![
+            StreamWriteItem {
+                name64: h1,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: p1.len() as u64,
+                stored_len: s1.len() as u64,
+                digest: entry_stored_digest(&s1),
+                cipher: Some(cipher1),
+                group_tag: None,
+                chunk_format: Some(3),
+                chunks: c1,
+                source: EntryPayloadSource::Owned(s1),
+            },
+            StreamWriteItem {
+                name64: h2,
+                joaat: None,
+                type_id: 0xFF,
+                deflate_flag: 0,
+                is_resource: false,
+                virtual_word: None,
+                physical_word: None,
+                decoded_size: p2.len() as u64,
+                stored_len: s2.len() as u64,
+                digest: entry_stored_digest(&s2),
+                cipher: Some(cipher2),
+                group_tag: None,
+                chunk_format: Some(3),
+                chunks: c2,
+                source: EntryPayloadSource::Owned(s2),
+            },
+        ];
+
+        let (front, offsets, total_size) =
+            assemble_front_and_offsets(9, 0x7A00, &mut items, &keys, None, None).unwrap();
+        let mut raw = vec![0u8; total_size as usize];
+        raw[..front.len()].copy_from_slice(&front);
+        for (i, it) in items.iter().enumerate() {
+            if let EntryPayloadSource::Owned(ref b) = it.source {
+                let off = offsets[i] as usize;
+                raw[off..off + b.len()].copy_from_slice(b);
+            }
+        }
+
+        let arch = Archive::open_bytes(raw, "ctr.rpf", &keys).unwrap();
+        assert_eq!(
+            arch.read_entry(arch.find_entry_by_name64(h1).unwrap(), &keys)
+                .unwrap(),
+            p1
+        );
+        assert_eq!(
+            arch.read_entry(arch.find_entry_by_name64(h2).unwrap(), &keys)
+                .unwrap(),
+            p2
+        );
+
+        let dir = tempdir().unwrap();
+        let new_p1 = b"replaced ctr entry payload (longer text for offset shift)".to_vec();
+        let edit = ArchiveEdit {
+            name64: h1,
+            joaat: None,
+            type_id: Some(0xFF),
+            payload: new_p1.clone(),
+            new_virtual_size: None,
+            allow_add: false,
+        };
+
+        // 1) Default mode: untouched stays CTR-encrypted bit-exact; edited is written cleartext.
+        let out_default = dir.path().join("ctr_default.rpf");
+        rebuild_archive(
+            &arch,
+            std::slice::from_ref(&edit),
+            &out_default,
+            &keys,
+            None,
+        )
+        .unwrap();
+        let re_def = Archive::open_file(&out_default, &keys).unwrap();
+        assert!(verify_archive(&re_def, &keys, true).is_ok());
+        let e1_def = re_def.find_entry_by_name64(h1).unwrap();
+        let e2_def = re_def.find_entry_by_name64(h2).unwrap();
+        assert!(e1_def.cipher.is_none());
+        assert_eq!(e2_def.cipher, Some(cipher2));
+        let e2_raw = re_def.read_raw_stored(e2_def).unwrap();
+        assert_eq!(e2_raw, s2_cipher_orig);
+        assert_eq!(re_def.read_entry(e1_def, &keys).unwrap(), new_p1);
+        assert_eq!(re_def.read_entry(e2_def, &keys).unwrap(), p2);
+
+        // 2) Opt-in reencrypt_ctr: edited entry is re-encrypted with CTR and reads back cleanly.
+        let out_reenc = dir.path().join("ctr_reenc.rpf");
+        let opts = RebuildCryptoOptions {
+            encrypt_toc: false,
+            reencrypt_ctr: true,
+            outer_iv: [0u8; 16],
+            chunk1_key_id: 0,
+            chunk1_iv: [0u8; 16],
+            rsa_private_key: None,
+        };
+        rebuild_archive(&arch, &[edit], &out_reenc, &keys, Some(&opts)).unwrap();
+        let re_enc = Archive::open_file(&out_reenc, &keys).unwrap();
+        assert!(verify_archive(&re_enc, &keys, true).is_ok());
+        let e1_enc = re_enc.find_entry_by_name64(h1).unwrap();
+        let e2_enc = re_enc.find_entry_by_name64(h2).unwrap();
+        assert_eq!(e1_enc.cipher, Some(cipher1));
+        assert_eq!(e2_enc.cipher, Some(cipher2));
+        assert_eq!(re_enc.read_entry(e1_enc, &keys).unwrap(), new_p1);
+        assert_eq!(re_enc.read_entry(e2_enc, &keys).unwrap(), p2);
     }
 
     #[test]

@@ -1,17 +1,22 @@
 //! Edit Mode workspace, `mod.toml` v2 structural patch engine, conflict detection,
 //! pre-flight verification, atomic deployment, and 1-click rollback.
 
+pub mod diff_gen;
 pub mod manager;
 pub mod manifest;
 pub mod patch;
+pub mod presets;
 pub mod workspace;
 
+pub use diff_gen::generate_structural_ops;
 pub use manager::{
-    ConflictReport, DeployArchivePlan, DeployPreflight, DeployReceipt, InstalledMod, ModManager,
+    ConflictReport, DeployArchivePlan, DeployOptions, DeployPreflight, DeployReceipt, InstalledMod,
+    ModManager,
 };
 pub use manifest::{ModManifest, ModMeta, ModPatch, PatchOp};
-pub use patch::{apply_op, apply_patch, sha256_hex};
-pub use workspace::{ChangeSetState, EditWorkspace, StagedChange};
+pub use patch::{apply_op, apply_patch, parse_archive_chain, sha256_hex};
+pub use presets::{ApplyPresetResult, ModPreset, ModPresetEntry, PresetStore};
+pub use workspace::{ChangeSetState, EditWorkspace, ExportModStats, StagedChange};
 
 use thiserror::Error;
 

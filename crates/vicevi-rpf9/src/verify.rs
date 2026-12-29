@@ -162,26 +162,13 @@ pub fn verify_archive(archive: &Archive, keys: &dyn KeyProvider, deep: bool) -> 
             ),
         });
     }
-    if toc.has_array_columns {
+    if toc.has_unpreserved_array_columns {
         issues.push(VerifyIssue {
             severity: "warning".into(),
             scope: "toc".into(),
-            message: "archive contains out-of-line array TOC columns; rebuilds will be refused"
-                .into(),
-        });
-    }
-    if toc.has_extra_inline_columns {
-        issues.push(VerifyIssue {
-            severity: "warning".into(),
-            scope: "toc".into(),
-            message: "archive contains extra inline TOC columns; rebuilds will be refused".into(),
-        });
-    }
-    if toc.has_group_tag_column {
-        issues.push(VerifyIssue {
-            severity: "warning".into(),
-            scope: "toc".into(),
-            message: "archive contains group_tag TOC column; rebuilds will be refused".into(),
+            message:
+                "archive contains out-of-line array TOC columns that could not be parsed verbatim; rebuilds will be refused"
+                    .into(),
         });
     }
     if !toc.unpreserved_section_b_chunks.is_empty() {
@@ -198,8 +185,7 @@ pub fn verify_archive(archive: &Archive, keys: &dyn KeyProvider, deep: bool) -> 
         issues.push(VerifyIssue {
             severity: "warning".into(),
             scope: "toc".into(),
-            message: "archive contains CTR-encrypted file cipher column; rebuilds will be refused"
-                .into(),
+            message: "archive contains CTR-encrypted entries (untouched entries stay encrypted on rebuild; edited entries decrypt unless re-encrypt is enabled)".into(),
         });
     }
 
