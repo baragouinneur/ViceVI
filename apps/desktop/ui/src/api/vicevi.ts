@@ -409,17 +409,18 @@ export const viceviApi = {
       ? invoke<boolean>("uninstall_mod", { profileId, modId })
       : previewMock.uninstallMod(profileId, modId),
 
-  checkDeploy: (profileId: string) =>
+  checkDeploy: (profileId: string, deployMode?: import("../types/vicevi").DeployTargetMode) =>
     !isUsingPreviewSandbox()
-      ? invoke<DeployPreflight>("check_deploy", { profileId })
-      : previewMock.checkDeploy(),
+      ? invoke<DeployPreflight>("check_deploy", { profileId, deployMode: deployMode ?? null })
+      : previewMock.checkDeploy(deployMode),
 
   deployMods: (
     profileId: string,
     targetDir: string,
     confirmOriginalMutation = false,
     reencryptCtr = false,
-    reencryptToc = false
+    reencryptToc = false,
+    deployMode?: import("../types/vicevi").DeployTargetMode
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<DeployReceipt>("deploy_mods", {
@@ -428,8 +429,9 @@ export const viceviApi = {
           confirmOriginalMutation,
           reencryptCtr,
           reencryptToc,
+          deployMode: deployMode ?? null,
         })
-      : previewMock.deployMods(profileId, targetDir),
+      : previewMock.deployMods(profileId, targetDir, deployMode),
 
   listDeployReceipts: (profileId: string) =>
     !isUsingPreviewSandbox()
@@ -762,6 +764,77 @@ export const viceviApi = {
           destPath: destPath ?? null,
         })
       : previewMock.exportVehicleGlb(entryName64Hex, options),
+
+  inspectExternalNativeSource: (profileId: string, sourcePath: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<import("../types/vicevi").ExternalSourceInspection>(
+          "inspect_external_native_source",
+          { profileId, sourcePath }
+        )
+      : previewMock.inspectExternalNativeSource(sourcePath),
+
+  previewExternalNativeStudio: (
+    profileId: string,
+    sourcePath: string,
+    itemId: string,
+    lodIndex = 0
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<VehicleStudioPayload>("preview_external_native_studio", {
+          profileId,
+          sourcePath,
+          itemId,
+          lodIndex,
+        })
+      : previewMock.previewExternalNativeStudio(sourcePath, itemId, lodIndex),
+
+  applyNativeReplacePack: (
+    profileId: string,
+    sourcePath: string,
+    mappings: import("../types/vicevi").NativeReplaceMapping[],
+    action: "stage" | "export_mod",
+    opts?: {
+      modName?: string;
+      modVersion?: string;
+      modDescription?: string;
+      outDir?: string | null;
+      installIntoManager?: boolean;
+    }
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<import("../types/vicevi").NativeReplaceResult>("apply_native_replace_pack", {
+          profileId,
+          sourcePath,
+          mappings,
+          action,
+          modName: opts?.modName ?? null,
+          modVersion: opts?.modVersion ?? null,
+          modDescription: opts?.modDescription ?? null,
+          outDir: opts?.outDir ?? null,
+          installIntoManager: opts?.installIntoManager ?? false,
+        })
+      : previewMock.applyNativeReplacePack(sourcePath, mappings, action, opts),
+
+  createNativeAddonMod: (
+    profileId: string,
+    sourcePath: string,
+    modName: string,
+    version: string,
+    description: string,
+    mountFolder: string,
+    itemIds: string[]
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<InstalledMod>("create_native_addon_mod", {
+          profileId,
+          sourcePath,
+          modName,
+          version,
+          description,
+          mountFolder,
+          itemIds,
+        })
+      : previewMock.createNativeAddonMod(sourcePath, modName, version, description, mountFolder, itemIds),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

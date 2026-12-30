@@ -32,12 +32,12 @@ use vicevi_index::{
 };
 use vicevi_mods::{
     apply_patch, parse_archive_chain, sha256_hex, ApplyPresetResult, ChangeSetState, DeployOptions,
-    DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager, ModManifest, ModMeta,
-    ModPatch, ModPreset, PatchOp, PresetStore, StagedChange,
+    DeployPreflight, DeployReceipt, DeployTargetMode, EditWorkspace, InstalledMod, ModManager,
+    ModManifest, ModMeta, ModPatch, ModPreset, PatchOp, PresetStore, StagedChange,
 };
 use vicevi_rpf9::{
-    check_edits, name64, verify_archive, Archive, RawColumnSample, SectionBChunkSummary,
-    VerifyReport,
+    check_edits, name64, verify_archive, Archive, LooseResourceHeader, RawColumnSample,
+    SectionBChunkSummary, VerifyReport,
 };
 
 const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
@@ -46,7 +46,7 @@ const MAX_INDEX_NESTED_DEPTH: usize = 16;
 const MAX_LIST_ENTRIES_LIMIT: usize = 5_000;
 const MAX_STAGED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXTURE_REPLACE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -100,11 +100,14 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             description: "Reduces synthetic demo vehicle mass (1450 -> 1180) via structural XML patch".into(),
             author: "ViceVI Dev Sandbox".into(),
             target_archive: "common.rpf".into(),
+            mode: Some("replace".into()),
         },
         patch: vec![ModPatch {
             path: "data/handling.meta".into(),
+            display_path: None,
             archive: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: None,
             file: None,
             op: vec![PatchOp::Xml {
@@ -114,6 +117,7 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
                 expect: Some("1450.000000".into()),
             }],
         }],
+        addon: Vec::new(),
     }
     .save(&mod1_dir.join("mod.toml"))
     .map_err(|e| e.to_string())?;
@@ -126,12 +130,15 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             description: "Boosts top speed (auto-merges with Mass Tune on handling.meta) and updates GXT welcome text".into(),
             author: "ViceVI Dev Sandbox".into(),
             target_archive: "common.rpf".into(),
+            mode: Some("replace".into()),
         },
         patch: vec![
             ModPatch {
                 path: "data/handling.meta".into(),
+                display_path: None,
                 archive: Some("common.rpf".into()),
                 type_id: None,
+                virtual_size: None,
                 base_sha256: None,
                 file: None,
                 op: vec![PatchOp::Xml {
@@ -143,8 +150,10 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             },
             ModPatch {
                 path: "lang/american_demo".into(),
+                display_path: None,
                 archive: Some("data.rpf".into()),
                 type_id: Some(111),
+                virtual_size: None,
                 base_sha256: None,
                 file: None,
                 op: vec![PatchOp::Gxt {
@@ -154,6 +163,7 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
                 }],
             },
         ],
+        addon: Vec::new(),
     }
     .save(&mod2_dir.join("mod.toml"))
     .map_err(|e| e.to_string())?;
@@ -521,12 +531,12 @@ fn ttpf_staged_key(archive_rel_path: &str) -> (u64, u8) {
     (name64(archive_rel_path), 0xFF)
 }
 
-fn load_staged_payload(
+pub(crate) fn load_staged_payload_with_meta(
     pdir: &std::path::Path,
     archive_virtual_path: &str,
     entry_name64: u64,
     type_id: u8,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<u32>)> {
     let ws = EditWorkspace::open(pdir).ok()?;
     let id = format!("0x{entry_name64:016x}_t{type_id}");
     let ch = ws
@@ -534,7 +544,17 @@ fn load_staged_payload(
         .changes
         .iter()
         .find(|c| c.archive_rel_path == archive_virtual_path && c.id == id)?;
-    std::fs::read(&ch.staged_file).ok()
+    let bytes = std::fs::read(&ch.staged_file).ok()?;
+    Some((bytes, ch.virtual_size))
+}
+
+fn load_staged_payload(
+    pdir: &std::path::Path,
+    archive_virtual_path: &str,
+    entry_name64: u64,
+    type_id: u8,
+) -> Option<Vec<u8>> {
+    load_staged_payload_with_meta(pdir, archive_virtual_path, entry_name64, type_id).map(|(b, _)| b)
 }
 
 fn load_staged_ttpf_payload(pdir: &std::path::Path, archive_virtual_path: &str) -> Option<Vec<u8>> {
@@ -678,31 +698,44 @@ pub fn preview_entry(
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
 
-    let data = if !bypass_staged {
-        if let Some(staged) =
-            load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-        {
-            staged
+    let (data, staged_v_sz) = if !bypass_staged {
+        if let Some((staged, sv)) = load_staged_payload_with_meta(
+            &pdir,
+            &archive_virtual_path,
+            hash64,
+            entry.location.type_id,
+        ) {
+            (staged, sv)
         } else {
-            archive
-                .read_entry(entry, keys.as_ref())
-                .map_err(|e| e.to_string())?
+            (
+                archive
+                    .read_entry(entry, keys.as_ref())
+                    .map_err(|e| e.to_string())?,
+                None,
+            )
         }
     } else {
-        archive
-            .read_entry(entry, keys.as_ref())
-            .map_err(|e| e.to_string())?
+        (
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?,
+            None,
+        )
     };
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, coverage) = classify_asset(entry.location.type_id, ext, Some(&data));
 
     match kind {
         AssetKind::TextureDict => {
-            let v_sz = entry
-                .location
-                .virtual_word
-                .map(|w| (w & 0x7FFF_FFF0) as usize)
-                .unwrap_or(0);
+            let v_sz = staged_v_sz
+                .map(|v| (v & 0x7FFF_FFF0) as usize)
+                .unwrap_or_else(|| {
+                    entry
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0)
+                });
             match ZtdDictionary::parse(&data, v_sz) {
                 Ok(dict) => {
                     let total_textures = dict.textures.len();
@@ -758,11 +791,15 @@ pub fn preview_entry(
             }
         }
         AssetKind::Drawable | AssetKind::DrawableDict | AssetKind::Fragment => {
-            let v_sz = entry
-                .location
-                .virtual_word
-                .map(|w| (w & 0x7FFF_FFF0) as usize)
-                .unwrap_or(0);
+            let v_sz = staged_v_sz
+                .map(|v| (v & 0x7FFF_FFF0) as usize)
+                .unwrap_or_else(|| {
+                    entry
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0)
+                });
             let bcpack_arc = state.bcpack_tables_for(&prof).map(|(_, t)| t);
             let db_path = pdir.join("index.sqlite");
             match build_vehicle_studio_for_entry(
@@ -1002,7 +1039,7 @@ fn ensure_within_dir(
     Ok(cand_canon)
 }
 
-fn open_nested_chain(
+pub(crate) fn open_nested_chain(
     game_dir: &std::path::Path,
     virtual_path: &str,
     keys: &dyn vicevi_crypto::KeyProvider,
@@ -1126,7 +1163,7 @@ pub struct StageReplaceResult {
     pub warning: Option<String>,
 }
 
-fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     if !meta.is_file() {
@@ -1143,7 +1180,7 @@ fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, 
     std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
 }
 
-fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
+pub(crate) fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
     if !ws.state.edit_mode_enabled {
         ws.set_edit_mode(true).map_err(|e| e.to_string())?;
         return Ok(true);
@@ -1536,17 +1573,23 @@ pub fn stage_raw_replace(
         .read_entry(entry, keys.as_ref())
         .map_err(|e| e.to_string())?;
 
+    let (payload, virtual_size) = if let Ok(hdr) = LooseResourceHeader::parse(&new_bytes) {
+        (&new_bytes[16..], Some(hdr.virtual_size()))
+    } else {
+        (new_bytes.as_slice(), None)
+    };
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
     let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
     let change = ws
-        .stage_replacement(
+        .stage_replacement_with_virtual_size(
             &archive_rel_path,
             &entry_path,
             h64,
             entry.location.type_id,
             "raw",
             &orig,
-            &new_bytes,
+            payload,
+            virtual_size,
         )
         .map_err(|e| e.to_string())?;
     Ok(StageReplaceResult {
@@ -1607,12 +1650,18 @@ pub fn set_mod_enabled(
 pub fn check_deploy(
     state: State<'_, AppState>,
     profile_id: String,
+    deploy_mode: Option<DeployTargetMode>,
 ) -> Result<DeployPreflight, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
-    mgr.check_deploy_with_depth(&prof.game_dir, keys.as_ref(), prof.max_nested_depth)
-        .map_err(|e| e.to_string())
+    mgr.check_deploy_with_options(
+        &prof.game_dir,
+        keys.as_ref(),
+        prof.max_nested_depth,
+        deploy_mode.unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1623,6 +1672,7 @@ pub fn deploy_mods(
     confirm_original_mutation: bool,
     reencrypt_ctr: Option<bool>,
     reencrypt_toc: Option<bool>,
+    deploy_mode: Option<DeployTargetMode>,
 ) -> Result<DeployReceipt, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
@@ -1636,6 +1686,7 @@ pub fn deploy_mods(
             reencrypt_ctr: reencrypt_ctr.unwrap_or(false),
             reencrypt_toc: reencrypt_toc.unwrap_or(false),
             max_nested_depth: prof.max_nested_depth,
+            deploy_mode: deploy_mode.unwrap_or_default(),
         },
     )
     .map_err(|e| e.to_string())
@@ -5001,7 +5052,9 @@ not_a_hash  ViceVI_bad.exe
         let patch = ModPatch {
             archive: Some("common.rpf".into()),
             path: "data/version.txt".into(),
+            display_path: None,
             type_id: Some(entry.location.type_id),
+            virtual_size: None,
             base_sha256: Some(sha256_hex(&orig)),
             file: None,
             op: vec![PatchOp::Text {
@@ -5024,7 +5077,7 @@ const MAX_COMPANION_ZTDS: usize = 12;
 const MAX_COMPANION_ZTD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STUDIO_RIMS: usize = 24;
 
-fn discover_ttpf_paths(game_dir: &std::path::Path) -> Vec<PathBuf> {
+pub(crate) fn discover_ttpf_paths(game_dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut dirs = vec![game_dir.join("data").join("ttdb")];
     if let Ok(rd) = std::fs::read_dir(game_dir.join("pack")) {
@@ -5469,14 +5522,27 @@ pub fn load_vehicle_studio(
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
 
-    let data = archive
-        .read_entry(entry, keys.as_ref())
-        .map_err(|e| e.to_string())?;
-    let v_sz = entry
-        .location
-        .virtual_word
-        .map(|w| (w & 0x7FFF_FFF0) as usize)
-        .unwrap_or(0);
+    let (data, staged_v_sz) = if let Some((staged, sv)) =
+        load_staged_payload_with_meta(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+    {
+        (staged, sv)
+    } else {
+        (
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?,
+            None,
+        )
+    };
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&data));
 

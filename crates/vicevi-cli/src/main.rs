@@ -24,9 +24,9 @@ use vicevi_index::{
     HarvestConfig, HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress,
     NoopHarvestSink, ProfileStore, ProgressSink, SearchQuery,
 };
-use vicevi_mods::{ModManager, ModManifest};
+use vicevi_mods::{DeployOptions, DeployTargetMode, ModManager, ModManifest};
 use vicevi_names::NameRegistry;
-use vicevi_rpf9::{name64, verify_archive, Archive};
+use vicevi_rpf9::{name64, verify_archive, Archive, LooseResourceHeader};
 use walkdir::WalkDir;
 
 #[derive(Parser)]
@@ -170,6 +170,25 @@ enum ProfileCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliDeployMode {
+    Rpf9Rebuild,
+    ViseLoose,
+    OpenrageLoose,
+    Hybrid,
+}
+
+impl From<CliDeployMode> for DeployTargetMode {
+    fn from(m: CliDeployMode) -> Self {
+        match m {
+            CliDeployMode::Rpf9Rebuild => Self::Rpf9Rebuild,
+            CliDeployMode::ViseLoose => Self::ViseLoose,
+            CliDeployMode::OpenrageLoose => Self::OpenRageLoose,
+            CliDeployMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ModCmd {
     Init {
@@ -181,6 +200,8 @@ enum ModCmd {
     },
     Check {
         profile: String,
+        #[arg(long, value_enum, default_value_t = CliDeployMode::Rpf9Rebuild)]
+        mode: CliDeployMode,
     },
     Install {
         profile: String,
@@ -192,6 +213,8 @@ enum ModCmd {
         target_dir: PathBuf,
         #[arg(long)]
         confirm_original_mutation: bool,
+        #[arg(long, value_enum, default_value_t = CliDeployMode::Rpf9Rebuild)]
+        mode: CliDeployMode,
     },
     Rollback {
         profile: String,
@@ -627,13 +650,9 @@ async fn main() -> Result<()> {
                     encode_dds_dx10(&[lin], w, h, texs[0].dxgi)?
                 }
                 ("ztd", "png") => {
-                    let vs = if virtual_size > 0 {
-                        virtual_size
-                    } else {
-                        0x200
-                    };
-                    let dict = ZtdDictionary::parse(&data, vs)?;
-                    let rgba = dict.decode_rgba(&data, 0)?;
+                    let (payload, vs) = unwrap_rsc8_payload(&data, virtual_size, 0x200);
+                    let dict = ZtdDictionary::parse(payload, vs)?;
+                    let rgba = dict.decode_rgba(payload, 0)?;
                     encode_png_rgba(
                         &rgba,
                         dict.textures[0].width as u32,
@@ -641,18 +660,13 @@ async fn main() -> Result<()> {
                     )?
                 }
                 ("zdr", "glb") | ("zdd", "glb") => {
-                    let vs = if virtual_size > 0 {
-                        virtual_size
-                    } else {
-                        0x500
-                    };
-                    let mesh = decode_drawable_or_dict(&data, vs, ext == "zdd")?;
+                    let (payload, vs) = unwrap_rsc8_payload(&data, virtual_size, 0x500);
+                    let mesh = decode_drawable_or_dict(payload, vs, ext == "zdd")?;
                     encode_glb(&mesh)?.0
                 }
                 ("zft", "glb") => {
-                    let (payload, vs) = if data.len() >= 16 && &data[0..4] == b"RSC8" {
-                        let v_word = u32::from_le_bytes(data[4..8].try_into().unwrap());
-                        (&data[16..], (v_word & 0x7FFF_FFF0) as usize)
+                    let (payload, vs) = if let Ok(hdr) = LooseResourceHeader::parse(&data) {
+                        (&data[16..], hdr.virtual_size() as usize)
                     } else if virtual_size > 0 {
                         (&data[..], virtual_size)
                     } else {
@@ -705,7 +719,7 @@ async fn main() -> Result<()> {
                 m.save(&out)?;
                 println!("Wrote mod template to {}", out.display());
             }
-            ModCmd::Check { profile } => {
+            ModCmd::Check { profile, mode } => {
                 let store = ProfileStore::load_default()?;
                 let prof = store
                     .find(&profile)
@@ -717,7 +731,12 @@ async fn main() -> Result<()> {
                     prof.external_keys_path.as_deref(),
                 )?;
                 let mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let pf = mgr.check_deploy(&prof.game_dir, keys.as_ref())?;
+                let pf = mgr.check_deploy_with_options(
+                    &prof.game_dir,
+                    keys.as_ref(),
+                    prof.max_nested_depth,
+                    mode.into(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&pf)?);
                 if !pf.ok {
                     bail!("preflight check refused deployment");
@@ -746,6 +765,7 @@ async fn main() -> Result<()> {
                 profile,
                 target_dir,
                 confirm_original_mutation,
+                mode,
             } => {
                 let store = ProfileStore::load_default()?;
                 let prof = store
@@ -758,11 +778,16 @@ async fn main() -> Result<()> {
                     prof.external_keys_path.as_deref(),
                 )?;
                 let mut mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let rec = mgr.deploy(
+                let rec = mgr.deploy_with_options(
                     &prof.game_dir,
                     &target_dir,
                     keys.as_ref(),
-                    confirm_original_mutation,
+                    &DeployOptions {
+                        confirm_original_mutation,
+                        max_nested_depth: prof.max_nested_depth,
+                        deploy_mode: mode.into(),
+                        ..Default::default()
+                    },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             }
@@ -781,6 +806,16 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+fn unwrap_rsc8_payload(data: &[u8], virtual_size: usize, fallback_vs: usize) -> (&[u8], usize) {
+    if let Ok(hdr) = LooseResourceHeader::parse(data) {
+        (&data[16..], hdr.virtual_size() as usize)
+    } else if virtual_size > 0 {
+        (data, virtual_size)
+    } else {
+        (data, fallback_vs)
+    }
 }
 
 fn print_entries(

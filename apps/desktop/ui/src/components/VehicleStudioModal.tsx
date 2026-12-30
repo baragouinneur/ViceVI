@@ -40,7 +40,12 @@ type StudioTab = "paint" | "parts" | "wheels" | "materials";
 
 interface VehicleStudioModalProps {
   profileId: string;
-  entry: EntryRow;
+  entry?: EntryRow;
+  externalSource?: {
+    sourcePath: string;
+    itemId: string;
+    displayName: string;
+  };
   initialLod?: number;
   onClose: () => void;
   onLoadBcpackTables?: () => Promise<void>;
@@ -73,6 +78,7 @@ function sourceLabel(
 export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   profileId,
   entry,
+  externalSource,
   initialLod = 0,
   onClose,
   onLoadBcpackTables,
@@ -86,9 +92,10 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const effectiveDisplayName = entry?.display_name ?? externalSource?.displayName ?? "model.zft";
   const [activeLod, setActiveLod] = useState(initialLod);
   const [useHiVariant, setUseHiVariant] = useState(() =>
-    entry.display_name.toLowerCase().includes("_hi")
+    effectiveDisplayName.toLowerCase().includes("_hi")
   );
   const [selectedRim, setSelectedRim] = useState<StudioRimInfo | null>(null);
 
@@ -133,6 +140,24 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
       setLoading(true);
       setLoadError(null);
       try {
+        if (externalSource) {
+          const res = await viceviApi.previewExternalNativeStudio(
+            profileId,
+            externalSource.sourcePath,
+            externalSource.itemId,
+            lod
+          );
+          setPayload(res);
+          setActiveLod(res.active_lod);
+          setUseHiVariant(res.using_hi_variant);
+          if (res.liveries.length > 0) {
+            setLiveryId((prev) => prev ?? res.liveries[0].id);
+          }
+          return;
+        }
+        if (!entry) {
+          throw new Error("No entry or external source specified.");
+        }
         const res = await viceviApi.loadVehicleStudio(
           profileId,
           entry.archive_path,
@@ -158,14 +183,28 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
         setLoading(false);
       }
     },
-    [profileId, entry.archive_path, entry.name64_hex, entry.type_id]
+    [
+      profileId,
+      entry?.archive_path,
+      entry?.name64_hex,
+      entry?.type_id,
+      externalSource?.sourcePath,
+      externalSource?.itemId,
+    ]
   );
 
   useEffect(() => {
     void fetchStudio(activeLod, useHiVariant, selectedRim);
     // Only reload when explicit studio source controls change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileId, entry.archive_path, entry.name64_hex, entry.type_id]);
+  }, [
+    profileId,
+    entry?.archive_path,
+    entry?.name64_hex,
+    entry?.type_id,
+    externalSource?.sourcePath,
+    externalSource?.itemId,
+  ]);
 
   // Apply lighting preset
   useEffect(() => {
@@ -655,6 +694,16 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
             }
           : null,
       };
+      if (externalSource || !entry) {
+        if (!payload?.glb_base64) {
+          throw new Error("No preview GLB loaded.");
+        }
+        const base = effectiveDisplayName.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "model";
+        const filename = `${base}_${mode}.glb`;
+        triggerDownloadBase64(payload.glb_base64, filename, "model/gltf-binary");
+        onToast?.("success", `${t("studio.exportDone")} ${filename}`);
+        return;
+      }
       const exported = await viceviApi.exportVehicleGlb(
         profileId,
         entry.archive_path,
@@ -677,11 +726,19 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
     await fetchStudio(activeLod, useHiVariant, selectedRim);
   };
 
-  const extBadge = (entry.extension ?? (entry.asset_kind === "fragment" ? "zft" : "zdr")).toUpperCase();
+  const extFromName = effectiveDisplayName.includes(".")
+    ? effectiveDisplayName.split(".").pop()
+    : undefined;
+  const extBadge = (
+    entry?.extension ??
+    extFromName ??
+    (entry?.asset_kind === "fragment" ? "zft" : "zdr")
+  ).toUpperCase();
 
   return (
     <div
       className="modal-backdrop"
+      style={externalSource ? { zIndex: 1100 } : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={payload?.is_vehicle ? t("model.openGarage") : t("model.openStudio")}
@@ -695,9 +752,12 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
             {payload?.is_vehicle ? <Wrench size={15} color="var(--accent)" /> : <Box size={15} color="var(--accent)" />}
             <strong className="truncate" style={{ maxWidth: 260 }}>
-              {entry.display_name}
+              {effectiveDisplayName}
             </strong>
             <span className="pill pill-mono">{extBadge}</span>
+            {externalSource && (
+              <span className="pill pill-accent pill-mono">{t("nativeImport.externalPreviewBadge")}</span>
+            )}
             {payload?.is_vehicle && <span className="pill pill-green pill-mono">{t("studio.vehicleBadge")}</span>}
             {payload && (
               <span className="mono tabular" style={{ fontSize: 11, color: "var(--muted)" }}>

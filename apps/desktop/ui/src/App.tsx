@@ -10,6 +10,7 @@ import { ExplorerView, type SearchFilters } from "./components/ExplorerView";
 import { HarvestModal } from "./components/HarvestModal";
 import { MenuBar } from "./components/MenuBar";
 import { ModManagerView } from "./components/ModManagerView";
+import { NativeModImportModal } from "./components/NativeModImportModal";
 import { OnboardingView } from "./components/OnboardingView";
 import { RetailDiagnosticModal } from "./components/RetailDiagnosticModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -25,6 +26,7 @@ import type {
   ChangeSetState,
   DeployPreflight,
   DeployReceipt,
+  DeployTargetMode,
   DetectedInstallation,
   EntryRow,
   EntrySortField,
@@ -101,6 +103,13 @@ export function App() {
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   const [inspectTarget, setInspectTarget] = useState<{ archivePath: string; tab: ArchiveInspectTab } | null>(null);
   const [expandedModelOpen, setExpandedModelOpen] = useState(false);
+  const [nativeImportOpen, setNativeImportOpen] = useState(false);
+  const [externalStudioTarget, setExternalStudioTarget] = useState<{
+    sourcePath: string;
+    itemId: string;
+    displayName: string;
+  } | null>(null);
+  const [deployMode, setDeployMode] = useState<DeployTargetMode>("rpf9_rebuild");
   const [previewLod, setPreviewLod] = useState(0);
   const [installModSignal, setInstallModSignal] = useState(0);
   const [exportModSignal, setExportModSignal] = useState(0);
@@ -267,7 +276,7 @@ export function App() {
           viceviApi.listArchives(profile.id).catch(() => []),
           viceviApi.getEditWorkspace(profile.id).catch(() => ({ edit_mode_enabled: false, changes: [] })),
           viceviApi.listMods(profile.id).catch(() => []),
-          viceviApi.checkDeploy(profile.id).catch(() => null),
+          viceviApi.checkDeploy(profile.id, deployMode).catch(() => null),
           viceviApi.listDeployReceipts(profile.id).catch(() => []),
           viceviApi.getIndexStatus(profile.id).catch(() => null),
           viceviApi.getKeySourceStatus(profile.id).catch(() => null),
@@ -1095,7 +1104,7 @@ export function App() {
         preferStructural
       );
       setMods(await viceviApi.listMods(activeProfile.id));
-      setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+      setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
       pushToast(
         "success",
         `${t("toast.exportedMod")} ${res.out_dir} (${res.structural_patches} ${t("explorer.structuralCount")}, ${res.binary_patches} ${t("explorer.binaryCount")})`
@@ -1215,7 +1224,7 @@ export function App() {
             try {
               const mod = await viceviApi.installModPackage(activeProfile.id, dropped);
               setMods(await viceviApi.listMods(activeProfile.id));
-              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
               pushToast("success", `${t("toast.installedMod")} ${mod.name}`);
             } catch (err) {
               pushToast("error", String(err));
@@ -1339,6 +1348,7 @@ export function App() {
         onImportHashDict={() => openSettings("dict")}
         onOpenHarvester={() => setHarvestOpen(true)}
         onOpenRetailDiagnostic={() => setRetailDiagOpen(true)}
+        onOpenNativeImport={() => setNativeImportOpen(true)}
         onVerifyArchiveIntegrity={() => {
           const arch = selectedArchivePath ?? archives[0]?.virtual_path;
           if (arch) setInspectTarget({ archivePath: arch, tab: "integrity" });
@@ -1347,7 +1357,7 @@ export function App() {
           if (!activeProfile) return;
           setView("mods");
           viceviApi
-            .checkDeploy(activeProfile.id)
+            .checkDeploy(activeProfile.id, deployMode)
             .then((pf) => {
               setPreflight(pf);
               pushToast(pf.ok ? "success" : "warn", pf.ok ? t("toast.preflightOk") : t("toast.preflightIssues"));
@@ -1403,6 +1413,7 @@ export function App() {
         extractDisabled={!selectedEntry && selectedEntryIds.size === 0}
         selectedCount={selectedEntryIds.size}
         onOpenInstallMod={() => setInstallModSignal((n) => n + 1)}
+        onOpenNativeImport={() => setNativeImportOpen(true)}
         editMode={editState.edit_mode_enabled}
         onToggleEditMode={() => void handleToggleEditMode()}
         rightPaneOpen={rightPaneOpen}
@@ -1545,11 +1556,20 @@ export function App() {
           searchText={searchText}
           rightPaneOpen={rightPaneOpen}
           installSignal={installModSignal}
+          deployMode={deployMode}
+          onDeployModeChange={(nextMode) => {
+            setDeployMode(nextMode);
+            viceviApi
+              .checkDeploy(activeProfile.id, nextMode)
+              .then((pf) => setPreflight(pf))
+              .catch((err) => pushToast("error", String(err)));
+          }}
+          onOpenNativeImport={() => setNativeImportOpen(true)}
           onToggleMod={async (modId, enabled) => {
             try {
               await viceviApi.setModEnabled(activeProfile.id, modId, enabled);
               setMods(await viceviApi.listMods(activeProfile.id));
-              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
             } catch (err) {
               pushToast("error", String(err));
             }
@@ -1558,7 +1578,7 @@ export function App() {
             try {
               const next = await viceviApi.reorderMods(activeProfile.id, orderedIds);
               setMods(next);
-              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
             } catch (err) {
               pushToast("error", String(err));
             }
@@ -1567,7 +1587,7 @@ export function App() {
             try {
               await viceviApi.uninstallMod(activeProfile.id, modId);
               setMods(await viceviApi.listMods(activeProfile.id));
-              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
               pushToast("success", t("toast.uninstalledMod"));
             } catch (err) {
               pushToast("error", String(err));
@@ -1577,7 +1597,7 @@ export function App() {
             try {
               const mod = await viceviApi.installModPackage(activeProfile.id, pkgPath);
               setMods(await viceviApi.listMods(activeProfile.id));
-              setPreflight(await viceviApi.checkDeploy(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
               pushToast("success", `${t("toast.installedMod")} ${mod.name}`);
             } catch (err) {
               pushToast("error", String(err));
@@ -1585,7 +1605,7 @@ export function App() {
           }}
           onRefreshPreflight={async () => {
             try {
-              const pf = await viceviApi.checkDeploy(activeProfile.id);
+              const pf = await viceviApi.checkDeploy(activeProfile.id, deployMode);
               setPreflight(pf);
               pushToast(pf.ok ? "success" : "warn", pf.ok ? t("toast.preflightOk") : t("toast.preflightIssues"));
             } catch (err) {
@@ -1595,14 +1615,16 @@ export function App() {
           onRefreshMods={async () => {
             setMods(await viceviApi.listMods(activeProfile.id));
           }}
-          onDeploy={async (targetDir, confirmOriginal, reencryptCtr, reencryptToc) => {
+          onDeploy={async (targetDir, confirmOriginal, reencryptCtr, reencryptToc, modeOverride) => {
             try {
+              const effectiveMode = modeOverride ?? deployMode;
               const rec = await viceviApi.deployMods(
                 activeProfile.id,
                 targetDir,
                 confirmOriginal,
                 reencryptCtr,
-                reencryptToc
+                reencryptToc,
+                effectiveMode
               );
               setReceipts(await viceviApi.listDeployReceipts(activeProfile.id));
               pushToast("success", `${t("toast.deployed")} #${rec.id}`);
@@ -1855,6 +1877,35 @@ export function App() {
         </>
       )}
 
+      {nativeImportOpen && activeProfile && (
+        <NativeModImportModal
+          profileId={activeProfile.id}
+          onClose={() => setNativeImportOpen(false)}
+          onPreviewExternal3d={(sourcePath, itemId, displayName) =>
+            setExternalStudioTarget({ sourcePath, itemId, displayName })
+          }
+          onStagedSuccess={async () => {
+            setNativeImportOpen(false);
+            try {
+              setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
+            } catch {
+              // ignore transient refresh error
+            }
+          }}
+          onModInstalled={async () => {
+            setNativeImportOpen(false);
+            try {
+              setMods(await viceviApi.listMods(activeProfile.id));
+              setPreflight(await viceviApi.checkDeploy(activeProfile.id, deployMode));
+            } catch {
+              // ignore transient refresh error
+            }
+            setView("mods");
+          }}
+          onToast={pushToast}
+        />
+      )}
+
       {expandedModelOpen && activeProfile && selectedEntry && (
         <Suspense
           fallback={
@@ -1870,6 +1921,27 @@ export function App() {
             entry={selectedEntry}
             initialLod={previewLod}
             onClose={() => setExpandedModelOpen(false)}
+            onLoadBcpackTables={handleLoadBcpackTables}
+            onToast={pushToast}
+          />
+        </Suspense>
+      )}
+
+      {externalStudioTarget && activeProfile && (
+        <Suspense
+          fallback={
+            <div className="modal-backdrop" style={{ zIndex: 1100 }}>
+              <div className="modal-card" style={{ padding: 32 }}>
+                <span className="mono">{t("inspector.loading3d")}</span>
+              </div>
+            </div>
+          }
+        >
+          <LazyVehicleStudioModal
+            profileId={activeProfile.id}
+            externalSource={externalStudioTarget}
+            initialLod={0}
+            onClose={() => setExternalStudioTarget(null)}
             onLoadBcpackTables={handleLoadBcpackTables}
             onToast={pushToast}
           />

@@ -1951,20 +1951,58 @@ export const previewMock = {
     return structuredClone(state.mods);
   },
 
-  checkDeploy: async (): Promise<DeployPreflight> => {
+  checkDeploy: async (
+    deployMode: import("../types/vicevi").DeployTargetMode = "rpf9_rebuild"
+  ): Promise<DeployPreflight> => {
     const legacyEnabled = state.mods.some((m) => m.id === "mod-6" && m.enabled);
+    const addonCount = state.mods
+      .filter((m) => m.enabled)
+      .reduce((acc, m) => acc + (m.addon_count ?? 0), 0);
+    const isLoose = deployMode === "vise_loose" || deployMode === "openrage_loose";
+    const errors: string[] = [];
+    if (legacyEnabled && !isLoose) {
+      errors.push("Legacy Keytable Patch (Unverified) blocked by RPF9 signature guard.");
+    }
+    if (deployMode === "rpf9_rebuild" && addonCount > 0) {
+      errors.push(
+        `Enabled mods contain ${addonCount} add-on file(s); switch deploy mode to vise_loose, openrage_loose, or hybrid.`
+      );
+    }
     return {
-      ok: !legacyEnabled,
+      ok: errors.length === 0,
+      deploy_mode: deployMode,
+      addon_file_count: addonCount,
+      loose_compatible: true,
       archives: [
-        { archive: "x64/levels/leonida/vehicles.rpf", mode: "in_place_signed", patch_count: 2, refusals: [] },
-        { archive: "x64/textures.rpf", mode: "in_place_signed", patch_count: 1, refusals: [] },
-        { archive: "common.rpf", mode: "full_rebuild", patch_count: 2, refusals: [] },
-        { archive: "x64/audio/sfx.rpf", mode: "full_rebuild", patch_count: 1, refusals: [] },
+        {
+          archive: "x64/levels/leonida/vehicles.rpf",
+          mode: isLoose ? deployMode : "in_place_signed",
+          patch_count: 2,
+          refusals: [],
+        },
+        {
+          archive: "x64/textures.rpf",
+          mode: isLoose ? deployMode : "in_place_signed",
+          patch_count: 1,
+          refusals: [],
+        },
+        {
+          archive: "common.rpf",
+          mode: isLoose ? deployMode : "full_rebuild",
+          patch_count: 2,
+          refusals: [],
+        },
+        {
+          archive: "x64/audio/sfx.rpf",
+          mode: isLoose ? deployMode : "full_rebuild",
+          patch_count: 1,
+          refusals: [],
+        },
         {
           archive: "update/update.rpf",
-          mode: "refused",
+          mode: isLoose ? deployMode : "refused",
           patch_count: 0,
-          refusals: ["Truncated TOC chunk directory — unsafe to rebuild"],
+          refusals: isLoose ? [] : ["Truncated TOC chunk directory — unsafe to rebuild"],
         },
       ],
       conflicts: [
@@ -1987,18 +2025,32 @@ export const previewMock = {
           resolution: "last_mod_wins",
         },
       ],
-      errors: legacyEnabled ? ["Legacy Keytable Patch (Unverified) blocked by RPF9 signature guard."] : [],
+      errors,
     };
   },
 
-  deployMods: async (_profileId: string, targetDir: string): Promise<DeployReceipt> => {
+  deployMods: async (
+    _profileId: string,
+    targetDir: string,
+    deployMode: import("../types/vicevi").DeployTargetMode = "rpf9_rebuild"
+  ): Promise<DeployReceipt> => {
+    const written =
+      deployMode === "vise_loose"
+        ? ["mods/stream/vice_gt.zft", "mods/vehicles/handling.meta"]
+        : deployMode === "openrage_loose"
+          ? ["mods/vice-pack/mod.json", "mods/vice-pack/data/vehicles/vice_gt.zft"]
+          : ["x64/levels/leonida/vehicles.rpf", "x64/textures.rpf", "common.rpf"];
     const receipt: DeployReceipt = {
       id: `deploy_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}_${state.receipts.length + 1}`,
       deployed_at: new Date().toISOString(),
       target_dir: targetDir,
-      written_files: ["x64/levels/leonida/vehicles.rpf", "x64/textures.rpf", "common.rpf"],
-      backups: [["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"]],
+      written_files: written,
+      backups:
+        deployMode === "vise_loose" || deployMode === "openrage_loose"
+          ? []
+          : [["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"]],
       mods_included: state.mods.filter((m) => m.enabled).map((m) => m.name),
+      deploy_mode: deployMode,
     };
     state.receipts.unshift(receipt);
     return structuredClone(receipt);
@@ -2495,6 +2547,199 @@ export const previewMock = {
       mime: "model/gltf-binary",
       data_base64: makeSyntheticCarGlbBase64(options.use_hi_variant),
     };
+  },
+
+  inspectExternalNativeSource: async (
+    sourcePath: string
+  ): Promise<import("../types/vicevi").ExternalSourceInspection> => {
+    const label = sourcePath.split(/[\\/]/).pop() || "custom_bmw_pack";
+    const kind = label.toLowerCase().endsWith(".zip")
+      ? "zip"
+      : label.toLowerCase().endsWith(".rpf")
+        ? "rpf"
+        : /\.[a-z0-9]{2,5}$/i.test(label)
+          ? "file"
+          : "folder";
+    return {
+      source_path: sourcePath,
+      source_kind: kind,
+      source_label: label,
+      is_vehicle_pack: true,
+      detected_stem: "vice_gt",
+      warnings: [],
+      items: [
+        {
+          id: "file::vice_gt.zft",
+          rel_path: "vice_gt.zft",
+          display_name: "vice_gt.zft",
+          ext: "zft",
+          type_id: 3,
+          asset_kind: "fragment",
+          size: 482_120,
+          virtual_size: 262_144,
+          has_rsc8: true,
+          is_hi_variant: false,
+          previewable_3d: true,
+          source_container: kind,
+        },
+        {
+          id: "file::vice_gt_hi.zft",
+          rel_path: "vice_gt_hi.zft",
+          display_name: "vice_gt_hi.zft",
+          ext: "zft",
+          type_id: 3,
+          asset_kind: "fragment",
+          size: 742_900,
+          virtual_size: 393_216,
+          has_rsc8: true,
+          is_hi_variant: true,
+          previewable_3d: true,
+          source_container: kind,
+        },
+        {
+          id: "file::vice_gt.ztd",
+          rel_path: "vice_gt.ztd",
+          display_name: "vice_gt.ztd",
+          ext: "ztd",
+          type_id: 5,
+          asset_kind: "texture_dict",
+          size: 1_240_000,
+          virtual_size: 524_288,
+          has_rsc8: true,
+          is_hi_variant: false,
+          previewable_3d: false,
+          source_container: kind,
+        },
+      ],
+      suggested_targets: [
+        {
+          archive_path: "x64/levels/leonida/vehicles.rpf",
+          entry_path: "vehicles/vice_gt.zft",
+          entry_name64_hex: "0x7c10ab0022990001",
+          type_id: 3,
+          display_name: "vehicles/vice_gt.zft",
+          stem: "vice_gt",
+          score: 100,
+        },
+      ],
+      suggested_mappings: [
+        {
+          item_id: "file::vice_gt.zft",
+          target_archive_path: "x64/levels/leonida/vehicles.rpf",
+          target_entry_path: "vehicles/vice_gt.zft",
+          target_name64_hex: "0x7c10ab0022990001",
+          target_type_id: 3,
+        },
+      ],
+    };
+  },
+
+  previewExternalNativeStudio: async (
+    _sourcePath: string,
+    itemId: string,
+    lodIndex = 0
+  ): Promise<VehicleStudioPayload> => {
+    const hi = itemId.includes("_hi");
+    return previewMock.loadVehicleStudio(
+      "x64/levels/leonida/vehicles.rpf",
+      "0x7c10ab0022990001",
+      3,
+      lodIndex,
+      hi,
+      null
+    );
+  },
+
+  applyNativeReplacePack: async (
+    _sourcePath: string,
+    mappings: import("../types/vicevi").NativeReplaceMapping[],
+    action: "stage" | "export_mod",
+    opts?: {
+      modName?: string;
+      modVersion?: string;
+      modDescription?: string;
+      outDir?: string | null;
+      installIntoManager?: boolean;
+    }
+  ): Promise<import("../types/vicevi").NativeReplaceResult> => {
+    if (action === "stage") {
+      const staged = mappings.map((m) => {
+        const ch: StagedChange = {
+          id: `${m.target_name64_hex}_t${m.target_type_id}`,
+          archive_rel_path: m.target_archive_path,
+          entry_path: m.target_entry_path,
+          entry_name64_hex: m.target_name64_hex,
+          type_id: m.target_type_id,
+          kind: m.target_type_id === 5 ? "texture" : "model",
+          base_sha256: "preview-mock-sha256",
+          staged_file: `mods/workspace/${m.target_entry_path}`,
+          new_size: 482_120,
+          virtual_size: 262_144,
+          updated_at: new Date().toISOString(),
+        };
+        state.editState.changes = state.editState.changes.filter(
+          (c) => !(c.archive_rel_path === ch.archive_rel_path && c.id === ch.id)
+        );
+        state.editState.changes.push(ch);
+        return ch;
+      });
+      state.editState.edit_mode_enabled = true;
+      return {
+        action: "stage",
+        applied_count: staged.length,
+        auto_enabled_edit_mode: true,
+        staged_changes: staged,
+      };
+    }
+    const mod: InstalledMod = {
+      id: `mod-replace-${Date.now()}`,
+      name: opts?.modName || "Native Replace Pack",
+      version: opts?.modVersion || "1.0.0",
+      description: opts?.modDescription || "",
+      package_dir: opts?.outDir || "mods/packages/native_replace",
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+      target_archives: Array.from(new Set(mappings.map((m) => m.target_archive_path))),
+      patch_count: mappings.length,
+      mode: "replace",
+      addon_count: 0,
+    };
+    if (opts?.installIntoManager) state.mods.push(mod);
+    return {
+      action: "export_mod",
+      applied_count: mappings.length,
+      auto_enabled_edit_mode: false,
+      staged_changes: [],
+      exported_mod_dir: mod.package_dir,
+      installed_mod: opts?.installIntoManager ? mod : null,
+    };
+  },
+
+  createNativeAddonMod: async (
+    _sourcePath: string,
+    modName: string,
+    version: string,
+    description: string,
+    _mountFolder: string,
+    itemIds: string[]
+  ): Promise<InstalledMod> => {
+    const mod: InstalledMod = {
+      id: `mod-addon-${Date.now()}`,
+      name: modName,
+      version,
+      description,
+      package_dir: "mods/packages/native_addon",
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+      target_archives: [],
+      patch_count: 0,
+      mode: "addon",
+      addon_count: itemIds.length,
+    };
+    state.mods.push(mod);
+    return structuredClone(mod);
   },
 };
 

@@ -248,11 +248,14 @@ async fn full_end_to_end_pipeline() {
             description: "Lighter demo car".into(),
             author: "tester".into(),
             target_archive: "common.rpf".into(),
+            mode: None,
         },
         patch: vec![ModPatch {
             path: "data/handling.meta".into(),
+            display_path: None,
             archive: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: Some(h_sha.clone()),
             file: None,
             op: vec![PatchOp::Xml {
@@ -262,6 +265,7 @@ async fn full_end_to_end_pipeline() {
                 expect: Some("1450.000000".into()),
             }],
         }],
+        addon: Vec::new(),
     }
     .save(&mod1_dir.join("mod.toml"))
     .unwrap();
@@ -274,11 +278,14 @@ async fn full_end_to_end_pipeline() {
             description: "Faster demo car".into(),
             author: "tester".into(),
             target_archive: "common.rpf".into(),
+            mode: None,
         },
         patch: vec![ModPatch {
             path: "data/handling.meta".into(),
+            display_path: None,
             archive: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: Some(h_sha),
             file: None,
             op: vec![PatchOp::Xml {
@@ -288,6 +295,7 @@ async fn full_end_to_end_pipeline() {
                 expect: Some("155.000000".into()),
             }],
         }],
+        addon: Vec::new(),
     }
     .save(&mod2_dir.join("mod.toml"))
     .unwrap();

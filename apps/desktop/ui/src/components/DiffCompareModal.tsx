@@ -5,6 +5,10 @@ import { useI18n } from "../i18n";
 import type { AssetPreview, TexturePreviewItem } from "../types/vicevi";
 import { formatBytes } from "../utils/format";
 
+const LazyModelDiffViewer = React.lazy(() =>
+  import("./inspector/ModelDiffViewer").then((m) => ({ default: m.ModelDiffViewer }))
+);
+
 export interface DiffTarget {
   archivePath: string;
   entryPath: string;
@@ -197,6 +201,8 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
   const isTextureDiff = origTextures.length > 0 && stagedTextures.length > 0;
   const origTex = origTextures[texIndex] ?? origTextures[0];
   const stagedTex = stagedTextures[texIndex] ?? stagedTextures[0];
+  const isModelDiff =
+    originalPreview?.payload.type === "model" && stagedPreview?.payload.type === "model";
 
   const updateSliderFromClientX = (clientX: number) => {
     const box = sliderBoxRef.current;
@@ -233,7 +239,7 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-card modal-wide" style={{ maxWidth: 980 }}>
+      <div className="modal-card modal-wide" style={{ maxWidth: isModelDiff ? 1120 : 980 }}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
             <span
@@ -495,6 +501,25 @@ export const DiffCompareModal: React.FC<DiffCompareModalProps> = ({ profileId, t
                 </div>
               )}
             </>
+          ) : isModelDiff &&
+            originalPreview?.payload.type === "model" &&
+            stagedPreview?.payload.type === "model" ? (
+            <React.Suspense
+              fallback={
+                <div className="empty-state" style={{ padding: "48px 16px" }}>
+                  <span className="mono" style={{ fontSize: 12 }}>
+                    {t("diff.loading")}
+                  </span>
+                </div>
+              }
+            >
+              <LazyModelDiffViewer
+                originalSummary={originalPreview.payload.summary}
+                originalGlbBase64={originalPreview.payload.glb_base64}
+                stagedSummary={stagedPreview.payload.summary}
+                stagedGlbBase64={stagedPreview.payload.glb_base64}
+              />
+            </React.Suspense>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="alert-banner alert-amber" style={{ fontSize: 12 }}>

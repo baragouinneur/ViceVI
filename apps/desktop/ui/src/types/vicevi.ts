@@ -211,6 +211,8 @@ export interface AssetPreview {
   payload: PreviewPayload;
 }
 
+export type DeployTargetMode = "rpf9_rebuild" | "vise_loose" | "openrage_loose" | "hybrid";
+
 export interface StagedChange {
   id: string;
   archive_rel_path: string;
@@ -221,6 +223,7 @@ export interface StagedChange {
   base_sha256: string;
   staged_file: string;
   new_size: number;
+  virtual_size?: number | null;
   updated_at: string;
 }
 
@@ -240,6 +243,8 @@ export interface InstalledMod {
   installed_at: string;
   target_archives?: string[];
   patch_count?: number;
+  mode?: string | null;
+  addon_count?: number;
 }
 
 export interface ConflictReport {
@@ -251,7 +256,7 @@ export interface ConflictReport {
 
 export interface DeployArchivePlan {
   archive: string;
-  mode: "in_place_signed" | "full_rebuild" | "refused";
+  mode: "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "refused";
   patch_count: number;
   refusals: string[];
 }
@@ -261,6 +266,9 @@ export interface DeployPreflight {
   archives: DeployArchivePlan[];
   conflicts: ConflictReport[];
   errors: string[];
+  deploy_mode?: DeployTargetMode;
+  addon_file_count?: number;
+  loose_compatible?: boolean;
 }
 
 export interface DeployReceipt {
@@ -270,6 +278,7 @@ export interface DeployReceipt {
   written_files: string[];
   backups: [string, string, string][];
   mods_included: string[];
+  deploy_mode?: string | null;
 }
 
 export type EntrySortField = "name" | "kind" | "coverage" | "storage" | "size";
@@ -455,6 +464,7 @@ export interface ModMeta {
   description: string;
   author: string;
   target_archive: string;
+  mode?: string | null;
 }
 
 export type PatchOp =
@@ -466,16 +476,81 @@ export type PatchOp =
 
 export interface ModPatch {
   path: string;
+  display_path?: string | null;
   archive?: string | null;
   type_id?: number | null;
+  virtual_size?: number | null;
   base_sha256?: string | null;
   file?: string | null;
   op: PatchOp[];
 }
 
+export interface ModAddonFile {
+  target_path: string;
+  file: string;
+  type_id?: number | null;
+  virtual_size?: number | null;
+  mount?: string | null;
+}
+
 export interface ModManifest {
   mod: ModMeta;
   patch: ModPatch[];
+  addon?: ModAddonFile[];
+}
+
+export interface ExternalNativeItem {
+  id: string;
+  rel_path: string;
+  display_name: string;
+  ext: string;
+  type_id: number;
+  asset_kind: string;
+  size: number;
+  virtual_size?: number | null;
+  has_rsc8: boolean;
+  is_hi_variant: boolean;
+  previewable_3d: boolean;
+  source_container: "file" | "folder" | "zip" | "rpf" | string;
+}
+
+export interface SuggestedVehicleTarget {
+  archive_path: string;
+  entry_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+  display_name: string;
+  stem: string;
+  score: number;
+}
+
+export interface NativeReplaceMapping {
+  item_id: string;
+  target_archive_path: string;
+  target_entry_path: string;
+  target_name64_hex: string;
+  target_type_id: number;
+}
+
+export interface ExternalSourceInspection {
+  source_path: string;
+  source_kind: "file" | "folder" | "zip" | "rpf" | string;
+  source_label: string;
+  items: ExternalNativeItem[];
+  is_vehicle_pack: boolean;
+  detected_stem?: string | null;
+  suggested_targets: SuggestedVehicleTarget[];
+  suggested_mappings: NativeReplaceMapping[];
+  warnings: string[];
+}
+
+export interface NativeReplaceResult {
+  action: string;
+  applied_count: number;
+  auto_enabled_edit_mode: boolean;
+  staged_changes: StagedChange[];
+  exported_mod_dir?: string | null;
+  installed_mod?: InstalledMod | null;
 }
 
 export interface PatchPreviewResult {

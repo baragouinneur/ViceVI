@@ -1,4 +1,5 @@
 mod commands;
+mod external_mod;
 mod state;
 
 use state::AppState;
@@ -86,6 +87,10 @@ pub fn run() {
             commands::diagnose_retail_install,
             commands::load_vehicle_studio,
             commands::export_vehicle_glb,
+            external_mod::inspect_external_native_source,
+            external_mod::preview_external_native_studio,
+            external_mod::apply_native_replace_pack,
+            external_mod::create_native_addon_mod,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

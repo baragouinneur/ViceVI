@@ -230,8 +230,28 @@ fn encode_replacement_for_entry(
             let v_flags = old_vw & 0x8000_000F;
             let p_flags = old_pw & 0x0000_000F;
 
-            let new_vsize = if let Some(nv) = edit.new_virtual_size {
-                nv
+            let (new_vsize, new_psize) = if let Some(nv) = edit.new_virtual_size {
+                if nv == 0 || !nv.is_multiple_of(16) || nv > 0x7FFF_FFF0 {
+                    return Err(RpfError::WriteRefused(format!(
+                        "resource 0x{:016X} virtual size ({nv}) must be a non-zero 16-byte aligned value <= 0x7FFFFFF0",
+                        old.name64
+                    )));
+                }
+                if (nv as usize) > edit.payload.len() {
+                    return Err(RpfError::WriteRefused(format!(
+                        "resource 0x{:016X} virtual size ({nv}) exceeds payload length ({})",
+                        old.name64,
+                        edit.payload.len()
+                    )));
+                }
+                let new_psize_usize = edit.payload.len() - (nv as usize);
+                if !new_psize_usize.is_multiple_of(16) || new_psize_usize > 0xFFFF_FFF0 {
+                    return Err(RpfError::WriteRefused(format!(
+                        "resource 0x{:016X} physical size ({new_psize_usize}) must be 16-byte aligned and <= 0xFFFFFFF0",
+                        old.name64
+                    )));
+                }
+                (nv, new_psize_usize as u32)
             } else if old_psize == 0 {
                 if !edit.payload.len().is_multiple_of(16) || edit.payload.is_empty() {
                     return Err(RpfError::WriteRefused(format!(
@@ -240,7 +260,7 @@ fn encode_replacement_for_entry(
                         edit.payload.len()
                     )));
                 }
-                edit.payload.len() as u32
+                (edit.payload.len() as u32, 0)
             } else {
                 if edit.payload.len() as u64 != old.location.decoded_size {
                     return Err(RpfError::WriteRefused(format!(
@@ -248,7 +268,7 @@ fn encode_replacement_for_entry(
                         old.name64, old.location.decoded_size, edit.payload.len()
                     )));
                 }
-                old_vsize
+                (old_vsize, old_psize)
             };
 
             if new_vsize == 0 || !new_vsize.is_multiple_of(16) {
@@ -257,9 +277,9 @@ fn encode_replacement_for_entry(
                     old.name64
                 )));
             }
-            if (new_vsize as usize) + (old_psize as usize) != edit.payload.len() {
+            if (new_vsize as usize) + (new_psize as usize) != edit.payload.len() {
                 return Err(RpfError::WriteRefused(format!(
-                    "resource 0x{:016X} split mismatch: virtual ({new_vsize}) + physical ({old_psize}) != payload ({})",
+                    "resource 0x{:016X} split mismatch: virtual ({new_vsize}) + physical ({new_psize}) != payload ({})",
                     old.name64, edit.payload.len()
                 )));
             }
@@ -274,7 +294,7 @@ fn encode_replacement_for_entry(
                 chunks,
                 Some(fmt),
                 Some(new_vsize | v_flags),
-                Some(old_psize | p_flags),
+                Some(new_psize | p_flags),
             ))
         }
         StorageForm::ChunkedFile => {
@@ -2069,5 +2089,54 @@ mod tests {
         let decoded = arch.read_entry(entry, &NoKeyProvider).unwrap();
         assert_eq!(&decoded[..16], &c1_data[..]);
         assert_eq!(&decoded[16..], &c2_data[..]);
+    }
+
+    #[test]
+    fn resource_replace_updates_virtual_and_physical_sizes() {
+        let dir = tempdir().unwrap();
+        let h = name64("vehicles/base_car");
+        let orig_v = vec![0x11u8; 0x100];
+        let orig_p = vec![0x22u8; 0x80];
+        let (stored, chunks) = encode_resource_payload(&orig_v, &orig_p, 3).unwrap();
+        let rpf = build_rpf9_bytes(
+            1,
+            0x7A00,
+            vec![WriteItem {
+                name64: h,
+                joaat: None,
+                type_id: 3,
+                deflate_flag: 0,
+                is_resource: true,
+                virtual_word: Some(0x100 | 1),
+                physical_word: Some(0x80 | 2),
+                decoded_size: (orig_v.len() + orig_p.len()) as u64,
+                stored_bytes: stored,
+                chunk_format: Some(3),
+                chunks,
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap();
+        let arch = Archive::open_bytes(rpf, "veh.rpf", &NoKeyProvider).unwrap();
+        let new_payload = vec![0x55u8; 0x240];
+        let out_path = dir.path().join("rebuilt.rpf");
+        let edit = ArchiveEdit {
+            name64: h,
+            joaat: None,
+            type_id: Some(3),
+            payload: new_payload.clone(),
+            new_virtual_size: Some(0x140),
+            allow_add: false,
+        };
+        rebuild_archive(&arch, &[edit], &out_path, &NoKeyProvider, None).unwrap();
+
+        let reopened = Archive::open_file(&out_path, &NoKeyProvider).unwrap();
+        let rep = crate::verify::verify_archive(&reopened, &NoKeyProvider, true);
+        assert!(rep.is_ok(), "verify failed: {:?}", rep.issues);
+        let e = reopened.find_entry_by_name64(h).unwrap();
+        assert_eq!(e.location.virtual_word, Some(0x140 | 1));
+        assert_eq!(e.location.physical_word, Some(0x100 | 2));
+        assert_eq!(reopened.read_entry(e, &NoKeyProvider).unwrap(), new_payload);
     }
 }

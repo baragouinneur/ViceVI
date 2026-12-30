@@ -11,6 +11,8 @@ pub struct ModManifest {
     pub meta: ModMeta,
     #[serde(default)]
     pub patch: Vec<ModPatch>,
+    #[serde(default)]
+    pub addon: Vec<ModAddonFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,18 +25,27 @@ pub struct ModMeta {
     pub author: String,
     #[serde(default)]
     pub target_archive: String,
+    /// Optional package mode: `"replace"`, `"addon"`, or `"hybrid"`.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModPatch {
     /// Target path inside archive (e.g. `data/version.txt` or `nested.rpf/item.meta` or `0x<hex>`).
     pub path: String,
+    /// Optional human-readable entry path preserved when `path` is exported as canonical `0x<hex>`.
+    #[serde(default)]
+    pub display_path: Option<String>,
     /// Optional archive override (if manifest spans multiple archives).
     #[serde(default)]
     pub archive: Option<String>,
     /// Optional type id override (`0xFF` = untyped).
     #[serde(default)]
     pub type_id: Option<u8>,
+    /// Optional resource virtual segment size override (for RPF9 rebuild & `RSC8` loose header).
+    #[serde(default)]
+    pub virtual_size: Option<u32>,
     /// SHA-256 hex guard of the original inflated payload. Refuses on mismatch.
     #[serde(default)]
     pub base_sha256: Option<String>,
@@ -44,6 +55,23 @@ pub struct ModPatch {
     /// Structural patch operations applied in order.
     #[serde(default)]
     pub op: Vec<PatchOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModAddonFile {
+    /// Target relative path for loose deployment (e.g. `vehicles/custom_car.zft`).
+    pub target_path: String,
+    /// Payload file path relative to the mod package folder (e.g. `addon/custom_car.zft`).
+    pub file: String,
+    /// Optional RAGE resource type id (`2`=.zdr, `3`=.zft, `4`=.zdd, `5`=.ztd, `0xFF`=untyped).
+    #[serde(default)]
+    pub type_id: Option<u8>,
+    /// Optional virtual segment size for RAGE resources (used to emit valid 16-byte `RSC8` headers).
+    #[serde(default)]
+    pub virtual_size: Option<u32>,
+    /// Optional loose mount bucket (e.g. `vehicles`, `props`, `common`, `update`).
+    #[serde(default)]
+    pub mount: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,11 +148,14 @@ impl ModManifest {
                 description: "ViceVI mod package".into(),
                 author: String::new(),
                 target_archive: target_archive.to_string(),
+                mode: Some("replace".into()),
             },
             patch: vec![ModPatch {
                 path: "data/version.txt".into(),
+                display_path: None,
                 archive: None,
                 type_id: None,
+                virtual_size: None,
                 base_sha256: None,
                 file: None,
                 op: vec![PatchOp::Text {
@@ -133,6 +164,7 @@ impl ModManifest {
                     count: 1,
                 }],
             }],
+            addon: Vec::new(),
         }
     }
 }
