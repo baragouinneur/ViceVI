@@ -5,13 +5,28 @@ use crate::texture::codec::{
     decode_blocks_to_rgba, decompress_zlib_exact, detile_level, dxgi_block_info, gfx10_mip_chain,
 };
 use crate::{AssetError, AssetResult};
-use fast_bcpack::Tables as BcPackTables;
+pub use fast_bcpack::Tables as BcPackTables;
+pub const BCPACK_TABLES_SIZE: usize = fast_bcpack::TABLES_SIZE;
+
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
+
+/// Load and validate a user-supplied `bcpack-tables.bin` file (`fast_bcpack::TABLES_SIZE` bytes).
+pub fn load_bcpack_tables(path: &Path) -> AssetResult<BcPackTables> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() != BCPACK_TABLES_SIZE {
+        return Err(AssetError::InvalidFormat(format!(
+            "bcpack-tables.bin must be {BCPACK_TABLES_SIZE} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    BcPackTables::parse(&bytes)
+        .map_err(|e| AssetError::InvalidFormat(format!("invalid bcpack-tables.bin: {e}")))
+}
 
 pub const CODEC_STORED: u8 = 0x00;
 pub const CODEC_ZLIB: u8 = 0x20;
@@ -444,11 +459,9 @@ impl TtpfStore {
                         let mut cur_rgba = rgba.to_vec();
                         for (mip_i, place) in dst_places.iter().enumerate() {
                             if mip_i > 0 {
-                                let nw = (cur_w / 2).max(1);
-                                let nh = (cur_h / 2).max(1);
-                                cur_rgba = crate::texture::codec::resize_rgba_bilinear(
-                                    &cur_rgba, cur_w, cur_h, nw, nh,
-                                );
+                                let (nw, nh, next) =
+                                    crate::texture::codec::downsample_box2(&cur_rgba, cur_w, cur_h);
+                                cur_rgba = next;
                                 cur_w = nw;
                                 cur_h = nh;
                             }

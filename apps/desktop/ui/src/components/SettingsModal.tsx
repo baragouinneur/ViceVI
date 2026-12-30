@@ -72,6 +72,7 @@ interface SettingsModalProps {
   onSaveProfileSettings: (settings: {
     externalTablesPath: string | null;
     externalKeysPath: string | null;
+    bcpackTablesPath?: string | null;
     maxNestedDepth: number;
   }) => Promise<void>;
   onLaunchDevSandbox: () => Promise<void>;
@@ -90,6 +91,7 @@ interface SettingsModalProps {
   researchMode?: boolean;
   onToggleResearchMode?: (enabled: boolean) => void;
   onOpenHarvester?: () => void;
+  onOpenRetailDiagnostic?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -121,6 +123,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   researchMode = false,
   onToggleResearchMode,
   onOpenHarvester,
+  onOpenRetailDiagnostic,
 }) => {
   const { t, locale, preference, setPreference } = useI18n();
   const [addingProfile, setAddingProfile] = useState(false);
@@ -130,6 +133,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [tablesDraft, setTablesDraft] = useState<string>(activeProfile?.external_tables_path ?? "");
   const [keysDraft, setKeysDraft] = useState<string>(activeProfile?.external_keys_path ?? "");
+  const [bcpackDraft, setBcpackDraft] = useState<string>(activeProfile?.bcpack_tables_path ?? "");
   const [deleteTarget, setDeleteTarget] = useState<GameProfile | null>(null);
   const [deleteAppData, setDeleteAppData] = useState(false);
 
@@ -156,8 +160,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setTablesDraft(activeProfile?.external_tables_path ?? "");
     setKeysDraft(activeProfile?.external_keys_path ?? "");
+    setBcpackDraft(activeProfile?.bcpack_tables_path ?? "");
     setSaveError(null);
-  }, [activeProfile?.id, activeProfile?.external_tables_path, activeProfile?.external_keys_path]);
+  }, [
+    activeProfile?.id,
+    activeProfile?.external_tables_path,
+    activeProfile?.external_keys_path,
+    activeProfile?.bcpack_tables_path,
+  ]);
 
   useEffect(() => {
     if (droppedDictPath) setDictPath(droppedDictPath);
@@ -246,6 +256,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await onSaveProfileSettings({
         externalTablesPath: tablesDraft.trim() || null,
         externalKeysPath: keysDraft.trim() || null,
+        bcpackTablesPath: bcpackDraft.trim() || null,
         maxNestedDepth,
       });
       onClose();
@@ -629,13 +640,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {keySourceStatus && (
-                <div style={{ display: "flex", alignItems: "center", gap: 8, paddingTop: 6 }}>
-                  <span className={`pill pill-mono ${keySourceStatus.has_decrypt_support ? "pill-green" : "pill-amber"}`}>
-                    <KeyRound size={11} />
-                    <span>
-                      {t("settings.keySourceTitle")}: {keySourceStatus.source} ({keySourceStatus.detail})
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className={`pill pill-mono ${keySourceStatus.has_decrypt_support ? "pill-green" : "pill-amber"}`}>
+                      <KeyRound size={11} />
+                      <span>
+                        {t("settings.keySourceTitle")}: {keySourceStatus.source} ({keySourceStatus.detail})
+                      </span>
                     </span>
-                  </span>
+                    <span className={`pill pill-mono ${keySourceStatus.bcpack_loaded ? "pill-green" : "pill-neutral"}`}>
+                      {keySourceStatus.bcpack_loaded ? t("settings.bcpackLoaded") : t("settings.bcpackMissing")}
+                    </span>
+                  </div>
+                  {onOpenRetailDiagnostic && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy || !activeProfile}
+                      onClick={() => {
+                        onClose();
+                        onOpenRetailDiagnostic();
+                      }}
+                    >
+                      <ShieldCheck size={12} />
+                      <span>{t("settings.openRetailDiagnostic")}</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -740,6 +770,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <Plus size={12} />
                     </button>
                   </div>
+                </div>
+              </div>
+              <div className="form-field">
+                <label className="form-label" htmlFor="settings-bcpack-input">{t("settings.bcpackTables")}</label>
+                <div style={{ display: "flex", gap: 4 }}>
+                  <input
+                    id="settings-bcpack-input"
+                    className="text-input mono truncate"
+                    style={{ flex: 1, fontSize: 11 }}
+                    value={bcpackDraft}
+                    onChange={(e) => setBcpackDraft(e.target.value)}
+                    placeholder="bcpack-tables.bin"
+                    disabled={!activeProfile}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!activeProfile}
+                    onClick={async () => {
+                      const chosen = await pickFileDialog("bcpack-tables.bin", [{ name: "BCPack Tables", extensions: ["bin"] }]);
+                      if (chosen) setBcpackDraft(chosen);
+                    }}
+                  >
+                    {t("settings.browse")}
+                  </button>
+                  {bcpackDraft && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      aria-label={t("common.clear")}
+                      onClick={() => setBcpackDraft("")}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
                 </div>
               </div>
               {saveError && (

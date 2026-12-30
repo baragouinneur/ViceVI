@@ -1,7 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { X } from "lucide-react";
-import { pickFolderDialog, saveFileDialog } from "./api/dialogs";
+import { pickFileDialog, pickFolderDialog, saveFileDialog } from "./api/dialogs";
 import { isTauriRuntime, setPreviewSandboxMode, viceviApi } from "./api/vicevi";
 import { ArchiveInspectModal, type ArchiveInspectTab } from "./components/ArchiveInspectModal";
 import { DiffCompareModal, type DiffTarget } from "./components/DiffCompareModal";
@@ -11,6 +11,7 @@ import { HarvestModal } from "./components/HarvestModal";
 import { MenuBar } from "./components/MenuBar";
 import { ModManagerView } from "./components/ModManagerView";
 import { OnboardingView } from "./components/OnboardingView";
+import { RetailDiagnosticModal } from "./components/RetailDiagnosticModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
 import { TopToolbar } from "./components/TopToolbar";
@@ -122,6 +123,7 @@ export function App() {
 
   const [progress, setProgress] = useState<IndexProgress | null>(null);
   const [harvestOpen, setHarvestOpen] = useState(false);
+  const [retailDiagOpen, setRetailDiagOpen] = useState(false);
   const [harvestProgress, setHarvestProgress] = useState<HarvestProgress | null>(null);
   const [batchProgress, setBatchProgress] = useState<BatchExtractProgress | null>(null);
   const [editState, setEditState] = useState<ChangeSetState>({
@@ -643,6 +645,7 @@ export function App() {
     async (settings: {
       externalTablesPath: string | null;
       externalKeysPath: string | null;
+      bcpackTablesPath?: string | null;
       maxNestedDepth: number;
     }) => {
       if (!activeProfile) return;
@@ -650,7 +653,8 @@ export function App() {
         activeProfile.id,
         settings.externalTablesPath,
         settings.externalKeysPath,
-        settings.maxNestedDepth
+        settings.maxNestedDepth,
+        settings.bcpackTablesPath
       );
       setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
       setActiveProfile(updated);
@@ -660,6 +664,30 @@ export function App() {
     },
     [activeProfile, refreshKeySourceStatus, pushToast, t]
   );
+
+  const handleLoadBcpackTables = useCallback(async () => {
+    if (!activeProfile) return;
+    const chosen = await pickFileDialog("bcpack-tables.bin", [
+      { name: "BCPack Tables", extensions: ["bin"] },
+    ]);
+    if (!chosen) return;
+    try {
+      const status = await viceviApi.setBcpackTablesPath(activeProfile.id, chosen);
+      setKeySourceStatus(status);
+      const updated: GameProfile = {
+        ...activeProfile,
+        bcpack_tables_path: chosen,
+      };
+      setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setActiveProfile(updated);
+      pushToast("success", t("toast.bcpackLoaded"));
+      if (selectedEntry) {
+        await loadPreview(selectedEntry, 0);
+      }
+    } catch (err) {
+      pushToast("error", `${t("toast.bcpackFailed")} ${String(err)}`);
+    }
+  }, [activeProfile, selectedEntry, loadPreview, pushToast, t]);
 
   const handleSelectGameFolder = useCallback(async () => {
     const folder = await pickFolderDialog(t("menu.openGameFolder"));
@@ -1307,6 +1335,7 @@ export function App() {
         onRefreshIndex={() => void handleStartIndex(false)}
         onImportHashDict={() => openSettings("dict")}
         onOpenHarvester={() => setHarvestOpen(true)}
+        onOpenRetailDiagnostic={() => setRetailDiagOpen(true)}
         onVerifyArchiveIntegrity={() => {
           const arch = selectedArchivePath ?? archives[0]?.virtual_path;
           if (arch) setInspectTarget({ archivePath: arch, tab: "integrity" });
@@ -1495,6 +1524,7 @@ export function App() {
           onOpenModManager={() => setView("mods")}
           onReindex={() => void handleStartIndex(true)}
           researchMode={researchMode}
+          onLoadBcpackTables={handleLoadBcpackTables}
         />
       )}
 
@@ -1681,6 +1711,7 @@ export function App() {
           researchMode={researchMode}
           onToggleResearchMode={handleToggleResearchMode}
           onOpenHarvester={() => setHarvestOpen(true)}
+          onOpenRetailDiagnostic={() => setRetailDiagOpen(true)}
         />
       )}
 
@@ -1797,14 +1828,23 @@ export function App() {
       )}
 
       {activeProfile && (
-        <HarvestModal
-          open={harvestOpen}
-          profileId={activeProfile.id}
-          progress={harvestProgress}
-          onProgressUpdate={setHarvestProgress}
-          onClose={() => setHarvestOpen(false)}
-          onToast={pushToast}
-        />
+        <>
+          <HarvestModal
+            open={harvestOpen}
+            profileId={activeProfile.id}
+            progress={harvestProgress}
+            onProgressUpdate={setHarvestProgress}
+            onClose={() => setHarvestOpen(false)}
+            onToast={pushToast}
+          />
+          <RetailDiagnosticModal
+            open={retailDiagOpen}
+            profileId={activeProfile.id}
+            profileName={activeProfile.name}
+            onClose={() => setRetailDiagOpen(false)}
+            onLoadBcpackTables={handleLoadBcpackTables}
+          />
+        </>
       )}
 
       {expandedModelOpen && preview?.payload.type === "model" && selectedEntry && (

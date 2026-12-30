@@ -17,9 +17,9 @@ use vicevi_crypto::{
 };
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
-    auto_detect_installations, run_harvest, run_index, search_entries, HarvestConfig,
-    HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress, NoopHarvestSink, ProfileStore,
-    ProgressSink, SearchQuery,
+    auto_detect_installations, run_harvest, run_index, run_retail_diagnostic, search_entries,
+    HarvestConfig, HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress,
+    NoopHarvestSink, ProfileStore, ProgressSink, SearchQuery,
 };
 use vicevi_mods::{ModManager, ModManifest};
 use vicevi_names::NameRegistry;
@@ -107,6 +107,18 @@ enum Commands {
         deep: bool,
         #[arg(long)]
         exe: Option<PathBuf>,
+    },
+    /// Run a zero-key-leak diagnostic report on a retail or synthetic GTA VI directory.
+    DiagnoseRetail {
+        dir: PathBuf,
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        #[arg(long)]
+        bcpack: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 200)]
+        max_archives: usize,
     },
     /// Extract an entry from an RPF9 archive (`archive.rpf` + entry name or `0xhash`).
     Extract {
@@ -471,6 +483,67 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&reports)?);
             if failed {
                 bail!("verification reported errors");
+            }
+        }
+        Commands::DiagnoseRetail {
+            dir,
+            exe,
+            bcpack,
+            json,
+            max_archives,
+        } => {
+            let report =
+                run_retail_diagnostic(&dir, exe.as_deref(), bcpack.as_deref(), max_archives);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("ViceVI Retail Diagnostic (zero raw key material exported)");
+                println!("  Directory:  {}", report.game_dir);
+                println!("  Platform:   {:?}", report.platform);
+                println!("  Status:     {:?}", report.overall_status);
+                println!(
+                    "  Executable: found={} scan_ok={} dec_keys={} enc_keys={} rsa_keys={} table_sets={} dec_settled={} enc_settled={}",
+                    report.executable.found,
+                    report.executable.scan_ok,
+                    report.executable.decrypt_key_count,
+                    report.executable.encrypt_key_count,
+                    report.executable.rsa_key_count,
+                    report.executable.candidate_table_sets,
+                    report.executable.decrypt_tables_settled,
+                    report.executable.encrypt_tables_settled
+                );
+                if let Some(ref sha) = report.executable.sha256 {
+                    println!("  Exe SHA256: {sha}");
+                }
+                println!(
+                    "  Archives:   {}/{} opened ({} failed) | RSA valid={} failed={}",
+                    report.archives_opened,
+                    report.archives_total,
+                    report.archives_failed,
+                    report.rsa_verified,
+                    report.rsa_failed
+                );
+                println!(
+                    "  Entries:    {} total ({} CTR-encrypted, {} .zft fragments)",
+                    report.total_entries, report.encrypted_entries, report.zft_fragments_found
+                );
+                println!(
+                    "  TTPF/BCPack: {} store(s) ({} BCPack) | tables_found={} valid={} sample_ok={:?}",
+                    report.ttpf_stores_found,
+                    report.ttpf_with_bcpack,
+                    report.bcpack.found,
+                    report.bcpack.valid,
+                    report.bcpack_sample_decode_ok
+                );
+                if !report.recommendations.is_empty() {
+                    println!("  Recommendations:");
+                    for rec in &report.recommendations {
+                        println!("    - {rec}");
+                    }
+                }
+            }
+            if report.overall_status == vicevi_index::DiagnosticStatus::Error {
+                bail!("retail diagnostic reported error status");
             }
         }
         Commands::Extract {

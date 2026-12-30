@@ -147,6 +147,7 @@ interface ExplorerViewProps {
   onOpenExpandedModel: () => void;
   onOpenModManager: () => void;
   onReindex: () => void;
+  onLoadBcpackTables?: () => Promise<void>;
 }
 
 function EntryIcon({ kind, className }: { kind: AssetKind; className?: string }) {
@@ -287,6 +288,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onOpenExpandedModel,
   onOpenModManager,
   onReindex,
+  onLoadBcpackTables,
 }) => {
   const { t, locale } = useI18n();
   const [category, setCategory] = useState<CategoryFilter>("all");
@@ -1448,6 +1450,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             onExportAudioStream={onExportAudioStream}
             onOpenExpandedModel={onOpenExpandedModel}
             onOpenModManager={onOpenModManager}
+            onLoadBcpackTables={onLoadBcpackTables}
           />
         )}
       </div>

@@ -36,6 +36,7 @@ import type {
   ProfileStoreData,
   ProfileValidation,
   ResearchReport,
+  RetailDiagnosticReport,
   SearchQuery,
   SearchResultPage,
   SortDir,
@@ -112,21 +113,41 @@ export const viceviApi = {
     profileId: string,
     externalTablesPath?: string | null,
     externalKeysPath?: string | null,
-    maxNestedDepth?: number
+    maxNestedDepth?: number,
+    bcpackTablesPath?: string | null
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<GameProfile>("update_profile_settings", {
           profileId,
-          externalTablesPath: externalTablesPath === undefined ? null : externalTablesPath,
-          externalKeysPath: externalKeysPath === undefined ? null : externalKeysPath,
+          externalTablesPath:
+            externalTablesPath === undefined ? null : (externalTablesPath ?? ""),
+          externalKeysPath: externalKeysPath === undefined ? null : (externalKeysPath ?? ""),
+          bcpackTablesPath: bcpackTablesPath === undefined ? null : (bcpackTablesPath ?? ""),
           maxNestedDepth: maxNestedDepth ?? null,
         })
       : previewMock.updateProfileSettings(
           profileId,
           externalTablesPath,
           externalKeysPath,
-          maxNestedDepth
+          maxNestedDepth,
+          bcpackTablesPath
         ),
+
+  setBcpackTablesPath: (profileId: string, path: string | null) =>
+    !isUsingPreviewSandbox()
+      ? invoke<KeySourceStatus>("set_bcpack_tables_path", {
+          profileId,
+          path: path ?? "",
+        })
+      : previewMock.setBcpackTablesPath(profileId, path),
+
+  diagnoseRetailInstall: (profileId: string, maxArchives?: number) =>
+    !isUsingPreviewSandbox()
+      ? invoke<RetailDiagnosticReport>("diagnose_retail_install", {
+          profileId,
+          maxArchives: maxArchives ?? null,
+        })
+      : previewMock.diagnoseRetailInstall(profileId),
 
   getKeySourceStatus: (profileId: string) =>
     !isUsingPreviewSandbox()

@@ -51,6 +51,7 @@ interface InspectorPaneProps {
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
   onOpenExpandedModel: () => void;
   onOpenModManager: () => void;
+  onLoadBcpackTables?: () => Promise<void>;
 }
 
 export const InspectorPane: React.FC<InspectorPaneProps> = ({
@@ -79,6 +80,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onExportAudioStream,
   onOpenExpandedModel,
   onOpenModManager,
+  onLoadBcpackTables,
 }) => {
   const { t, locale } = useI18n();
   const [renaming, setRenaming] = useState(false);
@@ -296,7 +298,9 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 offset={preview.payload.offset}
                 editable={preview.editable}
                 warnings={preview.warnings}
+                bcpackMissing={preview.payload.bcpack_missing}
                 dragActive={dragActive}
+                onLoadBcpackTables={onLoadBcpackTables}
                 onExportDds={onExportTextureDds}
                 onReplaceTexture={onReplaceTexture}
                 onPageTextures={onPageTextures}

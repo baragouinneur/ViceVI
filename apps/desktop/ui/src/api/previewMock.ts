@@ -26,6 +26,7 @@ import type {
   ProfileStoreData,
   ProfileValidation,
   ResearchReport,
+  RetailDiagnosticReport,
   SearchQuery,
   SearchResultPage,
   StagedChange,
@@ -1029,23 +1030,104 @@ export const previewMock = {
     profileId: string,
     externalTablesPath?: string | null,
     externalKeysPath?: string | null,
-    maxNestedDepth?: number
+    maxNestedDepth?: number,
+    bcpackTablesPath?: string | null
   ): Promise<GameProfile> => {
     const prof = state.profiles.profiles.find((p) => p.id === profileId);
     if (!prof) throw new Error(`Profile '${profileId}' not found`);
     if (externalTablesPath !== undefined) prof.external_tables_path = externalTablesPath;
     if (externalKeysPath !== undefined) prof.external_keys_path = externalKeysPath;
+    if (bcpackTablesPath !== undefined) prof.bcpack_tables_path = bcpackTablesPath;
     if (maxNestedDepth !== undefined) prof.max_nested_depth = Math.max(1, Math.min(16, maxNestedDepth));
     return structuredClone(prof);
   },
 
+  setBcpackTablesPath: async (profileId: string, path: string | null): Promise<KeySourceStatus> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    if (!prof) throw new Error(`Profile '${profileId}' not found`);
+    prof.bcpack_tables_path = path?.trim() ? path.trim() : null;
+    return previewMock.getKeySourceStatus(profileId);
+  },
+
+  diagnoseRetailInstall: async (profileId: string): Promise<RetailDiagnosticReport> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    return {
+      game_dir: prof?.game_dir ?? "/sandbox/gtavi",
+      platform: prof?.platform ?? "synthetic_demo",
+      overall_status: "ready",
+      executable: {
+        found: true,
+        path: prof?.exe_path ?? "/sandbox/gtavi/game_scarlett_master.exe",
+        sha256: "ab".repeat(32),
+        scan_ok: true,
+        scan_error: null,
+        decrypt_key_count: 2,
+        encrypt_key_count: 2,
+        rsa_key_count: 1,
+        decrypt_key_ids: ["0x00000001", "0x10000001"],
+        encrypt_key_ids: ["0x10000001", "0x10000002"],
+        candidate_table_sets: 2,
+        decrypt_tables_settled: true,
+        encrypt_tables_settled: true,
+      },
+      bcpack: {
+        found: !!prof?.bcpack_tables_path,
+        path: prof?.bcpack_tables_path ?? null,
+        valid: !!prof?.bcpack_tables_path,
+        error: null,
+      },
+      archives_total: 2,
+      archives_opened: 2,
+      archives_failed: 0,
+      rsa_verified: 2,
+      rsa_failed: 0,
+      total_entries: 13,
+      encrypted_entries: 1,
+      zft_fragments_found: 0,
+      ttpf_stores_found: 1,
+      ttpf_with_bcpack: 0,
+      bcpack_sample_decode_ok: null,
+      toc_descriptors_resolved: [4],
+      encrypt_tables_settled: true,
+      samples: [
+        {
+          rel_path: "common.rpf",
+          opened: true,
+          entry_count: 9,
+          toc_encrypted: true,
+          toc_descriptor: 4,
+          rsa_status: "valid",
+          ctr_sample_ok: true,
+          zft_count: 0,
+          error: null,
+        },
+        {
+          rel_path: "data.rpf",
+          opened: true,
+          entry_count: 4,
+          toc_encrypted: true,
+          toc_descriptor: 4,
+          rsa_status: "valid",
+          ctr_sample_ok: null,
+          zft_count: 0,
+          error: null,
+        },
+      ],
+      recommendations: [],
+    };
+  },
+
   getKeySourceStatus: async (profileId: string): Promise<KeySourceStatus> => {
     const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    const bcpackLoaded = !!prof?.bcpack_tables_path;
+    const bcpackPath = prof?.bcpack_tables_path ?? null;
     if (prof?.external_tables_path && prof?.external_keys_path) {
       return {
         source: "external-tables-keys",
         has_decrypt_support: true,
         detail: "External tables.bin / keys.bin",
+        bcpack_loaded: bcpackLoaded,
+        bcpack_path: bcpackPath,
       };
     }
     if (prof?.platform === "synthetic_demo") {
@@ -1053,12 +1135,16 @@ export const previewMock = {
         source: "cached-exe",
         has_decrypt_support: true,
         detail: "Cached PE64 key material",
+        bcpack_loaded: bcpackLoaded,
+        bcpack_path: bcpackPath,
       };
     }
     return {
       source: "none",
       has_decrypt_support: false,
       detail: "No decryption keys available",
+      bcpack_loaded: bcpackLoaded,
+      bcpack_path: bcpackPath,
     };
   },
 

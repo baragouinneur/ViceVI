@@ -195,6 +195,8 @@ pub enum PreviewPayload {
         total_textures: usize,
         #[serde(default)]
         offset: usize,
+        #[serde(default)]
+        bcpack_missing: bool,
     },
     Model {
         summary: model::glb::ModelSummary,

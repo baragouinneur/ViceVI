@@ -41,6 +41,7 @@ export interface GameProfile {
   exe_path: string | null;
   external_tables_path: string | null;
   external_keys_path: string | null;
+  bcpack_tables_path?: string | null;
   max_nested_depth?: number;
   created_at: string;
   last_opened_at: string;
@@ -184,7 +185,13 @@ export interface RawInspection {
 export type PreviewPayload =
   | { type: "text"; language: string; content: string; line_count: number }
   | { type: "text_table"; entries: TextTableEntry[]; groups: number; string_pages: number }
-  | { type: "textures"; textures: TexturePreviewItem[]; total_textures?: number; offset?: number }
+  | {
+      type: "textures";
+      textures: TexturePreviewItem[];
+      total_textures?: number;
+      offset?: number;
+      bcpack_missing?: boolean;
+    }
   | { type: "model"; summary: ModelSummary; glb_base64: string }
   | { type: "audio"; streams: AwcStreamSummary[] }
   | { type: "raw"; info: RawInspection };
@@ -325,6 +332,8 @@ export interface KeySourceStatus {
   source: string;
   has_decrypt_support: boolean;
   detail: string;
+  bcpack_loaded?: boolean;
+  bcpack_path?: string | null;
 }
 
 export interface VerifyIssue {
@@ -583,4 +592,64 @@ export interface ApplyUpdateResult {
 }
 
 export type AppView = "onboarding" | "explorer" | "mods";
+
+export type DiagnosticStatus = "ready" | "partial" | "error";
+
+export interface ExecutableDiagnostic {
+  found: boolean;
+  path: string | null;
+  sha256: string | null;
+  scan_ok: boolean;
+  scan_error: string | null;
+  decrypt_key_count: number;
+  encrypt_key_count: number;
+  rsa_key_count: number;
+  decrypt_key_ids: string[];
+  encrypt_key_ids: string[];
+  candidate_table_sets: number;
+  decrypt_tables_settled: boolean;
+  encrypt_tables_settled: boolean;
+}
+
+export interface BcpackDiagnostic {
+  found: boolean;
+  path: string | null;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface ArchiveDiagnosticSample {
+  rel_path: string;
+  opened: boolean;
+  entry_count: number;
+  toc_encrypted: boolean;
+  toc_descriptor: number | null;
+  rsa_status: string;
+  ctr_sample_ok: boolean | null;
+  zft_count: number;
+  error: string | null;
+}
+
+export interface RetailDiagnosticReport {
+  game_dir: string;
+  platform: PlatformKind;
+  overall_status: DiagnosticStatus;
+  executable: ExecutableDiagnostic;
+  bcpack: BcpackDiagnostic;
+  archives_total: number;
+  archives_opened: number;
+  archives_failed: number;
+  rsa_verified: number;
+  rsa_failed: number;
+  total_entries: number;
+  encrypted_entries: number;
+  zft_fragments_found: number;
+  ttpf_stores_found: number;
+  ttpf_with_bcpack: number;
+  bcpack_sample_decode_ok: boolean | null;
+  toc_descriptors_resolved: number[];
+  encrypt_tables_settled: boolean;
+  samples: ArchiveDiagnosticSample[];
+  recommendations: string[];
+}
 

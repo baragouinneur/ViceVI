@@ -2,8 +2,8 @@
 //! strictly following verified `FORMAT.md` offsets.
 
 use crate::texture::codec::{
-    decode_blocks_to_rgba, detile_level, dxgi_block_info, encode_rgba_to_bc, gfx10_mip_chain,
-    parse_dds, retile_level,
+    decode_blocks_to_rgba, detile_level, downsample_box2, dxgi_block_info, encode_rgba_to_bc,
+    gfx10_mip_chain, parse_dds, retile_level,
 };
 use crate::{AssetError, AssetResult};
 use serde::{Deserialize, Serialize};
@@ -408,34 +408,6 @@ fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
     std::str::from_utf8(&slice[..end])
         .ok()
         .map(|s| s.to_string())
-}
-
-fn downsample_box2(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let mut out = vec![0u8; (nw * nh * 4) as usize];
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut sum = [0u32; 4];
-            let mut cnt = 0u32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = (x * 2 + dx).min(w - 1);
-                    let sy = (y * 2 + dy).min(h - 1);
-                    let off = ((sy * w + sx) * 4) as usize;
-                    for c in 0..4 {
-                        sum[c] += src[off + c] as u32;
-                    }
-                    cnt += 1;
-                }
-            }
-            let doff = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                out[doff + c] = (sum[c] / cnt) as u8;
-            }
-        }
-    }
-    (nw, nh, out)
 }
 
 #[cfg(test)]

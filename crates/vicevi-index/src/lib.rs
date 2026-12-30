@@ -1,6 +1,7 @@
 //! Frontend-independent GTA VI game discovery, profiles, and incremental SQLite indexer.
 
 pub mod db;
+pub mod diagnostic;
 pub mod harvester;
 pub mod indexer;
 pub mod profiles;
@@ -10,6 +11,10 @@ pub use db::{
     ArchiveRow, EntryListPage, EntryRow, EntrySortField, HarvestableEntry, IndexDb, NewEntryRecord,
     SortDir,
 };
+pub use diagnostic::{
+    run_retail_diagnostic, ArchiveDiagnosticSample, BcpackDiagnostic, DiagnosticStatus,
+    ExecutableDiagnostic, RetailDiagnosticReport,
+};
 pub use harvester::{
     run_harvest, HarvestConfig, HarvestHandle, HarvestProgress, HarvestProgressSink, HarvestStats,
     NoopHarvestSink,
@@ -18,8 +23,8 @@ pub use indexer::{
     run_index, IndexConfig, IndexHandle, IndexProgress, IndexState, NoopProgressSink, ProgressSink,
 };
 pub use profiles::{
-    auto_detect_installations, DetectedInstallation, GameProfile, ProfileStatus, ProfileStore,
-    ProfileStoreData, ProfileValidation,
+    auto_detect_installations, discover_bcpack_tables, DetectedInstallation, GameProfile,
+    ProfileStatus, ProfileStore, ProfileStoreData, ProfileValidation,
 };
 pub use search::{search_entries, SearchQuery, SearchResultPage};
 

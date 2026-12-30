@@ -82,6 +82,8 @@ pub fn run() {
             commands::save_mod_manifest,
             commands::preview_mod_patch,
             commands::inspect_entry_research,
+            commands::set_bcpack_tables_path,
+            commands::diagnose_retail_install,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

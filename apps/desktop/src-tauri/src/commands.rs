@@ -604,21 +604,28 @@ pub fn preview_entry(
             let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
             TtpfStore::open(&contained).map_err(|e| e.to_string())?
         };
+        let bcpack = state.bcpack_tables_for(&prof);
+        let bcpack_ref = bcpack.as_ref().map(|(_, t)| t.as_ref());
+        let has_bcpack = store.has_bcpack_chunks();
+        let bcpack_missing = has_bcpack && bcpack_ref.is_none();
         let texs = store.textures().map_err(|e| e.to_string())?;
         let total_textures = texs.len();
         let clamped_offset = tex_offset.min(total_textures);
-        let editable_ttpf =
-            !store.has_bcpack_chunks() && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
+        let editable_ttpf = !has_bcpack && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
         let items: Vec<TexturePreviewItem> = texs
             .iter()
             .skip(clamped_offset)
             .take(tex_limit)
             .map(|t| {
-                let png_b64 = store
-                    .decode_texture_rgba(t, None)
-                    .and_then(|rgba| encode_png_rgba(&rgba, t.width, t.height))
-                    .ok()
-                    .map(|p| base64_encode(&p));
+                let (png_b64, note) = match store.decode_texture_rgba(t, bcpack_ref) {
+                    Ok(rgba) => (
+                        encode_png_rgba(&rgba, t.width, t.height)
+                            .ok()
+                            .map(|p| base64_encode(&p)),
+                        None,
+                    ),
+                    Err(e) => (None, Some(e.to_string())),
+                };
                 TexturePreviewItem {
                     name: format!("0x{:016x}", t.hash),
                     hash_hex: format!("0x{:016x}", t.hash),
@@ -629,7 +636,7 @@ pub fn preview_entry(
                     format_name: dxgi_format_name(t.dxgi).into(),
                     tile_mode: t.tile_mode,
                     png_base64: png_b64,
-                    note: None,
+                    note,
                 }
             })
             .collect();
@@ -645,6 +652,7 @@ pub fn preview_entry(
                 textures: items,
                 total_textures,
                 offset: clamped_offset,
+                bcpack_missing,
             },
         });
     }
@@ -732,6 +740,7 @@ pub fn preview_entry(
                             textures: items,
                             total_textures,
                             offset: clamped_offset,
+                            bcpack_missing: false,
                         },
                     })
                 }
@@ -1990,8 +1999,9 @@ pub fn export_texture_dds(
         let tex = texs
             .get(texture_index)
             .ok_or_else(|| "texture index out of range".to_string())?;
+        let bcpack = state.bcpack_tables_for(&prof);
         let dds = store
-            .export_texture_dds(tex, None)
+            .export_texture_dds(tex, bcpack.as_ref().map(|(_, t)| t.as_ref()))
             .map_err(|e| e.to_string())?;
         return Ok(ExportedBinary {
             filename: format!("0x{:016x}.dds", tex.hash),
@@ -3803,6 +3813,7 @@ pub fn update_profile_settings(
     profile_id: String,
     external_tables_path: Option<Option<String>>,
     external_keys_path: Option<Option<String>>,
+    bcpack_tables_path: Option<Option<String>>,
     max_nested_depth: Option<usize>,
 ) -> Result<vicevi_index::GameProfile, String> {
     let normalize_path =
@@ -3827,16 +3838,81 @@ pub fn update_profile_settings(
 
     let norm_tables = normalize_path(external_tables_path, "tables.bin")?;
     let norm_keys = normalize_path(external_keys_path, "keys.bin")?;
+    let norm_bcpack = normalize_path(bcpack_tables_path, "bcpack-tables.bin")?;
+    if let Some(Some(ref bp)) = norm_bcpack {
+        vicevi_assets::texture::load_bcpack_tables(bp)
+            .map_err(|e| format!("Invalid bcpack-tables.bin: {e}"))?;
+    }
     let clamped_depth = max_nested_depth.map(|d| d.clamp(1, MAX_INDEX_NESTED_DEPTH));
 
     let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
     let updated = store
-        .update_profile_settings(&profile_id, norm_tables, norm_keys, clamped_depth)
+        .update_profile_settings(
+            &profile_id,
+            norm_tables,
+            norm_keys,
+            norm_bcpack,
+            clamped_depth,
+        )
         .map_err(|e| e.to_string())?;
     if let Ok(mut kc) = state.key_cache.lock() {
         kc.remove(&updated.id);
     }
+    state.invalidate_bcpack_cache(&updated.id);
     Ok(updated)
+}
+
+#[tauri::command]
+pub fn set_bcpack_tables_path(
+    state: State<'_, AppState>,
+    profile_id: String,
+    path: Option<String>,
+) -> Result<KeySourceStatus, String> {
+    let normalized = match path {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let p = PathBuf::from(trimmed);
+                if !p.is_file() {
+                    return Err(format!("bcpack-tables.bin file not found: {}", p.display()));
+                }
+                vicevi_assets::texture::load_bcpack_tables(&p)
+                    .map_err(|e| format!("Invalid bcpack-tables.bin: {e}"))?;
+                Some(p)
+            }
+        }
+    };
+    let updated = {
+        let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        store
+            .update_profile_settings(&profile_id, None, None, Some(normalized), None)
+            .map_err(|e| e.to_string())?
+    };
+    state.invalidate_bcpack_cache(&updated.id);
+    Ok(state.key_source_status(&updated))
+}
+
+#[tauri::command]
+pub async fn diagnose_retail_install(
+    state: State<'_, AppState>,
+    profile_id: String,
+    max_archives: Option<usize>,
+) -> Result<vicevi_index::RetailDiagnosticReport, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let limit = max_archives.unwrap_or(200).clamp(1, 2000);
+    tokio::task::spawn_blocking(move || {
+        vicevi_index::run_retail_diagnostic(
+            &prof.game_dir,
+            prof.exe_path.as_deref(),
+            prof.bcpack_tables_path.as_deref(),
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| format!("diagnostic task failed: {e}"))
 }
 
 #[tauri::command]

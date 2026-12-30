@@ -82,22 +82,22 @@ fn gmul(mut a: u8, mut b: u8) -> u8 {
 fn expand_aes256_round_keys(key: &[u8; 32]) -> [u32; 60] {
     let mut w = [0u32; 60];
     for i in 0..8 {
-        w[i] = u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
+        w[i] = u32::from_be_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
     }
     for i in 8..60 {
         let mut temp = w[i - 1];
         if i % 8 == 0 {
-            let b = temp.to_le_bytes();
+            let b = temp.to_be_bytes();
             let sub = [
                 SBOX[b[1] as usize],
                 SBOX[b[2] as usize],
                 SBOX[b[3] as usize],
                 SBOX[b[0] as usize],
             ];
-            temp = u32::from_le_bytes(sub) ^ (RCON[(i / 8) - 1] as u32);
+            temp = u32::from_be_bytes(sub) ^ ((RCON[(i / 8) - 1] as u32) << 24);
         } else if i % 8 == 4 {
-            let b = temp.to_le_bytes();
-            temp = u32::from_le_bytes([
+            let b = temp.to_be_bytes();
+            temp = u32::from_be_bytes([
                 SBOX[b[0] as usize],
                 SBOX[b[1] as usize],
                 SBOX[b[2] as usize],
@@ -114,9 +114,8 @@ fn expand_aes256_round_keys(key: &[u8; 32]) -> [u32; 60] {
 pub struct TableSet {
     /// Input substitution tables: `input[byte_idx][val]`.
     pub input: [[u8; 256]; 16],
-    /// Column-mixing T-tables (little-endian words): `t[byte_idx][val]`.
-    /// For each column `c = byte_idx / 4`, row `r = byte_idx % 4`, the word mixes byte `val`
-    /// into all four rows of the column in round order.
+    /// Column-mixing T-tables (big-endian state words stored as little-endian `u32`):
+    /// `t[(4 * col + mul * row) % 16][val]` where `mul = 13` for decrypt, `5` for encrypt.
     pub t: [[u32; 256]; 16],
 }
 
@@ -164,24 +163,20 @@ impl TableSet {
     }
 
     /// Standard FIPS-197 AES encryption table set (for synthetic testing & verification).
+    /// Input tables are identity `[0..=255]` because RPF9 applies `input` before round 0.
     pub fn standard_encrypt() -> Self {
         static STD_ENC: OnceLock<TableSet> = OnceLock::new();
         STD_ENC
             .get_or_init(|| {
-                let input = [SBOX; 16];
+                let input: [[u8; 256]; 16] =
+                    std::array::from_fn(|_| std::array::from_fn(|x| x as u8));
                 let mut t = [[0u32; 256]; 16];
-                for col in 0..4 {
-                    for row in 0..4 {
-                        let idx = col * 4 + row;
-                        for v in 0..256 {
-                            let s = SBOX[v];
-                            let m = match row {
-                                0 => [gmul(s, 2), s, s, gmul(s, 3)],
-                                1 => [gmul(s, 3), gmul(s, 2), s, s],
-                                2 => [s, gmul(s, 3), gmul(s, 2), s],
-                                _ => [s, s, gmul(s, 3), gmul(s, 2)],
-                            };
-                            t[idx][v] = u32::from_le_bytes(m);
+                for x in 0..256 {
+                    let s = SBOX[x];
+                    let te0 = u32::from_be_bytes([gmul(s, 2), s, s, gmul(s, 3)]);
+                    for c in 0..4 {
+                        for r in 0..4 {
+                            t[(4 * c + 5 * r) % 16][x] = te0.rotate_right((8 * r) as u32);
                         }
                     }
                 }
@@ -191,24 +186,21 @@ impl TableSet {
     }
 
     /// Standard FIPS-197 AES decryption table set (Equivalent Inverse Cipher).
+    /// Input tables are identity `[0..=255]` because RPF9 applies `input` before round 0.
     pub fn standard_decrypt() -> Self {
         static STD_DEC: OnceLock<TableSet> = OnceLock::new();
         STD_DEC
             .get_or_init(|| {
-                let input = [INV_SBOX; 16];
+                let input: [[u8; 256]; 16] =
+                    std::array::from_fn(|_| std::array::from_fn(|x| x as u8));
                 let mut t = [[0u32; 256]; 16];
-                for col in 0..4 {
-                    for row in 0..4 {
-                        let idx = col * 4 + row;
-                        for v in 0..256 {
-                            let s = INV_SBOX[v];
-                            let m = match row {
-                                0 => [gmul(s, 14), gmul(s, 9), gmul(s, 13), gmul(s, 11)],
-                                1 => [gmul(s, 11), gmul(s, 14), gmul(s, 9), gmul(s, 13)],
-                                2 => [gmul(s, 13), gmul(s, 11), gmul(s, 14), gmul(s, 9)],
-                                _ => [gmul(s, 9), gmul(s, 13), gmul(s, 11), gmul(s, 14)],
-                            };
-                            t[idx][v] = u32::from_le_bytes(m);
+                for x in 0..256 {
+                    let s = INV_SBOX[x];
+                    let td0 =
+                        u32::from_be_bytes([gmul(s, 14), gmul(s, 9), gmul(s, 13), gmul(s, 11)]);
+                    for c in 0..4 {
+                        for r in 0..4 {
+                            t[(4 * c + 13 * r) % 16][x] = td0.rotate_right((8 * r) as u32);
                         }
                     }
                 }
@@ -279,9 +271,13 @@ impl KeyBlob {
     }
 
     /// Build a standard encrypt blob from a raw 256-bit AES key (used in synthetic tests).
+    /// Bakes round 14's key bytes directly into `final_tables` to match retail RPF9 blobs.
     pub fn from_standard_aes256_encrypt(key: &[u8; 32]) -> Self {
         let round_keys = expand_aes256_round_keys(key);
-        let final_tables = [SBOX; 16];
+        let final_tables = std::array::from_fn(|i| {
+            let rk_byte = ((round_keys[56 + i / 4] >> (24 - 8 * (i % 4))) & 0xFF) as u8;
+            std::array::from_fn(|v| SBOX[v] ^ rk_byte)
+        });
         Self {
             magic: KEY_MAGIC_ENCRYPT,
             round_keys,
@@ -290,6 +286,7 @@ impl KeyBlob {
     }
 
     /// Build a standard Equivalent Inverse Cipher decrypt blob from a raw 256-bit AES key.
+    /// Bakes round 14's key bytes directly into `final_tables` to match retail RPF9 blobs.
     pub fn from_standard_aes256_decrypt(key: &[u8; 32]) -> Self {
         let enc_rk = expand_aes256_round_keys(key);
         let mut dec_rk = [0u32; 60];
@@ -302,14 +299,16 @@ impl KeyBlob {
                 let mut word = enc_rk[src + c];
                 if r > 0 && r < 14 {
                     // Apply InvMixColumns to intermediate round keys (Equivalent Inverse Cipher).
-                    let b = word.to_le_bytes();
-                    word = inv_mix_column(b);
+                    word = inv_mix_column(word.to_be_bytes());
                 }
                 dec_rk[dst + c] = word;
             }
         }
 
-        let final_tables = [INV_SBOX; 16];
+        let final_tables = std::array::from_fn(|i| {
+            let rk_byte = ((dec_rk[56 + i / 4] >> (24 - 8 * (i % 4))) & 0xFF) as u8;
+            std::array::from_fn(|v| INV_SBOX[v] ^ rk_byte)
+        });
         Self {
             magic: KEY_MAGIC_DECRYPT,
             round_keys: dec_rk,
@@ -319,99 +318,56 @@ impl KeyBlob {
 
     /// Encrypt one 16-byte block using the supplied encryption `TableSet`.
     pub fn encrypt_block(&self, tables: &TableSet, block: [u8; 16]) -> [u8; 16] {
-        let mut s = [0u32; 4];
-        for c in 0..4 {
-            let off = c * 4;
-            s[c] = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]])
-                ^ self.round_keys[c];
-        }
-
-        // Rounds 1..=13: ShiftRows + SubBytes + MixColumns via T-tables + AddRoundKey.
-        for r in 1..=13 {
-            let b: [[u8; 4]; 4] = [
-                s[0].to_le_bytes(),
-                s[1].to_le_bytes(),
-                s[2].to_le_bytes(),
-                s[3].to_le_bytes(),
-            ];
-            let mut next = [0u32; 4];
-            for c in 0..4 {
-                let rk = self.round_keys[r * 4 + c];
-                next[c] = tables.t[c * 4][b[c][0] as usize]
-                    ^ tables.t[c * 4 + 1][b[(c + 1) % 4][1] as usize]
-                    ^ tables.t[c * 4 + 2][b[(c + 2) % 4][2] as usize]
-                    ^ tables.t[c * 4 + 3][b[(c + 3) % 4][3] as usize]
-                    ^ rk;
-            }
-            s = next;
-        }
-
-        // Round 14: ShiftRows + SubBytes via final_tables + AddRoundKey.
-        let b: [[u8; 4]; 4] = [
-            s[0].to_le_bytes(),
-            s[1].to_le_bytes(),
-            s[2].to_le_bytes(),
-            s[3].to_le_bytes(),
-        ];
-        let mut out = [0u8; 16];
-        for c in 0..4 {
-            let rk = self.round_keys[14 * 4 + c].to_le_bytes();
-            for row in 0..4 {
-                let byte_idx = c * 4 + row;
-                let src_col = (c + row) % 4;
-                out[byte_idx] = self.final_tables[byte_idx][b[src_col][row] as usize] ^ rk[row];
-            }
-        }
-        out
+        rounds(self, tables, block, false)
     }
 
     /// Decrypt one 16-byte block using the supplied decryption `TableSet`.
     pub fn decrypt_block(&self, tables: &TableSet, block: [u8; 16]) -> [u8; 16] {
-        let mut s = [0u32; 4];
-        for c in 0..4 {
-            let off = c * 4;
-            s[c] = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]])
-                ^ self.round_keys[c];
-        }
-
-        // Rounds 1..=13: InvShiftRows + InvSubBytes + InvMixColumns via T-tables + AddRoundKey.
-        for r in 1..=13 {
-            let b: [[u8; 4]; 4] = [
-                s[0].to_le_bytes(),
-                s[1].to_le_bytes(),
-                s[2].to_le_bytes(),
-                s[3].to_le_bytes(),
-            ];
-            let mut next = [0u32; 4];
-            for c in 0..4 {
-                let rk = self.round_keys[r * 4 + c];
-                next[c] = tables.t[c * 4][b[c][0] as usize]
-                    ^ tables.t[c * 4 + 1][b[(c + 3) % 4][1] as usize]
-                    ^ tables.t[c * 4 + 2][b[(c + 2) % 4][2] as usize]
-                    ^ tables.t[c * 4 + 3][b[(c + 1) % 4][3] as usize]
-                    ^ rk;
-            }
-            s = next;
-        }
-
-        // Round 14: InvShiftRows + InvSubBytes via final_tables + AddRoundKey.
-        let b: [[u8; 4]; 4] = [
-            s[0].to_le_bytes(),
-            s[1].to_le_bytes(),
-            s[2].to_le_bytes(),
-            s[3].to_le_bytes(),
-        ];
-        let mut out = [0u8; 16];
-        for c in 0..4 {
-            let rk = self.round_keys[14 * 4 + c].to_le_bytes();
-            for row in 0..4 {
-                let byte_idx = c * 4 + row;
-                let src_col = (c + 4 - row) % 4;
-                out[byte_idx] = self.final_tables[byte_idx][b[src_col][row] as usize] ^ rk[row];
-            }
-        }
-        out
+        rounds(self, tables, block, true)
     }
+}
+
+/// Retail RPF9 table-form AES-256 block cipher (`0x145642C50` dec / `0x1456437C0` enc).
+/// Applies `tables.input` before big-endian word packing, runs 13 T-table rounds, and
+/// produces output via `key.final_tables` which already incorporate `round_keys[56..60]`.
+fn rounds(key: &KeyBlob, tables: &TableSet, input: [u8; 16], dec: bool) -> [u8; 16] {
+    let (mul, sign) = if dec {
+        (13usize, 3usize)
+    } else {
+        (5usize, 1usize)
+    };
+    let mut s = [0u32; 4];
+    for (w, word) in s.iter_mut().enumerate() {
+        let i = 4 * w;
+        *word = ((tables.input[i][input[i] as usize] as u32) << 24)
+            | ((tables.input[i + 1][input[i + 1] as usize] as u32) << 16)
+            | ((tables.input[i + 2][input[i + 2] as usize] as u32) << 8)
+            | (tables.input[i + 3][input[i + 3] as usize] as u32);
+        *word ^= key.round_keys[w];
+    }
+
+    // Rounds 1..=13 (round_keys[4..56]).
+    for k in (4..56).step_by(4) {
+        let mut next = [0u32; 4];
+        for (c, dst) in next.iter_mut().enumerate() {
+            *dst = (0..4).fold(key.round_keys[k + c], |acc, r| {
+                let col = (c + sign * r) % 4;
+                let byte = ((s[col] >> (24 - 8 * r)) & 0xFF) as usize;
+                acc ^ tables.t[(4 * c + mul * r) % 16][byte]
+            });
+        }
+        s = next;
+    }
+
+    // Round 14: final_tables already contain the final round key XOR.
+    let mut out = [0u8; 16];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let (c, r) = (i / 4, i % 4);
+        let col = (c + sign * r) % 4;
+        let byte = ((s[col] >> (24 - 8 * r)) & 0xFF) as usize;
+        *dst = key.final_tables[i][byte];
+    }
+    out
 }
 
 fn inv_mix_column(b: [u8; 4]) -> u32 {
@@ -419,7 +375,7 @@ fn inv_mix_column(b: [u8; 4]) -> u32 {
     let r1 = gmul(b[0], 9) ^ gmul(b[1], 14) ^ gmul(b[2], 11) ^ gmul(b[3], 13);
     let r2 = gmul(b[0], 13) ^ gmul(b[1], 9) ^ gmul(b[2], 14) ^ gmul(b[3], 11);
     let r3 = gmul(b[0], 11) ^ gmul(b[1], 13) ^ gmul(b[2], 9) ^ gmul(b[3], 14);
-    u32::from_le_bytes([r0, r1, r2, r3])
+    u32::from_be_bytes([r0, r1, r2, r3])
 }
 
 #[cfg(test)]
@@ -470,5 +426,37 @@ mod tests {
         assert_eq!(round_blob.decrypt_block(&dec_tables, ct), pt);
         let round_tables = TableSet::from_bytes(&dec_tables.to_bytes()).unwrap();
         assert_eq!(round_blob.decrypt_block(&round_tables, ct), pt);
+    }
+
+    #[test]
+    fn obfuscated_input_tables_match_aes256() {
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(0x13));
+        let pt: [u8; 16] = std::array::from_fn(|i| 0xF0u8.wrapping_sub(i as u8 * 9));
+
+        let mut enc_tables = TableSet::standard_encrypt();
+        let mut dec_tables = TableSet::standard_decrypt();
+        let mut enc_blob = KeyBlob::from_standard_aes256_encrypt(&key);
+        let mut dec_blob = KeyBlob::from_standard_aes256_decrypt(&key);
+
+        for i in 0..16 {
+            let mask = 0xA0u8.wrapping_add(i as u8);
+            for x in 0..256 {
+                enc_tables.input[i][x] = (x as u8) ^ mask;
+                dec_tables.input[i][x] = (x as u8) ^ mask;
+            }
+            let shift = 24 - 8 * (i % 4);
+            enc_blob.round_keys[i / 4] ^= (mask as u32) << shift;
+            dec_blob.round_keys[i / 4] ^= (mask as u32) << shift;
+        }
+
+        let cipher = Aes256::new((&key).into());
+        let mut expected = pt.into();
+        cipher.encrypt_block(&mut expected);
+
+        let ct = enc_blob.encrypt_block(&enc_tables, pt);
+        assert_eq!(ct, expected.as_slice());
+
+        let back = dec_blob.decrypt_block(&dec_tables, ct);
+        assert_eq!(back, pt);
     }
 }

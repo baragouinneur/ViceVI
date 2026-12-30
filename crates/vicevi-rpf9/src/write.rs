@@ -1854,6 +1854,8 @@ mod tests {
                 encrypt_keys,
                 toc_ivs: HashMap::new(),
                 rsa_public_keys_der: HashMap::new(),
+                candidate_table_sets: Vec::new(),
+                rdata_bytes: None,
             },
         );
 

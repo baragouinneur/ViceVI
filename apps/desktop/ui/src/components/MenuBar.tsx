@@ -48,6 +48,7 @@ interface MenuBarProps {
   onVerifyArchiveIntegrity?: () => void;
   onVerifyPreFlight?: () => void;
   onOpenHarvester?: () => void;
+  onOpenRetailDiagnostic?: () => void;
   onOpenShortcuts: () => void;
   onCheckForUpdates: () => void;
   onOpenAbout: () => void;
@@ -82,6 +83,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onVerifyArchiveIntegrity,
   onVerifyPreFlight,
   onOpenHarvester,
+  onOpenRetailDiagnostic,
   onOpenShortcuts,
   onCheckForUpdates,
   onOpenAbout,
@@ -208,6 +210,11 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         label: t("menu.verifyPreFlight"),
         disabled: !hasProfile,
         onClick: onVerifyPreFlight ?? (() => onChangeView("mods")),
+      },
+      {
+        label: t("menu.retailDiagnostic"),
+        disabled: !hasProfile || !onOpenRetailDiagnostic,
+        onClick: onOpenRetailDiagnostic,
       },
       {
         label: t("menu.refreshReindex"),

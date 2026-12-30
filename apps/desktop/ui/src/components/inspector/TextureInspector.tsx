@@ -15,7 +15,9 @@ interface TextureInspectorProps {
   offset?: number;
   editable: boolean;
   warnings?: string[];
+  bcpackMissing?: boolean;
   dragActive?: boolean;
+  onLoadBcpackTables?: () => Promise<void>;
   onExportDds: (textureIndex: number) => Promise<void>;
   onReplaceTexture: (
     textureIndex: number,
@@ -33,7 +35,9 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
   offset = 0,
   editable,
   warnings,
+  bcpackMissing = false,
   dragActive = false,
+  onLoadBcpackTables,
   onExportDds,
   onReplaceTexture,
   onPageTextures,
@@ -126,6 +130,43 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
         <div className="alert-banner alert-amber" style={{ padding: "7px 10px", fontSize: 11.5 }}>
           <AlertTriangle size={13} style={{ flexShrink: 0 }} />
           <span>{warnings[0]}</span>
+        </div>
+      )}
+
+      {bcpackMissing && (
+        <div
+          className="alert-banner alert-amber"
+          style={{
+            padding: "8px 10px",
+            fontSize: 11.5,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+            <span>{t("tex.bcpackBanner")}</span>
+          </span>
+          {onLoadBcpackTables && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onLoadBcpackTables();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {t("tex.loadBcpackBtn")}
+            </button>
+          )}
         </div>
       )}
 

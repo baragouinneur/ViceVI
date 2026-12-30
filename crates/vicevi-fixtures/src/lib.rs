@@ -143,6 +143,8 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
         encrypt_keys,
         toc_ivs,
         rsa_public_keys_der,
+        candidate_table_sets: Vec::new(),
+        rdata_bytes: None,
     };
     let exe_bytes = build_synthetic_pe64(&encode_synthetic_manifest(&keymat));
     let exe_path = out_dir.join("game_scarlett_master.exe");

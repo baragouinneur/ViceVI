@@ -430,14 +430,16 @@ pub fn parse_toc(
                 )))
             }
         };
-        let tables = keys
-            .decrypt_tables()
-            .map_err(|e| RpfError::Crypto(e.to_string()))?;
         let key = keys
             .decrypt_key(key_id)
             .map_err(|e| RpfError::Crypto(e.to_string()))?;
-        let iv = keys
-            .toc_iv(desc)
+        let c0: [u8; 16] = work
+            .get(layout.sec_a_start..layout.sec_a_start + 16)
+            .ok_or(RpfError::TruncatedToc(layout.sec_a_start + 16))?
+            .try_into()
+            .map_err(|_| RpfError::TruncatedToc(layout.sec_a_start + 16))?;
+        let (tables, iv) = keys
+            .resolve_toc_decrypt(desc, key_id, &c0, header.chunk_dir_count)
             .map_err(|e| RpfError::Crypto(e.to_string()))?;
 
         let s1_slice = work
