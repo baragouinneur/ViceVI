@@ -97,14 +97,24 @@ impl ZtdDictionary {
                 "ztd virtual block too small".into(),
             ));
         }
-        let virt = &data[..virtual_size];
-        let psize = data.len() - virtual_size;
+        Self::parse_at(&data[..virtual_size], &data[virtual_size..], 0)
+    }
 
-        let hashes_ptr = rd64(virt, 0x20)?;
-        let hash_count = rd16(virt, 0x28)? as usize;
-        let tex_ptrs_ptr = rd64(virt, 0x30)?;
-        let tex_count = rd16(virt, 0x38)? as usize;
-        if hash_count != tex_count {
+    /// Parse a `.ztd` dictionary rooted at `dict_off` within `virt`, referencing pixels in `phys`.
+    pub fn parse_at(virt: &[u8], phys: &[u8], dict_off: usize) -> AssetResult<Self> {
+        let virtual_size = virt.len();
+        if dict_off.checked_add(0x40).is_none_or(|e| e > virtual_size) {
+            return Err(AssetError::InvalidFormat(
+                "ztd virtual block too small".into(),
+            ));
+        }
+        let psize = phys.len();
+
+        let hashes_ptr = rd64(virt, dict_off + 0x20)?;
+        let hash_count = rd16(virt, dict_off + 0x28)? as usize;
+        let tex_ptrs_ptr = rd64(virt, dict_off + 0x30)?;
+        let tex_count = rd16(virt, dict_off + 0x38)? as usize;
+        if hash_count != tex_count || tex_count > 4096 {
             return Err(AssetError::InvalidFormat(format!(
                 "ztd hash_count ({hash_count}) != tex_count ({tex_count})"
             )));
@@ -145,7 +155,7 @@ impl ZtdDictionary {
             let stored_len = (elements as usize)
                 .checked_mul(elem_bytes as usize)
                 .ok_or_else(|| AssetError::InvalidFormat("ztd pixel size overflow".into()))?;
-            if p_off + stored_len > psize {
+            if p_off.checked_add(stored_len).is_none_or(|end| end > psize) {
                 return Err(AssetError::InvalidFormat(
                     "ztd pixel range exceeds physical block".into(),
                 ));
@@ -216,12 +226,69 @@ impl ZtdDictionary {
         Ok((linear, place.w, place.h))
     }
 
+    /// Decode texture `idx` mip level `mip` directly from a physical block slice.
+    pub fn decode_mip_linear_split(
+        &self,
+        phys_block: &[u8],
+        idx: usize,
+        mip: usize,
+    ) -> AssetResult<(Vec<u8>, u32, u32)> {
+        let tex = self
+            .textures
+            .get(idx)
+            .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
+        if tex.tile_mode != 5 {
+            return Err(AssetError::Unverified(format!(
+                "unsupported dictionary tile mode {} (expected 5)",
+                tex.tile_mode
+            )));
+        }
+        let (places, total) = gfx10_mip_chain(
+            tex.dxgi as u32,
+            tex.width as u32,
+            tex.height as u32,
+            tex.levels as u32,
+            false,
+            0,
+        )?;
+        if total as usize != tex.stored_bytes_len {
+            return Err(AssetError::InvalidFormat(format!(
+                "ztd mip layout ({total} B) does not match stored size ({} B)",
+                tex.stored_bytes_len
+            )));
+        }
+        let place = places
+            .get(mip)
+            .ok_or_else(|| AssetError::InvalidFormat("mip index out of range".into()))?;
+        let phys_end = tex
+            .phys_offset
+            .checked_add(tex.stored_bytes_len)
+            .ok_or_else(|| AssetError::InvalidFormat("ztd phys offset overflow".into()))?;
+        let phys = phys_block
+            .get(tex.phys_offset..phys_end)
+            .ok_or_else(|| AssetError::InvalidFormat("ztd physical slice truncated".into()))?;
+        let tiled = phys
+            .get(place.off as usize..(place.off + place.len) as usize)
+            .ok_or_else(|| AssetError::InvalidFormat("ztd mip slice truncated".into()))?;
+        let linear = detile_level(tiled, place, tex.dxgi as u32, false)?;
+        Ok((linear, place.w, place.h))
+    }
+
     pub fn decode_rgba(&self, data: &[u8], idx: usize) -> AssetResult<Vec<u8>> {
         let tex = self
             .textures
             .get(idx)
             .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
         let (linear, lw, lh) = self.decode_mip_linear(data, idx, 0)?;
+        decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi as u32)
+    }
+
+    pub fn decode_rgba_split(&self, phys_block: &[u8], idx: usize) -> AssetResult<Vec<u8>> {
+        let tex = self
+            .textures
+            .get(idx)
+            .ok_or_else(|| AssetError::InvalidFormat("texture index out of range".into()))?;
+        let (linear, lw, lh) = self.decode_mip_linear_split(phys_block, idx, 0)?;
         decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi as u32)
     }
 
@@ -340,15 +407,51 @@ impl ZtdDictionary {
         dxgi: u8,
         rgba: &[u8],
     ) -> AssetResult<(Vec<u8>, Vec<u8>)> {
-        let (_, elem_bytes) = dxgi_block_info(dxgi as u32)
-            .ok_or_else(|| AssetError::InvalidFormat("unsupported dxgi".into()))?;
-        let linear = encode_rgba_to_bc(rgba, w as u32, h as u32, dxgi as u32)?;
-        let (places, total) = gfx10_mip_chain(dxgi as u32, w as u32, h as u32, 1, false, 0)?;
-        let mut phys = vec![0u8; total as usize];
-        retile_level(&linear, &mut phys, &places[0], dxgi as u32, false)?;
+        Self::build_multi_synthetic(&[(name, w, h, dxgi, rgba)])
+    }
 
-        let elements = (total as usize / elem_bytes) as u32;
-        let virt_size = 0x200usize;
+    /// Build a synthetic multi-texture `.ztd` resource `(virtual_bytes, physical_bytes)`
+    /// with 4 KiB-aligned physical pixel payloads per texture.
+    pub fn build_multi_synthetic(
+        entries: &[(&str, u16, u16, u8, &[u8])],
+    ) -> AssetResult<(Vec<u8>, Vec<u8>)> {
+        let count = entries.len();
+        if count == 0 {
+            return Err(AssetError::InvalidFormat(
+                "ztd requires at least one texture".into(),
+            ));
+        }
+
+        let mut phys = Vec::<u8>::new();
+        let mut tex_meta = Vec::with_capacity(count);
+        for &(name, w, h, dxgi, rgba) in entries {
+            let (_, elem_bytes) = dxgi_block_info(dxgi as u32)
+                .ok_or_else(|| AssetError::InvalidFormat("unsupported dxgi".into()))?;
+            let linear = encode_rgba_to_bc(rgba, w as u32, h as u32, dxgi as u32)?;
+            let (places, total) = gfx10_mip_chain(dxgi as u32, w as u32, h as u32, 1, false, 0)?;
+            let align = phys.len().next_multiple_of(4096);
+            phys.resize(align, 0);
+            let p_off = phys.len();
+            let mut tiled = vec![0u8; total as usize];
+            retile_level(&linear, &mut tiled, &places[0], dxgi as u32, false)?;
+            phys.extend_from_slice(&tiled);
+            let elements = (total as usize / elem_bytes) as u32;
+            let hash = joaat(name.to_ascii_lowercase().as_bytes());
+            tex_meta.push((name, hash, w, h, dxgi, elem_bytes, elements, p_off));
+        }
+
+        let hashes_off = 0x60usize;
+        let ptrs_off = (hashes_off + count * 4).next_multiple_of(16);
+        let headers_off = (ptrs_off + count * 8).next_multiple_of(16);
+        let names_off = (headers_off + count * 0x70).next_multiple_of(16);
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut cursor = names_off;
+        for &(name, ..) in entries {
+            name_offsets.push(cursor);
+            let rec_len = (8 + name.len().min(0xF0) + 1).next_multiple_of(16);
+            cursor += rec_len;
+        }
+        let virt_size = cursor.next_multiple_of(16).max(0x200);
         let mut virt = vec![0u8; virt_size];
 
         // Page map at 0x40
@@ -357,43 +460,48 @@ impl ZtdDictionary {
         virt[0x48] = 1; // 1 virtual block
         virt[0x49] = 1; // 1 physical block
 
-        // Hashes array at 0x60, texture ptr array at 0x70
-        let hash = joaat(name.to_ascii_lowercase().as_bytes());
-        virt[0x20..0x28].copy_from_slice(&(VIRT_BASE + 0x60).to_le_bytes());
-        virt[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
-        virt[0x2A..0x2C].copy_from_slice(&1u16.to_le_bytes());
-        virt[0x60..0x64].copy_from_slice(&hash.to_le_bytes());
+        virt[0x20..0x28].copy_from_slice(&(VIRT_BASE + hashes_off as u64).to_le_bytes());
+        virt[0x28..0x2A].copy_from_slice(&(count as u16).to_le_bytes());
+        virt[0x2A..0x2C].copy_from_slice(&(count as u16).to_le_bytes());
 
-        virt[0x30..0x38].copy_from_slice(&(VIRT_BASE + 0x70).to_le_bytes());
-        virt[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes());
-        virt[0x3A..0x3C].copy_from_slice(&1u16.to_le_bytes());
-        virt[0x70..0x78].copy_from_slice(&(VIRT_BASE + 0x80).to_le_bytes());
+        virt[0x30..0x38].copy_from_slice(&(VIRT_BASE + ptrs_off as u64).to_le_bytes());
+        virt[0x38..0x3A].copy_from_slice(&(count as u16).to_le_bytes());
+        virt[0x3A..0x3C].copy_from_slice(&(count as u16).to_le_bytes());
 
-        // Texture header (0x70 bytes) at 0x80
-        let t = 0x80usize;
-        virt[t + 0x08..t + 0x0C].copy_from_slice(&elements.to_le_bytes());
-        virt[t + 0x0C..t + 0x0E].copy_from_slice(&(elem_bytes as u16).to_le_bytes());
-        virt[t + 0x0E..t + 0x10].copy_from_slice(&8u16.to_le_bytes());
-        virt[t + 0x10..t + 0x18].copy_from_slice(&0x980u64.to_le_bytes());
-        virt[t + 0x18..t + 0x20].copy_from_slice(&PHYS_BASE.to_le_bytes());
-        virt[t + 0x28..t + 0x30].copy_from_slice(&(VIRT_BASE + (t + 0x50) as u64).to_le_bytes());
-        virt[t + 0x30..t + 0x38].copy_from_slice(&(VIRT_BASE + 0x100).to_le_bytes());
-        virt[t + 0x38..t + 0x3A].copy_from_slice(&w.to_le_bytes());
-        virt[t + 0x3A..t + 0x3C].copy_from_slice(&h.to_le_bytes());
-        virt[t + 0x3C..t + 0x3E].copy_from_slice(&1u16.to_le_bytes());
-        virt[t + 0x3E] = 1; // 2D texture
-        virt[t + 0x3F] = dxgi;
-        virt[t + 0x40] = 5; // Xbox Gfx10 4 KiB
-        virt[t + 0x42] = 1; // 1 mip level
         let defaults_43 = [0u8, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0];
-        virt[t + 0x43..t + 0x50].copy_from_slice(&defaults_43);
         let defaults_60 = [0x41u8, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-        virt[t + 0x60..t + 0x68].copy_from_slice(&defaults_60);
 
-        // Name record at 0x100 (8 zero bytes + C-string)
-        let nb = name.as_bytes();
-        let copy_len = nb.len().min(0xF0);
-        virt[0x108..0x108 + copy_len].copy_from_slice(&nb[..copy_len]);
+        for (i, &(name, hash, w, h, dxgi, elem_bytes, elements, p_off)) in
+            tex_meta.iter().enumerate()
+        {
+            virt[hashes_off + i * 4..hashes_off + i * 4 + 4].copy_from_slice(&hash.to_le_bytes());
+            let t = headers_off + i * 0x70;
+            virt[ptrs_off + i * 8..ptrs_off + i * 8 + 8]
+                .copy_from_slice(&(VIRT_BASE + t as u64).to_le_bytes());
+            let no = name_offsets[i];
+
+            virt[t + 0x08..t + 0x0C].copy_from_slice(&elements.to_le_bytes());
+            virt[t + 0x0C..t + 0x0E].copy_from_slice(&(elem_bytes as u16).to_le_bytes());
+            virt[t + 0x0E..t + 0x10].copy_from_slice(&8u16.to_le_bytes());
+            virt[t + 0x10..t + 0x18].copy_from_slice(&0x980u64.to_le_bytes());
+            virt[t + 0x18..t + 0x20].copy_from_slice(&(PHYS_BASE + p_off as u64).to_le_bytes());
+            virt[t + 0x28..t + 0x30]
+                .copy_from_slice(&(VIRT_BASE + (t + 0x50) as u64).to_le_bytes());
+            virt[t + 0x30..t + 0x38].copy_from_slice(&(VIRT_BASE + no as u64).to_le_bytes());
+            virt[t + 0x38..t + 0x3A].copy_from_slice(&w.to_le_bytes());
+            virt[t + 0x3A..t + 0x3C].copy_from_slice(&h.to_le_bytes());
+            virt[t + 0x3C..t + 0x3E].copy_from_slice(&1u16.to_le_bytes());
+            virt[t + 0x3E] = 1; // 2D texture
+            virt[t + 0x3F] = dxgi;
+            virt[t + 0x40] = 5; // Xbox Gfx10 4 KiB
+            virt[t + 0x42] = 1; // 1 mip level
+            virt[t + 0x43..t + 0x50].copy_from_slice(&defaults_43);
+            virt[t + 0x60..t + 0x68].copy_from_slice(&defaults_60);
+
+            let nb = name.as_bytes();
+            let copy_len = nb.len().min(0xF0);
+            virt[no + 8..no + 8 + copy_len].copy_from_slice(&nb[..copy_len]);
+        }
 
         Ok((virt, phys))
     }
@@ -423,5 +531,28 @@ mod tests {
         data.extend_from_slice(&phys);
         let dict = ZtdDictionary::parse(&data, virt.len()).unwrap();
         assert!(dict.decode_rgba(&data, 999).is_err());
+    }
+
+    #[test]
+    fn multi_synthetic_bc7_bc5_bc4_round_trip() {
+        let rgba_a = vec![180u8; 8 * 8 * 4];
+        let rgba_n = vec![128u8; 8 * 8 * 4];
+        let rgba_r = vec![96u8; 8 * 8 * 4];
+        let (virt, phys) = ZtdDictionary::build_multi_synthetic(&[
+            ("car_body", 8, 8, 98, &rgba_a),   // BC7
+            ("car_normal", 8, 8, 83, &rgba_n), // BC5
+            ("car_rough", 8, 8, 80, &rgba_r),  // BC4
+        ])
+        .unwrap();
+        let dict = ZtdDictionary::parse_at(&virt, &phys, 0).unwrap();
+        assert_eq!(dict.textures.len(), 3);
+        assert_eq!(dict.textures[0].name, "car_body");
+        assert_eq!(dict.textures[0].dxgi, 98);
+        assert_eq!(dict.textures[1].dxgi, 83);
+        assert_eq!(dict.textures[2].dxgi, 80);
+        for i in 0..3 {
+            let dec = dict.decode_rgba_split(&phys, i).unwrap();
+            assert_eq!(dec.len(), 8 * 8 * 4);
+        }
     }
 }

@@ -50,6 +50,8 @@ interface InspectorPaneProps {
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
   onOpenExpandedModel: () => void;
+  activeLod?: number;
+  onSelectLod?: (lod: number) => void;
   onOpenModManager: () => void;
   onLoadBcpackTables?: () => Promise<void>;
 }
@@ -79,6 +81,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onPageHex,
   onExportAudioStream,
   onOpenExpandedModel,
+  activeLod,
+  onSelectLod,
   onOpenModManager,
   onLoadBcpackTables,
 }) => {
@@ -321,6 +325,9 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                   filename={entry.display_name}
                   summary={preview.payload.summary}
                   glbBase64={preview.payload.glb_base64}
+                  activeLod={activeLod}
+                  onSelectLod={onSelectLod}
+                  onLoadBcpackTables={onLoadBcpackTables}
                   onRequestExpand={onOpenExpandedModel}
                 />
               </Suspense>

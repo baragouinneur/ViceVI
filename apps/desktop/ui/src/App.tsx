@@ -42,8 +42,8 @@ import type {
 import { triggerDownloadBase64 } from "./utils/format";
 import viceviLogo from "./assets/vicevi-logo.png";
 
-const LazyModelInspector = React.lazy(() =>
-  import("./components/inspector/ModelInspector").then((m) => ({ default: m.ModelInspector }))
+const LazyVehicleStudioModal = React.lazy(() =>
+  import("./components/VehicleStudioModal").then((m) => ({ default: m.VehicleStudioModal }))
 );
 
 interface ToastMessage {
@@ -101,6 +101,7 @@ export function App() {
   const [diffTarget, setDiffTarget] = useState<DiffTarget | null>(null);
   const [inspectTarget, setInspectTarget] = useState<{ archivePath: string; tab: ArchiveInspectTab } | null>(null);
   const [expandedModelOpen, setExpandedModelOpen] = useState(false);
+  const [previewLod, setPreviewLod] = useState(0);
   const [installModSignal, setInstallModSignal] = useState(0);
   const [exportModSignal, setExportModSignal] = useState(0);
   const [maxNestedDepth, setMaxNestedDepth] = useState(8);
@@ -473,7 +474,7 @@ export function App() {
   }, []);
 
   const loadPreview = useCallback(
-    async (entry: EntryRow | null, hexOffset = 0, textureOffset?: number) => {
+    async (entry: EntryRow | null, hexOffset = 0, textureOffset?: number, lodIndex = 0) => {
       if (!activeProfile || !entry) {
         setPreview(null);
         return;
@@ -488,7 +489,8 @@ export function App() {
           hexOffset,
           false,
           textureOffset,
-          textureOffset !== undefined ? 64 : undefined
+          textureOffset !== undefined ? 64 : undefined,
+          lodIndex
         );
         setPreview(res);
       } catch (err) {
@@ -502,7 +504,8 @@ export function App() {
   );
 
   useEffect(() => {
-    void loadPreview(selectedEntry, 0);
+    setPreviewLod(0);
+    void loadPreview(selectedEntry, 0, undefined, 0);
   }, [selectedEntry, loadPreview]);
 
   const navigateArchive = useCallback(
@@ -1521,6 +1524,11 @@ export function App() {
             );
           }}
           onOpenExpandedModel={() => setExpandedModelOpen(true)}
+          activeLod={previewLod}
+          onSelectLod={(lod) => {
+            setPreviewLod(lod);
+            void loadPreview(selectedEntry, 0, undefined, lod);
+          }}
           onOpenModManager={() => setView("mods")}
           onReindex={() => void handleStartIndex(true)}
           researchMode={researchMode}
@@ -1847,49 +1855,25 @@ export function App() {
         </>
       )}
 
-      {expandedModelOpen && preview?.payload.type === "model" && selectedEntry && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t("model.readOnlyBadge")}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setExpandedModelOpen(false);
-          }}
-        >
-          <div className="modal-card modal-3d">
-            <div className="modal-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <strong>{selectedEntry.display_name}</strong>
-                <span className="pill pill-amber pill-mono">{t("model.readOnlyBadge")}</span>
+      {expandedModelOpen && activeProfile && selectedEntry && (
+        <Suspense
+          fallback={
+            <div className="modal-backdrop">
+              <div className="modal-card" style={{ padding: 32 }}>
+                <span className="mono">{t("inspector.loading3d")}</span>
               </div>
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={() => setExpandedModelOpen(false)}
-                aria-label={t("common.close")}
-              >
-                <X size={16} />
-              </button>
             </div>
-            <div className="modal-body">
-              <Suspense
-                fallback={
-                  <div className="empty-state" style={{ padding: 32 }}>
-                    <span className="mono">{t("inspector.loading3d")}</span>
-                  </div>
-                }
-              >
-                <LazyModelInspector
-                  filename={selectedEntry.display_name}
-                  summary={preview.payload.summary}
-                  glbBase64={preview.payload.glb_base64}
-                  expanded
-                />
-              </Suspense>
-            </div>
-          </div>
-        </div>
+          }
+        >
+          <LazyVehicleStudioModal
+            profileId={activeProfile.id}
+            entry={selectedEntry}
+            initialLod={previewLod}
+            onClose={() => setExpandedModelOpen(false)}
+            onLoadBcpackTables={handleLoadBcpackTables}
+            onToast={pushToast}
+          />
+        </Suspense>
       )}
 
       {toasts.length > 0 && (

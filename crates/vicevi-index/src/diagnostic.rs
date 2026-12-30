@@ -309,7 +309,7 @@ pub fn run_retail_diagnostic(
                 let zft_count = arch
                     .entries()
                     .iter()
-                    .filter(|e| e.location.type_id == 4)
+                    .filter(|e| e.location.type_id == 3)
                     .count();
                 zft_fragments_found += zft_count;
 
@@ -548,7 +548,7 @@ mod tests {
         let items = vec![WriteItem {
             name64: name64("vehicles/demo_car"),
             joaat: Some(0x1234_5678),
-            type_id: 4, // .zft
+            type_id: 3, // .zft
             deflate_flag: 0,
             is_resource: false,
             virtual_word: None,

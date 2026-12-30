@@ -43,6 +43,8 @@ import type {
   StagedChange,
   StageReplaceResult,
   UpdateCheckResult,
+  VehicleExportOptions,
+  VehicleStudioPayload,
   VerifiedUpdateDownload,
   VerifyReport,
 } from "../types/vicevi";
@@ -236,7 +238,8 @@ export const viceviApi = {
     hexOffset = 0,
     bypassStaged = false,
     textureOffset?: number,
-    textureLimit?: number
+    textureLimit?: number,
+    lodIndex?: number
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<AssetPreview>("preview_entry", {
@@ -248,6 +251,7 @@ export const viceviApi = {
           bypassStaged,
           textureOffset: textureOffset ?? null,
           textureLimit: textureLimit ?? null,
+          lodIndex: lodIndex ?? null,
         })
       : previewMock.previewEntry(
           profileId,
@@ -257,7 +261,8 @@ export const viceviApi = {
           hexOffset,
           bypassStaged,
           textureOffset,
-          textureLimit
+          textureLimit,
+          lodIndex
         ),
 
   extractEntryToFile: (
@@ -704,6 +709,59 @@ export const viceviApi = {
           assetKind,
         })
       : previewMock.inspectEntryResearch(archiveVirtualPath, entryName64Hex, assetKind),
+
+  loadVehicleStudio: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    opts?: {
+      lodIndex?: number;
+      useHiVariant?: boolean;
+      rimArchivePath?: string | null;
+      rimName64Hex?: string | null;
+      rimTypeId?: number | null;
+    }
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<VehicleStudioPayload>("load_vehicle_studio", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          lodIndex: opts?.lodIndex ?? null,
+          useHiVariant: opts?.useHiVariant ?? null,
+          rimArchivePath: opts?.rimArchivePath ?? null,
+          rimName64Hex: opts?.rimName64Hex ?? null,
+          rimTypeId: opts?.rimTypeId ?? null,
+        })
+      : previewMock.loadVehicleStudio(
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          opts?.lodIndex ?? 0,
+          opts?.useHiVariant ?? false,
+          opts?.rimName64Hex ?? null
+        ),
+
+  exportVehicleGlb: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    options: VehicleExportOptions,
+    destPath?: string | null
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ExportedBinary>("export_vehicle_glb", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          options,
+          destPath: destPath ?? null,
+        })
+      : previewMock.exportVehicleGlb(entryName64Hex, options),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

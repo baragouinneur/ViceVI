@@ -7,7 +7,10 @@ use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::rbf0_to_xml;
-use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
+use vicevi_assets::model::{
+    build_vehicle_studio_glb, decode_drawable_or_dict, decode_fragment, encode_glb,
+    StudioBuildParams, TextureCatalog,
+};
 use vicevi_assets::texture::codec::{encode_dds_dx10, encode_png_rgba};
 use vicevi_assets::texture::ttpf::TtpfStore;
 use vicevi_assets::texture::ztd::ZtdDictionary;
@@ -554,23 +557,49 @@ async fn main() -> Result<()> {
         } => {
             let keys = load_keys_for_path(&archive, exe.as_deref(), None, None)?;
             let arch = Archive::open_file(&archive, keys.as_ref())?;
-            let h = if let Some(hx) = entry
+            let (lookup_name, preferred_type): (&str, Option<u8>) =
+                if let Some(stem) = entry.strip_suffix(".zft") {
+                    (stem, Some(3))
+                } else if let Some(stem) = entry.strip_suffix(".zdr") {
+                    (stem, Some(2))
+                } else if let Some(stem) = entry.strip_suffix(".zdd") {
+                    (stem, Some(4))
+                } else if let Some(stem) = entry.strip_suffix(".ztd") {
+                    (stem, Some(5))
+                } else {
+                    (entry.as_str(), None)
+                };
+            let h = if let Some(hx) = lookup_name
                 .strip_prefix("0x")
-                .or_else(|| entry.strip_prefix("0X"))
+                .or_else(|| lookup_name.strip_prefix("0X"))
             {
                 u64::from_str_radix(hx, 16)?
             } else {
-                name64(&entry)
+                name64(lookup_name)
             };
-            let found = arch
-                .find_entry_by_name64(h)
+            let found = preferred_type
+                .and_then(|tid| {
+                    arch.entries()
+                        .iter()
+                        .find(|e| e.name64 == h && e.location.type_id == tid)
+                })
+                .or_else(|| arch.find_entry_by_name64(h))
                 .with_context(|| format!("entry '{entry}' (0x{h:016x}) not found"))?;
             let bytes = arch.read_entry(found, keys.as_ref())?;
             if let Some(p) = out.parent() {
                 fs::create_dir_all(p)?;
             }
             fs::write(&out, bytes)?;
-            println!("Extracted {} to {}", entry, out.display());
+            if let Some(vw) = found.location.virtual_word {
+                let vs = vw & 0x7FFF_FFF0;
+                println!(
+                    "Extracted {} to {} (virtual_size={vs})",
+                    entry,
+                    out.display()
+                );
+            } else {
+                println!("Extracted {} to {}", entry, out.display());
+            }
         }
         Commands::Convert {
             input,
@@ -611,14 +640,41 @@ async fn main() -> Result<()> {
                         dict.textures[0].height as u32,
                     )?
                 }
-                ("zdr", "glb") => {
+                ("zdr", "glb") | ("zdd", "glb") => {
                     let vs = if virtual_size > 0 {
                         virtual_size
                     } else {
                         0x500
                     };
-                    let mesh = decode_drawable_or_dict(&data, vs, false)?;
+                    let mesh = decode_drawable_or_dict(&data, vs, ext == "zdd")?;
                     encode_glb(&mesh)?.0
+                }
+                ("zft", "glb") => {
+                    let (payload, vs) = if data.len() >= 16 && &data[0..4] == b"RSC8" {
+                        let v_word = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                        (&data[16..], (v_word & 0x7FFF_FFF0) as usize)
+                    } else if virtual_size > 0 {
+                        (&data[..], virtual_size)
+                    } else {
+                        bail!("pass --virtual-size <bytes> for raw .zft resources (or use an RSC8-wrapped file)");
+                    };
+                    let frag = decode_fragment(payload, vs)?;
+                    let mut catalog = TextureCatalog::default();
+                    for d in &frag.drawables {
+                        catalog.add_embedded(&d.embedded_textures);
+                    }
+                    build_vehicle_studio_glb(StudioBuildParams {
+                        drawables: &frag.drawables,
+                        catalog: &catalog,
+                        bcpack_tables: None,
+                        lod_index: 0,
+                        has_hi_variant: false,
+                        using_hi_variant: false,
+                        available_rims: Vec::new(),
+                        rim_override: None,
+                        export_options: None,
+                    })?
+                    .0
                 }
                 ("awc", "wav") | ("awc", "opus") => {
                     let awc = AwcContainer::parse(data)?;

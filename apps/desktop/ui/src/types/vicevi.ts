@@ -156,6 +156,12 @@ export interface ModelSummary {
   aabb_min: [number, number, number];
   aabb_max: [number, number, number];
   names: string[];
+  lod_count?: number;
+  bone_count?: number;
+  material_count?: number;
+  is_vehicle?: boolean;
+  has_hi_variant?: boolean;
+  bcpack_missing?: boolean;
 }
 
 export interface AwcStreamSummary {
@@ -652,4 +658,106 @@ export interface RetailDiagnosticReport {
   samples: ArchiveDiagnosticSample[];
   recommendations: string[];
 }
+
+export type TextureSourceKind = "embedded" | "companion_ztd" | "ttpf" | "fallback";
+
+export type BoneCategory = "door" | "hood" | "trunk" | "wheel" | "extra" | "chassis" | "other";
+
+export type PaintRecipe = "metallic" | "matte" | "pearlescent" | "chrome" | "two_tone" | "livery";
+
+export interface StudioBoneInfo {
+  index: number;
+  name: string;
+  parent: number | null;
+  category: BoneCategory;
+  articulation_axis: string | null;
+  min_angle_deg: number;
+  max_angle_deg: number;
+  default_angle_deg: number;
+  local_pos: [number, number, number];
+}
+
+export interface StudioPartInfo {
+  id: string;
+  name: string;
+  bone_name: string | null;
+  category: BoneCategory;
+  default_visible: boolean;
+  triangle_count: number;
+}
+
+export interface StudioMaterialInfo {
+  index: number;
+  name: string;
+  role: string;
+  diffuse_source: TextureSourceKind;
+  normal_source: TextureSourceKind;
+  roughness_source: TextureSourceKind;
+  diffuse_name: string | null;
+  bcpack_blocked: boolean;
+}
+
+export interface StudioLiveryInfo {
+  id: string;
+  name: string;
+  png_base64: string;
+}
+
+export interface StudioRimInfo {
+  id: string;
+  name: string;
+  archive_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+}
+
+export interface TextureResolutionReport {
+  embedded: number;
+  companion_ztd: number;
+  ttpf: number;
+  fallback: number;
+  bcpack_blocked: number;
+}
+
+export interface RimOverrideSpec {
+  id: string;
+  name: string;
+  archive_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+}
+
+export interface VehicleExportOptions {
+  mode: "raw" | "assembled";
+  lod_index: number;
+  use_hi_variant: boolean;
+  bone_angles_deg: Record<string, number>;
+  hidden_parts: string[];
+  paint_recipe: PaintRecipe;
+  primary_hex: string;
+  secondary_hex: string;
+  pearlescent_hex: string;
+  livery_id: string | null;
+  rim_override: RimOverrideSpec | null;
+}
+
+export interface VehicleStudioPayload {
+  summary: ModelSummary;
+  glb_base64: string;
+  available_lods: number[];
+  active_lod: number;
+  has_hi_variant: boolean;
+  using_hi_variant: boolean;
+  is_vehicle: boolean;
+  bones: StudioBoneInfo[];
+  parts: StudioPartInfo[];
+  materials: StudioMaterialInfo[];
+  liveries: StudioLiveryInfo[];
+  available_rims: StudioRimInfo[];
+  active_rim_id: string | null;
+  bcpack_missing: boolean;
+  bcpack_missing_count: number;
+  texture_sources: TextureResolutionReport;
+}
+
 

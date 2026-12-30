@@ -84,6 +84,8 @@ pub fn run() {
             commands::inspect_entry_research,
             commands::set_bcpack_tables_path,
             commands::diagnose_retail_install,
+            commands::load_vehicle_studio,
+            commands::export_vehicle_glb,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

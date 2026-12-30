@@ -112,6 +112,34 @@ async fn full_end_to_end_pipeline() {
     assert_eq!(summary.vertex_count, 4);
     assert_eq!(summary.triangle_count, 4);
 
+    let veh_arch = Archive::open_file(&game_dir.join("vehicles.rpf"), keys.as_ref()).unwrap();
+    let zft_entry = veh_arch
+        .entries()
+        .iter()
+        .find(|e| e.name64 == name64("vehicles/vice_gt") && e.location.type_id == 3)
+        .expect("missing vehicles/vice_gt.zft");
+    let zft_raw = veh_arch.read_entry(zft_entry, keys.as_ref()).unwrap();
+    let zft_v = (zft_entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
+    let frag = vicevi_assets::model::decode_fragment(&zft_raw, zft_v).unwrap();
+    assert_eq!(frag.drawables[0].bones.len(), 11);
+    assert_eq!(frag.drawables[0].lods.len(), 2);
+
+    let vztd_entry = veh_arch
+        .entries()
+        .iter()
+        .find(|e| e.name64 == name64("vehicles/vice_gt") && e.location.type_id == 5)
+        .expect("missing vehicles/vice_gt.ztd");
+    let vztd_raw = veh_arch.read_entry(vztd_entry, keys.as_ref()).unwrap();
+    let vztd_v = (vztd_entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
+    let vztd = ZtdDictionary::parse(&vztd_raw, vztd_v).unwrap();
+    assert_eq!(vztd.textures.len(), 5);
+    assert!(vztd.decode_rgba(&vztd_raw, 0).is_ok()); // BC7
+    assert!(vztd.decode_rgba(&vztd_raw, 3).is_ok()); // BC5
+    assert!(vztd.decode_rgba(&vztd_raw, 4).is_ok()); // BC4
+
+    let diag = vicevi_index::run_retail_diagnostic(&game_dir, None, None, 10);
+    assert!(diag.zft_fragments_found >= 2);
+
     let aud_arch = Archive::open_file(&game_dir.join("audio.rpf"), keys.as_ref()).unwrap();
     let pcm_raw = aud_arch
         .read_entry(

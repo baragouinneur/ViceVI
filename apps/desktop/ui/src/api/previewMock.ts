@@ -31,6 +31,8 @@ import type {
   SearchResultPage,
   StagedChange,
   UpdateCheckResult,
+  VehicleExportOptions,
+  VehicleStudioPayload,
   VerifyReport,
 } from "../types/vicevi";
 import { bytesToBase64 } from "../utils/format";
@@ -119,110 +121,172 @@ function makeProceduralTexturePng(
   }
 }
 
-/** Generate a minimal valid binary glTF 2.0 (.glb) low-poly coupe chassis mesh in memory. */
-function makeSyntheticCarGlbBase64(): string {
-  // Build a stylized low-poly prism/wedge car body + cabin (symmetric triangles).
+/** Generate a valid hierarchical glTF 2.0 (.glb) articulated sports coupe with named bone nodes. */
+function makeSyntheticCarGlbBase64(hi = false, rimStyle: "stock" | "sport" | "deepdish" = "stock"): string {
   const verts: number[] = [];
   const norms: number[] = [];
+  const uvs: number[] = [];
   const indices: number[] = [];
 
-  function pushBox(cx: number, cy: number, cz: number, sx: number, sy: number, sz: number) {
-    const x0 = cx - sx / 2, x1 = cx + sx / 2;
-    const y0 = cy - sy / 2, y1 = cy + sy / 2;
-    const z0 = cz - sz / 2, z1 = cz + sz / 2;
-    const faces: Array<{ p: [number, number, number][]; n: [number, number, number] }> = [
-      { p: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], n: [0, 0, 1] },
-      { p: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], n: [0, 0, -1] },
-      { p: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], n: [0, 1, 0] },
-      { p: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], n: [0, -1, 0] },
-      { p: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], n: [1, 0, 0] },
-      { p: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], n: [-1, 0, 0] },
-    ];
-    for (const f of faces) {
-      const base = verts.length / 3;
-      for (const pt of f.p) {
-        verts.push(pt[0], pt[1], pt[2]);
-        norms.push(f.n[0], f.n[1], f.n[2]);
-      }
-      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-    }
+  type PrimSpec = { startIdx: number; count: number; mat: number; startV: number };
+  function makePart() {
+    const prims: PrimSpec[] = [];
+    let curV = verts.length / 3;
+    return {
+      pushBox(cx: number, cy: number, cz: number, sx: number, sy: number, sz: number, mat: number) {
+        const x0 = cx - sx / 2, x1 = cx + sx / 2;
+        const y0 = cy - sy / 2, y1 = cy + sy / 2;
+        const z0 = cz - sz / 2, z1 = cz + sz / 2;
+        const faces: Array<{ p: [number, number, number][]; n: [number, number, number] }> = [
+          { p: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], n: [0, 0, 1] },
+          { p: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], n: [0, 0, -1] },
+          { p: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], n: [0, 1, 0] },
+          { p: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], n: [0, -1, 0] },
+          { p: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], n: [1, 0, 0] },
+          { p: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], n: [-1, 0, 0] },
+        ];
+        const startIdx = indices.length;
+        const startV = curV;
+        for (const f of faces) {
+          const base = verts.length / 3;
+          for (const pt of f.p) {
+            verts.push(pt[0], pt[1], pt[2]);
+            norms.push(f.n[0], f.n[1], f.n[2]);
+          }
+          uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+          indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        }
+        curV = verts.length / 3;
+        prims.push({ startIdx, count: indices.length - startIdx, mat, startV });
+      },
+      prims,
+    };
   }
 
-  // Lower chassis
-  pushBox(0, 0.36, 0, 1.88, 0.44, 4.25);
-  // Front splitter / hood bevel
-  pushBox(0, 0.56, 1.15, 1.78, 0.16, 1.65);
-  // Cabin greenhouse
-  pushBox(0, 0.82, -0.18, 1.44, 0.48, 1.78);
-  // Rear spoiler
-  pushBox(0, 0.86, -1.95, 1.72, 0.08, 0.28);
-  // Wheels
-  pushBox(-0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
-  pushBox(0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
-  pushBox(-0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
-  pushBox(0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
+  // Bone local spaces (Y-up directly for browser mock simplicity).
+  const chassis = makePart();
+  chassis.pushBox(0, 0.42, 0, 1.74, 0.36, 4.18, 0);
+  chassis.pushBox(0, 0.88, -0.22, 1.42, 0.42, 1.62, 1); // glass
+  chassis.pushBox(0, 1.12, -0.25, 1.28, 0.08, 1.38, 0); // roof
+  chassis.pushBox(0, 0.24, 2.12, 1.80, 0.07, 0.22, 2); // splitter
+  chassis.pushBox(0, 0.26, -2.10, 1.66, 0.14, 0.24, 2); // diffuser
+  chassis.pushBox(-0.62, 0.52, 2.12, 0.34, 0.10, 0.08, 4); // headlight L
+  chassis.pushBox(0.62, 0.52, 2.12, 0.34, 0.10, 0.08, 4); // headlight R
+  chassis.pushBox(0, 0.56, -2.12, 1.44, 0.08, 0.06, 4); // rear lightbar
+  if (hi) {
+    chassis.pushBox(-0.46, 0.26, -2.22, 0.12, 0.10, 0.16, 2);
+    chassis.pushBox(0.46, 0.26, -2.22, 0.12, 0.10, 0.16, 2);
+  }
+
+  const doorL = makePart();
+  doorL.pushBox(0, 0, 0.52, 0.10, 0.42, 1.08, 0);
+  if (hi) doorL.pushBox(-0.10, 0.22, 0.14, 0.16, 0.09, 0.12, 0);
+
+  const doorR = makePart();
+  doorR.pushBox(0, 0, 0.52, 0.10, 0.42, 1.08, 0);
+  if (hi) doorR.pushBox(0.10, 0.22, 0.14, 0.16, 0.09, 0.12, 0);
+
+  const bonnet = makePart();
+  bonnet.pushBox(0, -0.04, 0.66, 1.32, 0.10, 1.28, 0);
+  if (hi) bonnet.pushBox(0, 0.04, 0.62, 0.46, 0.05, 0.36, 2);
+
+  const boot = makePart();
+  boot.pushBox(0, -0.02, -0.38, 1.28, 0.10, 0.78, 0);
+
+  const spoiler = makePart();
+  spoiler.pushBox(0, 0.06, 0, 1.72, 0.05, 0.28, 2);
+  spoiler.pushBox(-0.56, -0.06, 0, 0.06, 0.20, 0.16, 2);
+  spoiler.pushBox(0.56, -0.06, 0, 0.06, 0.20, 0.16, 2);
+
+  const extra1 = makePart();
+  extra1.pushBox(0, 0, 0, 0.34, 0.12, 0.56, 2);
+
+  const rimScale = rimStyle === "deepdish" ? 1.12 : rimStyle === "sport" ? 1.04 : 1.0;
+  const wheelParts = [0, 1, 2, 3].map(() => {
+    const wp = makePart();
+    wp.pushBox(0, 0, 0, 0.26 * rimScale, 0.62, 0.62, 3);
+    wp.pushBox(0, 0, 0, 0.28 * rimScale, 0.36 * rimScale, 0.36 * rimScale, 2);
+    return wp;
+  });
 
   const pos = new Float32Array(verts);
   const nrm = new Float32Array(norms);
+  const uvArr = new Float32Array(uvs);
   const idx = new Uint16Array(indices);
-
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < pos.length; i += 3) {
-    minX = Math.min(minX, pos[i]); maxX = Math.max(maxX, pos[i]);
-    minY = Math.min(minY, pos[i + 1]); maxY = Math.max(maxY, pos[i + 1]);
-    minZ = Math.min(minZ, pos[i + 2]); maxZ = Math.max(maxZ, pos[i + 2]);
-  }
-
   const posLen = pos.byteLength;
   const nrmLen = nrm.byteLength;
+  const uvLen = uvArr.byteLength;
   const idxLen = idx.byteLength;
-  const rawBinLen = posLen + nrmLen + idxLen;
+  const rawBinLen = posLen + nrmLen + uvLen + idxLen;
   const binLen = (rawBinLen + 3) & ~3;
   const bin = new Uint8Array(binLen);
   bin.set(new Uint8Array(pos.buffer), 0);
   bin.set(new Uint8Array(nrm.buffer), posLen);
-  bin.set(new Uint8Array(idx.buffer), posLen + nrmLen);
+  bin.set(new Uint8Array(uvArr.buffer), posLen + nrmLen);
+  bin.set(new Uint8Array(idx.buffer), posLen + nrmLen + uvLen);
+
+  const bufferViews = [
+    { buffer: 0, byteOffset: 0, byteLength: posLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen, byteLength: nrmLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen + nrmLen, byteLength: uvLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen + nrmLen + uvLen, byteLength: idxLen, target: 34963 },
+  ];
+  const accessors: Array<Record<string, unknown>> = [
+    { bufferView: 0, componentType: 5126, count: pos.length / 3, type: "VEC3", min: [-1.1, -0.5, -2.3], max: [1.1, 1.3, 2.3] },
+    { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: "VEC3" },
+    { bufferView: 2, componentType: 5126, count: uvArr.length / 2, type: "VEC2" },
+  ];
+  const meshes: Array<Record<string, unknown>> = [];
+  function pushMesh(name: string, prims: PrimSpec[]) {
+    const outPrims = prims.map((p) => {
+      const accIdx = accessors.length;
+      accessors.push({ bufferView: 3, byteOffset: p.startIdx * 2, componentType: 5123, count: p.count, type: "SCALAR" });
+      return { attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: accIdx, material: p.mat };
+    });
+    const mIdx = meshes.length;
+    meshes.push({ name, primitives: outPrims });
+    return mIdx;
+  }
+
+  const mChassis = pushMesh("chassis", chassis.prims);
+  const mDoorL = pushMesh("door_dside_f", doorL.prims);
+  const mDoorR = pushMesh("door_pside_f", doorR.prims);
+  const mBonnet = pushMesh("bonnet", bonnet.prims);
+  const mBoot = pushMesh("boot", boot.prims);
+  const mSpoiler = pushMesh("spoiler", spoiler.prims);
+  const mExtra = pushMesh("extra_1", extra1.prims);
+  const mW = wheelParts.map((wp, i) => pushMesh(`wheel_${i}`, wp.prims));
+
+  const nodes = [
+    { name: "bone::chassis", mesh: mChassis, children: [1, 2, 3, 4, 5, 6, 7, 8, 10], extras: { partId: "part_chassis", boneName: "chassis", category: "chassis" } },
+    { name: "bone::wheel_lf", mesh: mW[0], translation: [-0.88, 0.31, 1.32], extras: { partId: "part_wheel_lf", boneName: "wheel_lf", category: "wheel" } },
+    { name: "bone::wheel_rf", mesh: mW[1], translation: [0.88, 0.31, 1.32], extras: { partId: "part_wheel_rf", boneName: "wheel_rf", category: "wheel" } },
+    { name: "bone::wheel_lr", mesh: mW[2], translation: [-0.90, 0.31, -1.30], extras: { partId: "part_wheel_lr", boneName: "wheel_lr", category: "wheel" } },
+    { name: "bone::wheel_rr", mesh: mW[3], translation: [0.90, 0.31, -1.30], extras: { partId: "part_wheel_rr", boneName: "wheel_rr", category: "wheel" } },
+    { name: "bone::door_dside_f", mesh: mDoorL, translation: [-0.88, 0.56, -0.52], extras: { partId: "part_door_dside_f", boneName: "door_dside_f", category: "door" } },
+    { name: "bone::door_pside_f", mesh: mDoorR, translation: [0.88, 0.56, -0.52], extras: { partId: "part_door_pside_f", boneName: "door_pside_f", category: "door" } },
+    { name: "bone::bonnet", mesh: mBonnet, translation: [0, 0.68, 0.72], extras: { partId: "part_bonnet", boneName: "bonnet", category: "hood" } },
+    { name: "bone::boot", mesh: mBoot, translation: [0, 0.72, -1.24], children: [9], extras: { partId: "part_boot", boneName: "boot", category: "trunk" } },
+    { name: "bone::spoiler", mesh: mSpoiler, translation: [0, 0.16, -0.66], extras: { partId: "part_spoiler", boneName: "spoiler", category: "extra" } },
+    { name: "bone::extra_1", mesh: mExtra, translation: [0, 1.22, -0.10], extras: { partId: "part_extra_1", boneName: "extra_1", category: "extra" } },
+  ];
 
   const jsonObj = {
     asset: { version: "2.0", generator: "ViceVI Synthetic Preview" },
     scene: 0,
     scenes: [{ nodes: [0] }],
-    nodes: [{ mesh: 0, name: "synthetic_coupe_zdr" }],
+    nodes,
     materials: [
-      {
-        name: "chassis_accent",
-        pbrMetallicRoughness: {
-          baseColorFactor: [0.84, 0.28, 0.34, 1.0],
-          metallicFactor: 0.45,
-          roughnessFactor: 0.32,
-        },
-      },
+      { name: "d0_shader0_paint", pbrMetallicRoughness: { baseColorFactor: [0.85, 0.89, 0.18, 1.0], metallicFactor: 0.72, roughnessFactor: 0.22 }, extras: { role: "paint", shaderIndex: 0 } },
+      { name: "d0_shader1_glass", alphaMode: "BLEND", doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [0.06, 0.08, 0.12, 0.48], metallicFactor: 0.15, roughnessFactor: 0.08 }, extras: { role: "glass", shaderIndex: 1 } },
+      { name: "d0_shader2_trim", pbrMetallicRoughness: { baseColorFactor: [0.18, 0.19, 0.22, 1.0], metallicFactor: 0.48, roughnessFactor: 0.4 }, extras: { role: "trim", shaderIndex: 2 } },
+      { name: "d0_shader3_wheel", pbrMetallicRoughness: { baseColorFactor: [0.12, 0.12, 0.14, 1.0], metallicFactor: 0.05, roughnessFactor: 0.82 }, extras: { role: "wheel", shaderIndex: 3 } },
+      { name: "d0_shader4_emissive", emissiveFactor: [0.95, 0.22, 0.62], pbrMetallicRoughness: { baseColorFactor: [1.0, 0.32, 0.72, 1.0], metallicFactor: 0.0, roughnessFactor: 0.15 }, extras: { role: "emissive", shaderIndex: 4 } },
     ],
-    meshes: [
-      {
-        name: "synthetic_coupe_lod0",
-        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
-      },
-    ],
+    meshes,
     buffers: [{ byteLength: binLen }],
-    bufferViews: [
-      { buffer: 0, byteOffset: 0, byteLength: posLen, target: 34962 },
-      { buffer: 0, byteOffset: posLen, byteLength: nrmLen, target: 34962 },
-      { buffer: 0, byteOffset: posLen + nrmLen, byteLength: idxLen, target: 34963 },
-    ],
-    accessors: [
-      {
-        bufferView: 0,
-        componentType: 5126,
-        count: pos.length / 3,
-        type: "VEC3",
-        min: [minX, minY, minZ],
-        max: [maxX, maxY, maxZ],
-      },
-      { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: "VEC3" },
-      { bufferView: 2, componentType: 5123, count: idx.length, type: "SCALAR" },
-    ],
+    bufferViews,
+    accessors,
   };
 
   const jsonStr = JSON.stringify(jsonObj);
@@ -235,16 +299,15 @@ function makeSyntheticCarGlbBase64(): string {
   const totalLen = 12 + 8 + jsonPad + 8 + binLen;
   const glb = new Uint8Array(totalLen);
   const dv = new DataView(glb.buffer);
-  dv.setUint32(0, 0x46546c67, true); // glTF
+  dv.setUint32(0, 0x46546c67, true);
   dv.setUint32(4, 2, true);
   dv.setUint32(8, totalLen, true);
   dv.setUint32(12, jsonPad, true);
-  dv.setUint32(16, 0x4e4f534a, true); // JSON
+  dv.setUint32(16, 0x4e4f534a, true);
   glb.set(jsonChunk, 20);
   dv.setUint32(20 + jsonPad, binLen, true);
-  dv.setUint32(24 + jsonPad, 0x004e4942, true); // BIN
+  dv.setUint32(24 + jsonPad, 0x004e4942, true);
   glb.set(bin, 28 + jsonPad);
-
   return bytesToBase64(glb);
 }
 
@@ -436,6 +499,86 @@ const mockArchives: ArchiveRow[] = [
 ];
 
 const mockEntries: EntryRow[] = [
+  {
+    id: 199,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 0,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/vice_gt.zft",
+    display_name: "vehicles/vice_gt.zft",
+    extension: "zft",
+    name64_hex: "0x7c10ab0022990001",
+    joaat_hex: "0x7c10ab00",
+    type_id: 3,
+    asset_kind: "fragment",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 4_120_512,
+    decoded_size: 9_842_176,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 198,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 1,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/vice_gt_hi.zft",
+    display_name: "vehicles/vice_gt_hi.zft",
+    extension: "zft",
+    name64_hex: "0x7c10ab0022990002",
+    joaat_hex: "0x7c10ab01",
+    type_id: 3,
+    asset_kind: "fragment",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 6_840_120,
+    decoded_size: 14_920_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 197,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 2,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/wheel_sport.zdr",
+    display_name: "vehicles/wheel_sport.zdr",
+    extension: "zdr",
+    name64_hex: "0x7c10ab0022990003",
+    joaat_hex: "0x7c10ab02",
+    type_id: 2,
+    asset_kind: "drawable",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 412_000,
+    decoded_size: 980_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 196,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 3,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/wheel_deepdish.zdr",
+    display_name: "vehicles/wheel_deepdish.zdr",
+    extension: "zdr",
+    name64_hex: "0x7c10ab0022990004",
+    joaat_hex: "0x7c10ab03",
+    type_id: 2,
+    asset_kind: "drawable",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 488_000,
+    decoded_size: 1_120_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
   {
     id: 101,
     archive_id: 3,
@@ -1402,7 +1545,8 @@ export const previewMock = {
     hexOffset = 0,
     bypassStaged = false,
     _textureOffset?: number,
-    _textureLimit?: number
+    _textureLimit?: number,
+    lodIndex = 0
   ): Promise<AssetPreview> => {
     const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
     if (!entry) {
@@ -1483,25 +1627,37 @@ export const previewMock = {
       };
     }
 
-    if (entry.asset_kind === "drawable" || entry.asset_kind === "drawable_dict") {
+    if (
+      entry.asset_kind === "drawable" ||
+      entry.asset_kind === "drawable_dict" ||
+      entry.asset_kind === "fragment"
+    ) {
+      const isFrag = entry.asset_kind === "fragment";
+      const tris = lodIndex === 0 ? (isFrag ? 312 : 96) : 118;
       return {
         kind: entry.asset_kind,
         coverage: "partial",
         editable: false,
-        summary: "1 drawable, 192 verts, 96 tris",
-        warnings: ["3D drawables are read-only (preview + glTF export) in v1."],
+        summary: `1 drawable, ${tris * 2} verts, ${tris} tris${isFrag ? ", 11 bones" : ""}`,
+        warnings: ["3D models & vehicles are export-only (.glb) in v0.5.0."],
         payload: {
           type: "model",
           summary: {
             drawable_count: 1,
-            primitive_count: 8,
-            vertex_count: 192,
-            triangle_count: 96,
-            aabb_min: [-1.08, -0.01, -2.12],
-            aabb_max: [1.08, 1.06, 2.12],
-            names: ["synthetic_coupe_lod0"],
+            primitive_count: 11,
+            vertex_count: tris * 2,
+            triangle_count: tris,
+            aabb_min: [-1.1, -0.5, -2.3],
+            aabb_max: [1.1, 1.3, 2.3],
+            names: [entry.display_name],
+            lod_count: isFrag ? 2 : 1,
+            bone_count: isFrag ? 11 : 0,
+            material_count: 5,
+            is_vehicle: isFrag || entry.display_name.toLowerCase().includes("coupe"),
+            has_hi_variant: entry.display_name.includes("vice_gt"),
+            bcpack_missing: false,
           },
-          glb_base64: state.getGlb(),
+          glb_base64: makeSyntheticCarGlbBase64(entry.display_name.includes("_hi")),
         },
       };
     }
@@ -2242,6 +2398,104 @@ export const previewMock = {
     ],
     raw_strings: ["PSIN", "LSNS", "vicevi_preview"],
   }),
+
+  loadVehicleStudio: async (
+    _arch: string,
+    entryName64Hex: string,
+    _typeId: number,
+    lodIndex = 0,
+    useHiVariant = false,
+    rimName64Hex: string | null = null
+  ): Promise<VehicleStudioPayload> => {
+    const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
+    const rimStyle =
+      rimName64Hex === "0x7c10ab0022990004"
+        ? "deepdish"
+        : rimName64Hex === "0x7c10ab0022990003"
+          ? "sport"
+          : "stock";
+    const hi = useHiVariant || !!entry?.display_name.includes("_hi");
+    const glb = makeSyntheticCarGlbBase64(hi, rimStyle);
+    const tris = lodIndex === 0 ? (hi ? 428 : 312) : 124;
+    const liv1 = makeProceduralTexturePng(128, 128, "#ff3ab2", "#1ce0f0", "VICE 86");
+    const liv2 = makeProceduralTexturePng(128, 128, "#ffb430", "#8a2ee2", "SUNSET");
+    return {
+      summary: {
+        drawable_count: 1,
+        primitive_count: 11,
+        vertex_count: tris * 2,
+        triangle_count: tris,
+        aabb_min: [-1.1, -0.5, -2.3],
+        aabb_max: [1.1, 1.3, 2.3],
+        names: [entry?.display_name ?? "vehicles/vice_gt.zft"],
+        lod_count: 2,
+        bone_count: 11,
+        material_count: 5,
+        is_vehicle: true,
+        has_hi_variant: true,
+        bcpack_missing: false,
+      },
+      glb_base64: glb,
+      available_lods: [0, 1],
+      active_lod: lodIndex,
+      has_hi_variant: true,
+      using_hi_variant: hi,
+      is_vehicle: true,
+      bones: [
+        { index: 0, name: "chassis", parent: null, category: "chassis", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 0, 0] },
+        { index: 1, name: "wheel_lf", parent: 0, category: "wheel", articulation_axis: "y", min_angle_deg: -30, max_angle_deg: 30, default_angle_deg: 0, local_pos: [-0.88, 0.31, 1.32] },
+        { index: 2, name: "wheel_rf", parent: 0, category: "wheel", articulation_axis: "y", min_angle_deg: -30, max_angle_deg: 30, default_angle_deg: 0, local_pos: [0.88, 0.31, 1.32] },
+        { index: 3, name: "wheel_lr", parent: 0, category: "wheel", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [-0.9, 0.31, -1.3] },
+        { index: 4, name: "wheel_rr", parent: 0, category: "wheel", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0.9, 0.31, -1.3] },
+        { index: 5, name: "door_dside_f", parent: 0, category: "door", articulation_axis: "y", min_angle_deg: 0, max_angle_deg: -65, default_angle_deg: 0, local_pos: [-0.88, 0.56, -0.52] },
+        { index: 6, name: "door_pside_f", parent: 0, category: "door", articulation_axis: "y", min_angle_deg: 0, max_angle_deg: 65, default_angle_deg: 0, local_pos: [0.88, 0.56, -0.52] },
+        { index: 7, name: "bonnet", parent: 0, category: "hood", articulation_axis: "x", min_angle_deg: 0, max_angle_deg: -52, default_angle_deg: 0, local_pos: [0, 0.68, 0.72] },
+        { index: 8, name: "boot", parent: 0, category: "trunk", articulation_axis: "x", min_angle_deg: 0, max_angle_deg: 58, default_angle_deg: 0, local_pos: [0, 0.72, -1.24] },
+        { index: 9, name: "spoiler", parent: 8, category: "extra", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 0.16, -0.66] },
+        { index: 10, name: "extra_1", parent: 0, category: "extra", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 1.22, -0.1] },
+      ],
+      parts: [
+        { id: "part_chassis", name: "chassis", bone_name: "chassis", category: "chassis", default_visible: true, triangle_count: 96 },
+        { id: "part_door_dside_f", name: "door_dside_f", bone_name: "door_dside_f", category: "door", default_visible: true, triangle_count: 24 },
+        { id: "part_door_pside_f", name: "door_pside_f", bone_name: "door_pside_f", category: "door", default_visible: true, triangle_count: 24 },
+        { id: "part_bonnet", name: "bonnet", bone_name: "bonnet", category: "hood", default_visible: true, triangle_count: 24 },
+        { id: "part_boot", name: "boot", bone_name: "boot", category: "trunk", default_visible: true, triangle_count: 12 },
+        { id: "part_spoiler", name: "spoiler", bone_name: "spoiler", category: "extra", default_visible: true, triangle_count: 36 },
+        { id: "part_extra_1", name: "extra_1", bone_name: "extra_1", category: "extra", default_visible: true, triangle_count: 12 },
+      ],
+      materials: [
+        { index: 0, name: "d0_shader0_paint", role: "paint", diffuse_source: "companion_ztd", normal_source: "companion_ztd", roughness_source: "companion_ztd", diffuse_name: "vice_gt_body", bcpack_blocked: false },
+        { index: 1, name: "d0_shader1_glass", role: "glass", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+        { index: 2, name: "d0_shader2_trim", role: "trim", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+        { index: 3, name: "d0_shader3_wheel", role: "wheel", diffuse_source: "companion_ztd", normal_source: "fallback", roughness_source: "fallback", diffuse_name: "vehshare_tire", bcpack_blocked: false },
+        { index: 4, name: "d0_shader4_emissive", role: "emissive", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+      ],
+      liveries: [
+        ...(liv1 ? [{ id: "vice_gt_livery_1", name: "vice_gt_livery_1", png_base64: liv1 }] : []),
+        ...(liv2 ? [{ id: "vice_gt_livery_2", name: "vice_gt_livery_2", png_base64: liv2 }] : []),
+      ],
+      available_rims: [
+        { id: "wheel_sport", name: "wheel_sport", archive_path: "x64/levels/leonida/vehicles.rpf", entry_name64_hex: "0x7c10ab0022990003", type_id: 2 },
+        { id: "wheel_deepdish", name: "wheel_deepdish", archive_path: "x64/levels/leonida/vehicles.rpf", entry_name64_hex: "0x7c10ab0022990004", type_id: 2 },
+      ],
+      active_rim_id: rimStyle === "stock" ? null : rimStyle === "sport" ? "wheel_sport" : "wheel_deepdish",
+      bcpack_missing: false,
+      bcpack_missing_count: 0,
+      texture_sources: { embedded: 0, companion_ztd: 4, ttpf: 0, fallback: 0, bcpack_blocked: 0 },
+    };
+  },
+
+  exportVehicleGlb: async (entryName64Hex: string, options: VehicleExportOptions) => {
+    const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
+    const base = (entry?.display_name ?? "vice_gt").split("/").pop()?.replace(/\.[^.]+$/, "") ?? "vice_gt";
+    const suffix = options.mode === "assembled" ? "_assembled" : "_raw";
+    return {
+      filename: `${base}${suffix}.glb`,
+      ext: "glb",
+      mime: "model/gltf-binary",
+      data_base64: makeSyntheticCarGlbBase64(options.use_hi_variant),
+    };
+  },
 };
 
 let mockPresets: ModPreset[] = [];

@@ -140,7 +140,7 @@ pub fn classify_asset(
     match type_id {
         0 => (AssetKind::Archive, SpecCoverage::Verified),
         2 => (AssetKind::Drawable, SpecCoverage::Partial),
-        3 => (AssetKind::Fragment, SpecCoverage::UnverifiedRaw),
+        3 => (AssetKind::Fragment, SpecCoverage::Partial),
         4 => (AssetKind::DrawableDict, SpecCoverage::Partial),
         5 => (AssetKind::TextureDict, SpecCoverage::Verified),
         6 => (AssetKind::Collision, SpecCoverage::UnverifiedRaw),
@@ -154,6 +154,7 @@ pub fn classify_asset(
             Some("ztd") => (AssetKind::TextureDict, SpecCoverage::Verified),
             Some("zdr") => (AssetKind::Drawable, SpecCoverage::Partial),
             Some("zdd") => (AssetKind::DrawableDict, SpecCoverage::Partial),
+            Some("zft") => (AssetKind::Fragment, SpecCoverage::Partial),
             Some("awc") => (AssetKind::AudioAwc, SpecCoverage::Verified),
             Some("xml") | Some("meta") | Some("json") | Some("txt") | Some("cfg") => {
                 (AssetKind::XmlText, SpecCoverage::Verified)
