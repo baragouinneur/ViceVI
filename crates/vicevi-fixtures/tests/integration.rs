@@ -342,7 +342,15 @@ async fn full_end_to_end_pipeline() {
     assert!(!mods_out.join("common.rpf").exists());
 
     // Moved-directory detection (release all open handles into game_dir for Windows).
-    drop((data_arch, tex_arch, ttpf, mod_arch, aud_arch, common_arch));
+    drop((
+        data_arch,
+        tex_arch,
+        ttpf,
+        mod_arch,
+        veh_arch,
+        aud_arch,
+        common_arch,
+    ));
     let moved = tmp.path().join("moved_game");
     std::fs::rename(&game_dir, &moved).unwrap();
     assert!(matches!(
