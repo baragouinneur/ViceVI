@@ -1,7 +1,7 @@
 //! Multi-mod load order manager, conflict detection, structural auto-merge, pre-flight
 //! verification, verified SHA-256 backups, atomic deployment, and 1-click rollback.
 
-use crate::manifest::{ModManifest, ModPatch};
+use crate::manifest::{ModAddonFile, ModManifest, ModMeta, ModPatch};
 use crate::patch::{apply_op, apply_patch, parse_archive_chain, safe_relative_path, sha256_file};
 use crate::{ModError, ModResult};
 use jiff::Timestamp;
@@ -14,11 +14,35 @@ use uuid::Uuid;
 use vicevi_crypto::{KeyProvider, TOC_KEY_DEFAULT};
 use vicevi_rpf9::{
     check_edits, name64, patch_in_place, rebuild_archive, verify_archive, Archive, ArchiveEdit,
-    Entry, RebuildCryptoOptions,
+    Entry, LooseResourceHeader, RebuildCryptoOptions,
 };
 
 const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+type AddonItemInput = (String, Vec<u8>, Option<u8>, Option<u32>);
+type PatchMetaEntry<'a> = (&'a ModPatch, Option<u32>, Option<u32>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployTargetMode {
+    #[default]
+    Rpf9Rebuild,
+    ViseLoose,
+    OpenRageLoose,
+    Hybrid,
+}
+
+impl DeployTargetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rpf9Rebuild => "rpf9_rebuild",
+            Self::ViseLoose => "vise_loose",
+            Self::OpenRageLoose => "openrage_loose",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledMod {
@@ -34,9 +58,13 @@ pub struct InstalledMod {
     pub target_archives: Vec<String>,
     #[serde(default)]
     pub patch_count: usize,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub addon_count: usize,
 }
 
-fn manifest_metadata(manifest: &ModManifest) -> (Vec<String>, usize) {
+fn manifest_metadata(manifest: &ModManifest) -> (Vec<String>, usize, String, usize) {
     let mut set = BTreeSet::new();
     for p in &manifest.patch {
         let arch = p
@@ -51,7 +79,29 @@ fn manifest_metadata(manifest: &ModManifest) -> (Vec<String>, usize) {
     if set.is_empty() && !manifest.meta.target_archive.is_empty() {
         set.insert(manifest.meta.target_archive.clone());
     }
-    (set.into_iter().collect(), manifest.patch.len())
+    let addon_count = manifest.addon.len();
+    let mode = manifest
+        .meta
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if manifest.patch.is_empty() && addon_count > 0 {
+                "addon".into()
+            } else if !manifest.patch.is_empty() && addon_count > 0 {
+                "hybrid".into()
+            } else {
+                "replace".into()
+            }
+        });
+    (
+        set.into_iter().collect(),
+        manifest.patch.len(),
+        mode,
+        addon_count,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +115,7 @@ pub struct ConflictReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployArchivePlan {
     pub archive: String,
-    pub mode: String, // "in_place_signed" | "full_rebuild" | "refused"
+    pub mode: String, // "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "refused"
     pub patch_count: usize,
     pub refusals: Vec<String>,
 }
@@ -76,6 +126,12 @@ pub struct DeployPreflight {
     pub archives: Vec<DeployArchivePlan>,
     pub conflicts: Vec<ConflictReport>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub deploy_mode: DeployTargetMode,
+    #[serde(default)]
+    pub addon_file_count: usize,
+    #[serde(default)]
+    pub loose_compatible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,9 +142,11 @@ pub struct DeployReceipt {
     pub written_files: Vec<PathBuf>,
     pub backups: Vec<(PathBuf, PathBuf, String)>, // (original_or_target, backup_file, sha256)
     pub mods_included: Vec<String>,
+    #[serde(default)]
+    pub deploy_mode: Option<String>,
 }
 
-/// Deployment options controlling safety confirmation, nested `.rpf` depth, and opt-in re-encryption.
+/// Deployment options controlling safety confirmation, deploy layout, nested `.rpf` depth, and opt-in re-encryption.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployOptions {
     #[serde(default)]
@@ -99,6 +157,8 @@ pub struct DeployOptions {
     pub reencrypt_toc: bool,
     #[serde(default = "default_max_nested_depth")]
     pub max_nested_depth: usize,
+    #[serde(default)]
+    pub deploy_mode: DeployTargetMode,
 }
 
 fn default_max_nested_depth() -> usize {
@@ -112,6 +172,7 @@ impl Default for DeployOptions {
             reencrypt_ctr: false,
             reencrypt_toc: false,
             max_nested_depth: default_max_nested_depth(),
+            deploy_mode: DeployTargetMode::Rpf9Rebuild,
         }
     }
 }
@@ -168,11 +229,15 @@ impl ModManager {
         };
         // Backfill real manifest metadata for legacy registry records.
         for m in &mut data.mods {
-            if m.target_archives.is_empty() && m.patch_count == 0 {
+            if (m.target_archives.is_empty() && m.patch_count == 0 && m.addon_count == 0)
+                || m.mode.is_none()
+            {
                 if let Ok(manifest) = ModManifest::load(&m.package_dir.join("mod.toml")) {
-                    let (archives, count) = manifest_metadata(&manifest);
+                    let (archives, count, mode, addon_count) = manifest_metadata(&manifest);
                     m.target_archives = archives;
                     m.patch_count = count;
+                    m.mode = Some(mode);
+                    m.addon_count = addon_count;
                 }
             }
         }
@@ -200,7 +265,7 @@ impl ModManager {
     /// Install a mod package folder (containing `mod.toml`) into the profile's registry.
     pub fn install_folder(&mut self, src_dir: &Path) -> ModResult<InstalledMod> {
         let manifest = ModManifest::load(&src_dir.join("mod.toml"))?;
-        let (target_archives, patch_count) = manifest_metadata(&manifest);
+        let (target_archives, patch_count, mode, addon_count) = manifest_metadata(&manifest);
         let id = Uuid::new_v4().to_string();
         let dst = self.root_dir.join("packages").join(&id);
         if let Err(e) = copy_dir_recursive(src_dir, &dst) {
@@ -219,6 +284,8 @@ impl ModManager {
             installed_at: Timestamp::now(),
             target_archives,
             patch_count,
+            mode: Some(mode),
+            addon_count,
         };
         self.data.mods.push(record.clone());
         self.save()?;
@@ -288,7 +355,7 @@ impl ModManager {
                 return Err(e);
             }
         };
-        let (target_archives, patch_count) = manifest_metadata(&manifest);
+        let (target_archives, patch_count, mode, addon_count) = manifest_metadata(&manifest);
         let record = InstalledMod {
             id,
             name: manifest.meta.name,
@@ -300,6 +367,110 @@ impl ModManager {
             installed_at: Timestamp::now(),
             target_archives,
             patch_count,
+            mode: Some(mode),
+            addon_count,
+        };
+        self.data.mods.push(record.clone());
+        self.save()?;
+        Ok(record)
+    }
+
+    /// Create and install a non-destructive loose add-on mod package (`mode = "addon"`).
+    /// Each item tuple is `(target_rel_path, payload_bytes, type_id, virtual_size)`.
+    pub fn create_addon_mod(
+        &mut self,
+        name: &str,
+        version: &str,
+        description: &str,
+        mount: Option<&str>,
+        items: &[AddonItemInput],
+    ) -> ModResult<InstalledMod> {
+        if name.trim().is_empty() {
+            return Err(ModError::Manifest("add-on mod name cannot be empty".into()));
+        }
+        if items.is_empty() {
+            return Err(ModError::Manifest(
+                "add-on mod must include at least one file".into(),
+            ));
+        }
+        let clean_mount = match mount.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                let rel = safe_relative_path(m)?;
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            }
+            None => None,
+        };
+
+        let id = Uuid::new_v4().to_string();
+        let dst = self.root_dir.join("packages").join(&id);
+        let addon_dir = dst.join("addon");
+        fs::create_dir_all(&addon_dir)?;
+
+        let result: ModResult<ModManifest> = (|| {
+            let mut addon_entries = Vec::with_capacity(items.len());
+            for (idx, (target_path, payload, type_id, virtual_size)) in items.iter().enumerate() {
+                let safe_target = safe_relative_path(target_path)?;
+                let target_norm = safe_target.to_string_lossy().replace('\\', "/");
+                let base_name = safe_target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("asset.bin");
+                let rel_file = format!("addon/{idx}_{base_name}");
+                let out_path = dst.join(&rel_file);
+                if let Some(p) = out_path.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::write(&out_path, payload)?;
+                addon_entries.push(ModAddonFile {
+                    target_path: target_norm,
+                    file: rel_file,
+                    type_id: *type_id,
+                    virtual_size: *virtual_size,
+                    mount: clean_mount.clone(),
+                });
+            }
+            let manifest = ModManifest {
+                meta: ModMeta {
+                    name: name.trim().to_string(),
+                    version: if version.trim().is_empty() {
+                        "1.0.0".into()
+                    } else {
+                        version.trim().to_string()
+                    },
+                    description: description.trim().to_string(),
+                    author: String::new(),
+                    target_archive: String::new(),
+                    mode: Some("addon".into()),
+                },
+                patch: Vec::new(),
+                addon: addon_entries,
+            };
+            manifest.save(&dst.join("mod.toml"))?;
+            Ok(manifest)
+        })();
+
+        let manifest = match result {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dst);
+                return Err(e);
+            }
+        };
+        let (target_archives, patch_count, mode, addon_count) = manifest_metadata(&manifest);
+        let record = InstalledMod {
+            id,
+            name: manifest.meta.name,
+            version: manifest.meta.version,
+            description: manifest.meta.description,
+            package_dir: dst,
+            enabled: true,
+            load_order: self.data.mods.len(),
+            installed_at: Timestamp::now(),
+            target_archives,
+            patch_count,
+            mode: Some(mode),
+            addon_count,
         };
         self.data.mods.push(record.clone());
         self.save()?;
@@ -425,13 +596,32 @@ impl ModManager {
         Ok((by_archive, conflicts))
     }
 
+    /// Collect all enabled add-on entries in load order.
+    pub fn collect_active_addons(&self) -> ModResult<Vec<(String, PathBuf, ModAddonFile)>> {
+        let mut sorted = self.data.mods.clone();
+        sorted.sort_by_key(|m| m.load_order);
+        let mut out = Vec::new();
+        for m in sorted.into_iter().filter(|m| m.enabled) {
+            let manifest = ModManifest::load(&m.package_dir.join("mod.toml"))?;
+            for addon in manifest.addon {
+                out.push((m.name.clone(), m.package_dir.clone(), addon));
+            }
+        }
+        Ok(out)
+    }
+
     /// Pre-flight check every enabled mod against `game_dir` without modifying any file.
     pub fn check_deploy(
         &self,
         game_dir: &Path,
         keys: &dyn KeyProvider,
     ) -> ModResult<DeployPreflight> {
-        self.check_deploy_with_depth(game_dir, keys, default_max_nested_depth())
+        self.check_deploy_with_options(
+            game_dir,
+            keys,
+            default_max_nested_depth(),
+            DeployTargetMode::Rpf9Rebuild,
+        )
     }
 
     /// Pre-flight check every enabled mod against `game_dir`, allowing a custom `max_nested_depth`.
@@ -441,11 +631,64 @@ impl ModManager {
         keys: &dyn KeyProvider,
         max_nested_depth: usize,
     ) -> ModResult<DeployPreflight> {
+        self.check_deploy_with_options(
+            game_dir,
+            keys,
+            max_nested_depth,
+            DeployTargetMode::Rpf9Rebuild,
+        )
+    }
+
+    /// Pre-flight check every enabled mod for the requested deployment target mode.
+    pub fn check_deploy_with_options(
+        &self,
+        game_dir: &Path,
+        keys: &dyn KeyProvider,
+        max_nested_depth: usize,
+        deploy_mode: DeployTargetMode,
+    ) -> ModResult<DeployPreflight> {
         let (grouped, conflicts) = self.collect_active_patches_with_depth(max_nested_depth)?;
         let tree = build_archive_tree(grouped, max_nested_depth)?;
+        let addons = self.collect_active_addons()?;
+        let addon_file_count = addons.len();
+
         let mut archives_plan = Vec::new();
         let mut errors = Vec::new();
 
+        for (mod_name, pkg_dir, addon) in &addons {
+            if let Err(e) = safe_relative_path(&addon.target_path) {
+                errors.push(format!("mod '{mod_name}' add-on target invalid: {e}"));
+            }
+            match safe_relative_path(&addon.file) {
+                Ok(rel) => {
+                    if !pkg_dir.join(rel).is_file() {
+                        errors.push(format!(
+                            "mod '{mod_name}' add-on payload missing: {}",
+                            addon.file
+                        ));
+                    }
+                }
+                Err(e) => errors.push(format!("mod '{mod_name}' add-on file invalid: {e}")),
+            }
+            if let Some(ref mount) = addon.mount {
+                if !mount.trim().is_empty() {
+                    if let Err(e) = safe_relative_path(mount) {
+                        errors.push(format!("mod '{mod_name}' add-on mount invalid: {e}"));
+                    }
+                }
+            }
+        }
+
+        if deploy_mode == DeployTargetMode::Rpf9Rebuild && addon_file_count > 0 {
+            errors.push(format!(
+                "Enabled mods contain {addon_file_count} add-on file(s); switch deploy mode to vise_loose, openrage_loose, or hybrid"
+            ));
+        }
+
+        let is_pure_loose = matches!(
+            deploy_mode,
+            DeployTargetMode::ViseLoose | DeployTargetMode::OpenRageLoose
+        );
         for (outer_rel, node) in tree {
             let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
@@ -475,7 +718,14 @@ impl ModManager {
                     continue;
                 }
             };
-            let (mode, refusals) = check_deploy_node(&archive, &node, keys);
+            let (mode, refusals) = if is_pure_loose {
+                match check_loose_node(&archive, &node, keys) {
+                    Ok(()) => (deploy_mode.as_str().to_string(), Vec::new()),
+                    Err(msg) => ("refused".into(), vec![msg]),
+                }
+            } else {
+                check_deploy_node(&archive, &node, keys)
+            };
             if mode == "refused" {
                 errors.extend(refusals.iter().map(|r| format!("{outer_rel}: {r}")));
             }
@@ -487,11 +737,26 @@ impl ModManager {
             });
         }
 
+        let ok = errors.is_empty();
+        let loose_compatible = if is_pure_loose {
+            ok
+        } else {
+            addons.iter().all(|(_, pkg_dir, addon)| {
+                safe_relative_path(&addon.target_path).is_ok()
+                    && safe_relative_path(&addon.file).is_ok_and(|rel| pkg_dir.join(rel).is_file())
+            }) && archives_plan
+                .iter()
+                .all(|a| !a.archive.is_empty() && game_dir.join(&a.archive).exists())
+        };
+
         Ok(DeployPreflight {
-            ok: errors.is_empty(),
+            ok,
             archives: archives_plan,
             conflicts,
             errors,
+            deploy_mode,
+            addon_file_count,
+            loose_compatible,
         })
     }
 
@@ -514,11 +779,12 @@ impl ModManager {
         )
     }
 
-    /// Atomically deploy all enabled mods into `target_dir`, supporting nested `.rpf` repack
-    /// via `::` syntax and opt-in `reencrypt_ctr` / `reencrypt_toc`.
-    /// Never mutates `game_dir` unless `target_dir == game_dir` AND `opts.confirm_original_mutation == true`
+    /// Atomically deploy all enabled mods into `target_dir`, supporting `rpf9_rebuild`,
+    /// `vise_loose`, `openrage_loose`, and `hybrid` modes, nested `.rpf` repack via `::`,
+    /// and opt-in `reencrypt_ctr` / `reencrypt_toc`.
+    /// Never mutates `game_dir` `.rpf` archives unless `opts.confirm_original_mutation == true`
     /// (in which case streaming SHA-256 verified backups are created first).
-    /// If any archive fails mid-deploy, every earlier archive mutated/written in this run is rolled back.
+    /// If any step fails mid-deploy, every earlier file mutated/written in this run is rolled back.
     pub fn deploy_with_options(
         &mut self,
         game_dir: &Path,
@@ -528,15 +794,28 @@ impl ModManager {
     ) -> ModResult<DeployReceipt> {
         let same_dir = target_dir.canonicalize().ok() == game_dir.canonicalize().ok()
             || target_dir == game_dir;
-        if same_dir && !opts.confirm_original_mutation {
+        let (grouped, _conflicts) =
+            self.collect_active_patches_with_depth(opts.max_nested_depth)?;
+        let tree = build_archive_tree(grouped, opts.max_nested_depth)?;
+        let addons = self.collect_active_addons()?;
+
+        if opts.deploy_mode == DeployTargetMode::Rpf9Rebuild && !addons.is_empty() {
+            return Err(ModError::Precondition(format!(
+                "Enabled mods contain {} add-on file(s); switch deploy mode to vise_loose, openrage_loose, or hybrid",
+                addons.len()
+            )));
+        }
+
+        let mutates_rpfs = matches!(
+            opts.deploy_mode,
+            DeployTargetMode::Rpf9Rebuild | DeployTargetMode::Hybrid
+        ) && !tree.is_empty();
+        if same_dir && mutates_rpfs && !opts.confirm_original_mutation {
             return Err(ModError::SafetyRefusal(
                 "Refusing to mutate original game directory without explicit user confirmation and verified backup".into(),
             ));
         }
 
-        let (grouped, _conflicts) =
-            self.collect_active_patches_with_depth(opts.max_nested_depth)?;
-        let tree = build_archive_tree(grouped, opts.max_nested_depth)?;
         let receipt_id = Uuid::new_v4().to_string();
         let backup_root = self.root_dir.join("backups").join(&receipt_id);
         let temp_work = tempfile::tempdir_in(&self.root_dir)?;
@@ -544,97 +823,150 @@ impl ModManager {
         let mut backups: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
         let deploy_res: ModResult<()> = (|| {
-            for (outer_rel, node) in tree {
-                let safe_rel = safe_relative_path(&outer_rel)?;
-                let src_path = game_dir.join(&safe_rel);
-                let dst_path = target_dir.join(&safe_rel);
+            match opts.deploy_mode {
+                DeployTargetMode::Rpf9Rebuild | DeployTargetMode::Hybrid => {
+                    for (outer_rel, node) in tree {
+                        let safe_rel = safe_relative_path(&outer_rel)?;
+                        let src_path = game_dir.join(&safe_rel);
+                        let dst_path = target_dir.join(&safe_rel);
 
-                let archive = Archive::open_file(&src_path, keys)?;
-                let edits = apply_nested_node(&archive, &node, opts, keys, temp_work.path())?;
-                let plan = check_edits(&archive, &edits);
-                if !plan.can_rebuild {
-                    return Err(ModError::Precondition(plan.refusals.join("; ")));
+                        let archive = Archive::open_file(&src_path, keys)?;
+                        let edits =
+                            apply_nested_node(&archive, &node, opts, keys, temp_work.path())?;
+                        let plan = check_edits(&archive, &edits);
+                        if !plan.can_rebuild {
+                            return Err(ModError::Precondition(plan.refusals.join("; ")));
+                        }
+                        let can_in_place = node.children.is_empty()
+                            && plan.can_patch_in_place
+                            && !opts.reencrypt_toc
+                            && !opts.reencrypt_ctr;
+                        let crypto_opts = build_crypto_options(&archive, opts, keys)?;
+
+                        if same_dir {
+                            fs::create_dir_all(&backup_root)?;
+                            let bkp_file = backup_root.join(outer_rel.replace(['/', '\\'], "_"));
+                            let orig_hash = sha256_file(&src_path)?;
+                            fs::copy(&src_path, &bkp_file)?;
+                            let bkp_hash = sha256_file(&bkp_file)?;
+                            if orig_hash != bkp_hash {
+                                return Err(ModError::SafetyRefusal(
+                                    "backup SHA-256 verification failed".into(),
+                                ));
+                            }
+                            backups.push((src_path.clone(), bkp_file, orig_hash));
+                        }
+
+                        if same_dir {
+                            let stage_dst = dst_path.with_file_name(format!(
+                                ".{}.vicevi-stage",
+                                dst_path.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            let write_res = if can_in_place {
+                                patch_in_place(&src_path, &stage_dst, &archive, &edits)
+                            } else {
+                                rebuild_archive(
+                                    &archive,
+                                    &edits,
+                                    &stage_dst,
+                                    keys,
+                                    crypto_opts.as_ref(),
+                                )
+                            };
+                            if let Err(e) = write_res {
+                                let _ = fs::remove_file(&stage_dst);
+                                return Err(e.into());
+                            }
+                            drop(archive);
+                            if let Err(e) = fs::rename(&stage_dst, &dst_path) {
+                                let _ = fs::remove_file(&stage_dst);
+                                return Err(e.into());
+                            }
+                        } else {
+                            if can_in_place {
+                                patch_in_place(&src_path, &dst_path, &archive, &edits)?;
+                            } else {
+                                rebuild_archive(
+                                    &archive,
+                                    &edits,
+                                    &dst_path,
+                                    keys,
+                                    crypto_opts.as_ref(),
+                                )?;
+                            }
+                            drop(archive);
+                        }
+
+                        written_files.push(dst_path.clone());
+
+                        let check_arch = Archive::open_file(&dst_path, keys)?;
+                        let rep = verify_archive(&check_arch, keys, true);
+                        if !rep.is_ok() {
+                            return Err(ModError::SafetyRefusal(format!(
+                                "post-deploy verification failed for {outer_rel}: {:?}",
+                                rep.issues
+                            )));
+                        }
+                    }
+
+                    if opts.deploy_mode == DeployTargetMode::Hybrid {
+                        write_vise_loose_addons(target_dir, &addons, &mut written_files)?;
+                    }
                 }
-                let can_in_place = node.children.is_empty()
-                    && plan.can_patch_in_place
-                    && !opts.reencrypt_toc
-                    && !opts.reencrypt_ctr;
-                let crypto_opts = build_crypto_options(&archive, opts, keys)?;
-
-                if same_dir {
-                    fs::create_dir_all(&backup_root)?;
-                    let bkp_file = backup_root.join(outer_rel.replace(['/', '\\'], "_"));
-                    let orig_hash = sha256_file(&src_path)?;
-                    fs::copy(&src_path, &bkp_file)?;
-                    let bkp_hash = sha256_file(&bkp_file)?;
-                    if orig_hash != bkp_hash {
-                        return Err(ModError::SafetyRefusal(
-                            "backup SHA-256 verification failed".into(),
-                        ));
+                DeployTargetMode::ViseLoose => {
+                    for (outer_rel, node) in tree {
+                        let safe_rel = safe_relative_path(&outer_rel)?;
+                        let src_path = game_dir.join(&safe_rel);
+                        let archive = Archive::open_file(&src_path, keys)?;
+                        let device = archive_device_name(&outer_rel);
+                        let mut loose_items = Vec::new();
+                        collect_loose_node_outputs(
+                            &archive,
+                            &node,
+                            &device,
+                            keys,
+                            &mut loose_items,
+                        )?;
+                        write_vise_loose_outputs(target_dir, &loose_items, &mut written_files)?;
                     }
-                    backups.push((src_path.clone(), bkp_file, orig_hash));
+                    write_vise_loose_addons(target_dir, &addons, &mut written_files)?;
                 }
-
-                if same_dir {
-                    let stage_dst = dst_path.with_file_name(format!(
-                        ".{}.vicevi-stage",
-                        dst_path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    let write_res = if can_in_place {
-                        patch_in_place(&src_path, &stage_dst, &archive, &edits)
-                    } else {
-                        rebuild_archive(&archive, &edits, &stage_dst, keys, crypto_opts.as_ref())
-                    };
-                    if let Err(e) = write_res {
-                        let _ = fs::remove_file(&stage_dst);
-                        return Err(e.into());
+                DeployTargetMode::OpenRageLoose => {
+                    let mut sorted_mods = self.data.mods.clone();
+                    sorted_mods.sort_by_key(|m| m.load_order);
+                    let mut used_slugs = BTreeSet::new();
+                    for m in sorted_mods.into_iter().filter(|m| m.enabled) {
+                        let manifest = ModManifest::load(&m.package_dir.join("mod.toml"))?;
+                        let base_slug = sanitize_mod_slug(&m.name);
+                        let slug = if used_slugs.insert(base_slug.clone()) {
+                            base_slug
+                        } else {
+                            let short = &m.id[..8.min(m.id.len())];
+                            let alt = format!("{base_slug}-{short}");
+                            used_slugs.insert(alt.clone());
+                            alt
+                        };
+                        write_openrage_mod_dir(
+                            game_dir,
+                            target_dir,
+                            &slug,
+                            &m,
+                            &manifest,
+                            opts.max_nested_depth,
+                            keys,
+                            &mut written_files,
+                        )?;
                     }
-                    drop(archive);
-                    if let Err(e) = fs::rename(&stage_dst, &dst_path) {
-                        let _ = fs::remove_file(&stage_dst);
-                        return Err(e.into());
-                    }
-                } else {
-                    if can_in_place {
-                        patch_in_place(&src_path, &dst_path, &archive, &edits)?;
-                    } else {
-                        rebuild_archive(&archive, &edits, &dst_path, keys, crypto_opts.as_ref())?;
-                    }
-                    drop(archive);
-                }
-
-                // Track written file immediately so partial failures roll it back.
-                written_files.push(dst_path.clone());
-
-                // Post-write verification.
-                let check_arch = Archive::open_file(&dst_path, keys)?;
-                let rep = verify_archive(&check_arch, keys, true);
-                if !rep.is_ok() {
-                    return Err(ModError::SafetyRefusal(format!(
-                        "post-deploy verification failed for {outer_rel}: {:?}",
-                        rep.issues
-                    )));
                 }
             }
             Ok(())
         })();
 
         if let Err(err) = deploy_res {
-            if !backups.is_empty() {
-                for (orig, bkp, expected_sha) in backups.iter().rev() {
-                    if bkp.exists() && sha256_file(bkp).is_ok_and(|h| h == *expected_sha) {
-                        let _ = fs::copy(bkp, orig);
-                    }
-                }
-            } else {
-                for wf in written_files.iter().rev() {
-                    let _ = fs::remove_file(wf);
-                }
-            }
+            rollback_files(&backups, &written_files, target_dir);
             return Err(err);
         }
 
-        // Write interoperable deployment manifest listing included mods.
         fs::create_dir_all(target_dir)?;
         let mods_included: Vec<String> = self
             .data
@@ -647,6 +979,7 @@ impl ModManager {
         meta_file.write_all(
             serde_json::to_string_pretty(&serde_json::json!({
                 "receipt_id": receipt_id,
+                "deploy_mode": opts.deploy_mode.as_str(),
                 "mods": mods_included,
             }))?
             .as_bytes(),
@@ -659,6 +992,7 @@ impl ModManager {
             written_files,
             backups,
             mods_included,
+            deploy_mode: Some(opts.deploy_mode.as_str().into()),
         };
         self.data.receipts.push(receipt.clone());
         self.save()?;
@@ -666,25 +1000,39 @@ impl ModManager {
     }
 
     /// 1-click rollback of a deployment receipt (restores streaming SHA-256 verified backups
-    /// if originals were mutated, or removes deployed copies from the `mods/` output folder).
+    /// if originals were mutated, and removes any deployed copies or loose add-on files).
     pub fn rollback(&mut self, receipt_id: &str) -> ModResult<bool> {
         let Some(pos) = self.data.receipts.iter().position(|r| r.id == receipt_id) else {
             return Ok(false);
         };
         let receipt = self.data.receipts.remove(pos);
+        let backed_up_targets: BTreeSet<PathBuf> = receipt
+            .backups
+            .iter()
+            .map(|(orig, _, _)| orig.clone())
+            .collect();
         if !receipt.backups.is_empty() {
-            for (orig, backup, expected_sha) in receipt.backups {
-                if sha256_file(&backup)? != expected_sha {
+            for (orig, backup, expected_sha) in &receipt.backups {
+                if sha256_file(backup)? != *expected_sha {
                     return Err(ModError::SafetyRefusal(
                         "backup checksum mismatch during rollback".into(),
                     ));
                 }
-                fs::copy(&backup, &orig)?;
+                fs::copy(backup, orig)?;
+            }
+            for f in &receipt.written_files {
+                if !backed_up_targets.contains(f) {
+                    let _ = fs::remove_file(f);
+                }
             }
         } else {
-            for f in receipt.written_files {
+            for f in &receipt.written_files {
                 let _ = fs::remove_file(f);
             }
+        }
+        let mods_dir = receipt.target_dir.join("mods");
+        if mods_dir.is_dir() {
+            prune_empty_dirs(&mods_dir);
         }
         let _ = fs::remove_file(receipt.target_dir.join("vicevi-deploy.json"));
         self.save()?;
@@ -726,7 +1074,16 @@ impl ModManager {
                 }
             }
         }
-        let (target_archives, patch_count) = manifest_metadata(manifest);
+        for a in &manifest.addon {
+            safe_relative_path(&a.target_path)?;
+            safe_relative_path(&a.file)?;
+            if let Some(ref mount) = a.mount {
+                if !mount.trim().is_empty() {
+                    safe_relative_path(mount)?;
+                }
+            }
+        }
+        let (target_archives, patch_count, mode, addon_count) = manifest_metadata(manifest);
 
         if let Some(id) = mod_id.filter(|s| !s.trim().is_empty()) {
             let m = self
@@ -747,6 +1104,8 @@ impl ModManager {
             m.description = manifest.meta.description.clone();
             m.target_archives = target_archives;
             m.patch_count = patch_count;
+            m.mode = Some(mode);
+            m.addon_count = addon_count;
             let updated = m.clone();
             self.save()?;
             Ok(updated)
@@ -769,6 +1128,8 @@ impl ModManager {
                 installed_at: Timestamp::now(),
                 target_archives,
                 patch_count,
+                mode: Some(mode),
+                addon_count,
             };
             self.data.mods.push(record.clone());
             self.save()?;
@@ -1005,6 +1366,7 @@ fn resolve_edits_for_archive(
     let mut vanilla_bytes: HashMap<(u64, u8), Vec<u8>> = HashMap::new();
     let mut current_bytes: HashMap<(u64, u8), Vec<u8>> = HashMap::new();
     let mut joaats: HashMap<(u64, u8), Option<u32>> = HashMap::new();
+    let mut virtual_sizes: HashMap<(u64, u8), Option<u32>> = HashMap::new();
 
     for (mod_name, pkg_dir, patch) in patches {
         let h64 = parse_entry_hash64(&patch.path);
@@ -1031,7 +1393,11 @@ fn resolve_edits_for_archive(
         let orig_buf = vanilla_bytes.get(&key).unwrap();
         let next_buf = if patch.file.is_some() {
             // Whole-file override (`last_mod_wins`): validate base_sha256 against vanilla bytes!
-            apply_patch(orig_buf, patch, Some(pkg_dir))?
+            let out = apply_patch(orig_buf, patch, Some(pkg_dir))?;
+            if let Some(vs) = patch.virtual_size {
+                virtual_sizes.insert(key, Some(vs));
+            }
+            out
         } else {
             // Structural auto-merge: verify optional base_sha256 against vanilla bytes first,
             // then apply ops sequentially on top of the accumulated buffer.
@@ -1061,11 +1427,429 @@ fn resolve_edits_for_archive(
             joaat: joaats.get(&key).copied().flatten(),
             type_id: Some(key.1),
             payload: current_bytes.remove(&key).unwrap(),
-            new_virtual_size: None,
+            new_virtual_size: virtual_sizes.get(&key).copied().flatten(),
             allow_add: false,
         });
     }
     Ok(edits)
+}
+
+struct LooseOutput {
+    device: String,
+    rel_path: String,
+    type_id: u8,
+    payload: Vec<u8>,
+    virtual_size: Option<u32>,
+    orig_vw: Option<u32>,
+    orig_pw: Option<u32>,
+}
+
+fn is_resource_type(type_id: u8, path_hint: &str) -> bool {
+    if matches!(type_id, 2..=5) {
+        return true;
+    }
+    let lower = path_hint.to_ascii_lowercase();
+    lower.ends_with(".zdr")
+        || lower.ends_with(".zft")
+        || lower.ends_with(".zdd")
+        || lower.ends_with(".ztd")
+}
+
+fn ext_for_resource_type(type_id: u8) -> Option<&'static str> {
+    match type_id {
+        2 => Some("zdr"),
+        3 => Some("zft"),
+        4 => Some("zdd"),
+        5 => Some("ztd"),
+        _ => None,
+    }
+}
+
+fn wrap_loose_resource(
+    payload: &[u8],
+    type_id: u8,
+    path_hint: &str,
+    virtual_size_override: Option<u32>,
+    orig_vw: Option<u32>,
+    orig_pw: Option<u32>,
+) -> Vec<u8> {
+    if !is_resource_type(type_id, path_hint) || LooseResourceHeader::parse(payload).is_ok() {
+        return payload.to_vec();
+    }
+    let v_size = virtual_size_override
+        .or_else(|| orig_vw.map(|w| w & 0x7FFF_FFF0))
+        .unwrap_or(0)
+        & 0x7FFF_FFF0;
+    let p_size = ((payload.len() as u32)
+        .saturating_sub(v_size)
+        .saturating_add(15))
+        & !15;
+    let mut v_ver = orig_vw.map(|w| w & 0xF).unwrap_or(0);
+    let p_ver = orig_pw.map(|w| w & 0xF).unwrap_or(0);
+    if (v_ver | p_ver) == 0 {
+        v_ver = 1;
+    }
+    let hdr = LooseResourceHeader::from_location_words(v_size | v_ver, p_size | p_ver);
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(&hdr.to_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn resolve_loose_filename(patch: &ModPatch, type_id: u8) -> String {
+    let raw = patch
+        .display_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(patch.path.trim());
+    let has_ext = Path::new(raw).extension().is_some_and(|e| !e.is_empty());
+    if !has_ext {
+        if let Some(ext) = ext_for_resource_type(type_id) {
+            return format!("{raw}.{ext}");
+        }
+    }
+    raw.to_string()
+}
+
+fn archive_device_name(outer_rel: &str) -> String {
+    let stem = Path::new(outer_rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    sanitize_mod_slug(stem)
+}
+
+fn sanitize_mod_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "mod".into()
+    } else {
+        out
+    }
+}
+
+fn check_loose_node(
+    archive: &Archive,
+    node: &ArchiveNode,
+    keys: &dyn KeyProvider,
+) -> Result<(), String> {
+    resolve_edits_for_archive(archive, &node.patches, keys).map_err(|e| e.to_string())?;
+    for (seg, child_node) in &node.children {
+        let entry = find_nested_entry(archive, seg).map_err(|e| e.to_string())?;
+        let child_bytes = archive
+            .read_entry(entry, keys)
+            .map_err(|e| format!("{seg}: {e}"))?;
+        let child_arch =
+            Archive::open_bytes(child_bytes, seg, keys).map_err(|e| format!("{seg}: {e}"))?;
+        check_loose_node(&child_arch, child_node, keys).map_err(|e| format!("{seg}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn collect_loose_node_outputs(
+    archive: &Archive,
+    node: &ArchiveNode,
+    device: &str,
+    keys: &dyn KeyProvider,
+    out: &mut Vec<LooseOutput>,
+) -> ModResult<()> {
+    let edits = resolve_edits_for_archive(archive, &node.patches, keys)?;
+    let mut meta_by_key: HashMap<(u64, u8), PatchMetaEntry<'_>> = HashMap::new();
+    for (_mod_name, _pkg_dir, patch) in &node.patches {
+        let h64 = parse_entry_hash64(&patch.path);
+        if let Some(entry) = archive
+            .entries()
+            .iter()
+            .find(|e| e.name64 == h64 && patch.type_id.is_none_or(|t| e.location.type_id == t))
+        {
+            meta_by_key.insert(
+                (entry.name64, entry.location.type_id),
+                (
+                    patch,
+                    entry.location.virtual_word,
+                    entry.location.physical_word,
+                ),
+            );
+        }
+    }
+    for edit in edits {
+        let tid = edit.type_id.unwrap_or(0xFF);
+        let (rel_path, orig_vw, orig_pw) =
+            if let Some((patch, vw, pw)) = meta_by_key.get(&(edit.name64, tid)) {
+                (resolve_loose_filename(patch, tid), *vw, *pw)
+            } else {
+                let fallback = if let Some(ext) = ext_for_resource_type(tid) {
+                    format!("0x{:016x}.{ext}", edit.name64)
+                } else {
+                    format!("0x{:016x}.bin", edit.name64)
+                };
+                (fallback, None, None)
+            };
+        out.push(LooseOutput {
+            device: device.to_string(),
+            rel_path,
+            type_id: tid,
+            payload: edit.payload,
+            virtual_size: edit.new_virtual_size,
+            orig_vw,
+            orig_pw,
+        });
+    }
+
+    for (seg, child_node) in &node.children {
+        let entry = find_nested_entry(archive, seg)?;
+        let child_bytes = archive.read_entry(entry, keys)?;
+        let child_arch = Archive::open_bytes(child_bytes, seg, keys)?;
+        let child_device = archive_device_name(seg);
+        collect_loose_node_outputs(&child_arch, child_node, &child_device, keys, out)?;
+    }
+    Ok(())
+}
+
+fn write_vise_loose_outputs(
+    target_dir: &Path,
+    items: &[LooseOutput],
+    written_files: &mut Vec<PathBuf>,
+) -> ModResult<()> {
+    for item in items {
+        let safe_rel = safe_relative_path(&item.rel_path)?;
+        let dst_path = if is_resource_type(item.type_id, &item.rel_path) {
+            let file_name = safe_rel
+                .file_name()
+                .ok_or_else(|| ModError::SafetyRefusal("invalid loose resource filename".into()))?;
+            target_dir.join("mods").join("stream").join(file_name)
+        } else {
+            let bucket = sanitize_mod_slug(&item.device);
+            target_dir.join("mods").join(bucket).join(&safe_rel)
+        };
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = wrap_loose_resource(
+            &item.payload,
+            item.type_id,
+            &item.rel_path,
+            item.virtual_size,
+            item.orig_vw,
+            item.orig_pw,
+        );
+        fs::write(&dst_path, bytes)?;
+        written_files.push(dst_path);
+    }
+    Ok(())
+}
+
+fn write_vise_loose_addons(
+    target_dir: &Path,
+    addons: &[(String, PathBuf, ModAddonFile)],
+    written_files: &mut Vec<PathBuf>,
+) -> ModResult<()> {
+    for (mod_name, pkg_dir, addon) in addons {
+        let safe_src = safe_relative_path(&addon.file)?;
+        let src_path = pkg_dir.join(safe_src);
+        if !src_path.is_file() {
+            return Err(ModError::Precondition(format!(
+                "mod '{mod_name}': add-on payload '{}' not found",
+                addon.file
+            )));
+        }
+        let payload = fs::read(&src_path)?;
+        let safe_target = safe_relative_path(&addon.target_path)?;
+        let tid = addon.type_id.unwrap_or(0xFF);
+        let dst_path = if is_resource_type(tid, &addon.target_path) {
+            let file_name = safe_target.file_name().ok_or_else(|| {
+                ModError::SafetyRefusal("invalid add-on resource filename".into())
+            })?;
+            target_dir.join("mods").join("stream").join(file_name)
+        } else if let Some(mount) = addon.mount.as_deref().filter(|s| !s.trim().is_empty()) {
+            let safe_mount = safe_relative_path(mount)?;
+            target_dir.join("mods").join(safe_mount).join(&safe_target)
+        } else {
+            target_dir.join("mods").join(&safe_target)
+        };
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = wrap_loose_resource(
+            &payload,
+            tid,
+            &addon.target_path,
+            addon.virtual_size,
+            None,
+            None,
+        );
+        fs::write(&dst_path, bytes)?;
+        written_files.push(dst_path);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_openrage_mod_dir(
+    game_dir: &Path,
+    target_dir: &Path,
+    slug: &str,
+    installed: &InstalledMod,
+    manifest: &ModManifest,
+    max_nested_depth: usize,
+    keys: &dyn KeyProvider,
+    written_files: &mut Vec<PathBuf>,
+) -> ModResult<()> {
+    let mod_root = target_dir.join("mods").join(slug);
+    fs::create_dir_all(&mod_root)?;
+    let mut deployed_files: Vec<String> = Vec::new();
+
+    if !manifest.patch.is_empty() {
+        let mut grouped: BTreeMap<String, Vec<(String, PathBuf, ModPatch)>> = BTreeMap::new();
+        for patch in &manifest.patch {
+            let archive = patch
+                .archive
+                .clone()
+                .unwrap_or_else(|| manifest.meta.target_archive.clone());
+            if archive.is_empty() {
+                return Err(ModError::Manifest(format!(
+                    "mod '{}' patch '{}' has no target_archive",
+                    installed.name, patch.path
+                )));
+            }
+            parse_archive_chain(&archive, max_nested_depth)?;
+            grouped.entry(archive).or_default().push((
+                installed.name.clone(),
+                installed.package_dir.clone(),
+                patch.clone(),
+            ));
+        }
+        let tree = build_archive_tree(grouped, max_nested_depth)?;
+        for (outer_rel, node) in tree {
+            let safe_rel = safe_relative_path(&outer_rel)?;
+            let src_path = game_dir.join(&safe_rel);
+            let archive = Archive::open_file(&src_path, keys)?;
+            let device = archive_device_name(&outer_rel);
+            let mut loose_items = Vec::new();
+            collect_loose_node_outputs(&archive, &node, &device, keys, &mut loose_items)?;
+            for item in loose_items {
+                let safe_item = safe_relative_path(&item.rel_path)?;
+                let rel_out = PathBuf::from("data")
+                    .join(sanitize_mod_slug(&item.device))
+                    .join(&safe_item);
+                let dst_path = mod_root.join(&rel_out);
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let bytes = wrap_loose_resource(
+                    &item.payload,
+                    item.type_id,
+                    &item.rel_path,
+                    item.virtual_size,
+                    item.orig_vw,
+                    item.orig_pw,
+                );
+                fs::write(&dst_path, bytes)?;
+                deployed_files.push(rel_out.to_string_lossy().replace('\\', "/"));
+                written_files.push(dst_path);
+            }
+        }
+    }
+
+    for addon in &manifest.addon {
+        let safe_src = safe_relative_path(&addon.file)?;
+        let src_path = installed.package_dir.join(safe_src);
+        if !src_path.is_file() {
+            return Err(ModError::Precondition(format!(
+                "mod '{}': add-on payload '{}' not found",
+                installed.name, addon.file
+            )));
+        }
+        let payload = fs::read(&src_path)?;
+        let safe_target = safe_relative_path(&addon.target_path)?;
+        let device = addon
+            .mount
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_mod_slug)
+            .unwrap_or_else(|| "addon".into());
+        let rel_out = PathBuf::from("data").join(device).join(&safe_target);
+        let dst_path = mod_root.join(&rel_out);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tid = addon.type_id.unwrap_or(0xFF);
+        let bytes = wrap_loose_resource(
+            &payload,
+            tid,
+            &addon.target_path,
+            addon.virtual_size,
+            None,
+            None,
+        );
+        fs::write(&dst_path, bytes)?;
+        deployed_files.push(rel_out.to_string_lossy().replace('\\', "/"));
+        written_files.push(dst_path);
+    }
+
+    let mod_json_path = mod_root.join("mod.json");
+    let (_, _, mode, _) = manifest_metadata(manifest);
+    let mod_json = serde_json::json!({
+        "name": installed.name,
+        "version": installed.version,
+        "description": installed.description,
+        "author": manifest.meta.author,
+        "mode": mode,
+        "files": deployed_files,
+    });
+    fs::write(&mod_json_path, serde_json::to_vec_pretty(&mod_json)?)?;
+    written_files.push(mod_json_path);
+    Ok(())
+}
+
+fn rollback_files(
+    backups: &[(PathBuf, PathBuf, String)],
+    written_files: &[PathBuf],
+    target_dir: &Path,
+) {
+    let backed_up: BTreeSet<PathBuf> = backups.iter().map(|(orig, _, _)| orig.clone()).collect();
+    for (orig, bkp, expected_sha) in backups.iter().rev() {
+        if bkp.exists() && sha256_file(bkp).is_ok_and(|h| h == *expected_sha) {
+            let _ = fs::copy(bkp, orig);
+        }
+    }
+    for wf in written_files.iter().rev() {
+        if !backed_up.contains(wf) {
+            let _ = fs::remove_file(wf);
+        }
+    }
+    let mods_dir = target_dir.join("mods");
+    if mods_dir.is_dir() {
+        prune_empty_dirs(&mods_dir);
+    }
+}
+
+fn prune_empty_dirs(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                prune_empty_dirs(&path);
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 fn parse_entry_hash64(path: &str) -> u64 {
@@ -1134,7 +1918,9 @@ mod security_tests {
         let patch_trav = ModPatch {
             archive: None,
             path: "data/version.txt".into(),
+            display_path: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: None,
             file: Some("../secret.txt".into()),
             op: vec![],
@@ -1147,7 +1933,9 @@ mod security_tests {
         let patch_abs = ModPatch {
             archive: None,
             path: "data/version.txt".into(),
+            display_path: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: None,
             file: Some("/etc/hosts".into()),
             op: vec![],
@@ -1275,11 +2063,14 @@ mod security_tests {
                 description: "".into(),
                 author: "".into(),
                 target_archive: "common.rpf".into(),
+                mode: None,
             },
             patch: vec![ModPatch {
                 archive: None,
                 path: format!("0x{h_xml:016x}"),
+                display_path: None,
                 type_id: None,
+                virtual_size: None,
                 base_sha256: Some(orig_sha.clone()),
                 file: None,
                 op: vec![PatchOp::Xml {
@@ -1289,6 +2080,7 @@ mod security_tests {
                     expect: Some("1".into()),
                 }],
             }],
+            addon: Vec::new(),
         };
         m1.save(&m1_dir.join("mod.toml")).unwrap();
 
@@ -1301,11 +2093,14 @@ mod security_tests {
                 description: "".into(),
                 author: "".into(),
                 target_archive: "common.rpf".into(),
+                mode: None,
             },
             patch: vec![ModPatch {
                 archive: None,
                 path: format!("0x{h_xml:016x}"),
+                display_path: None,
                 type_id: Some(11),
+                virtual_size: None,
                 base_sha256: Some(orig_sha),
                 file: None,
                 op: vec![PatchOp::Xml {
@@ -1315,6 +2110,7 @@ mod security_tests {
                     expect: Some("2".into()),
                 }],
             }],
+            addon: Vec::new(),
         };
         m2.save(&m2_dir.join("mod.toml")).unwrap();
 
@@ -1375,12 +2171,15 @@ mod security_tests {
                 description: "".into(),
                 author: "".into(),
                 target_archive: "a.rpf".into(),
+                mode: None,
             },
             patch: vec![
                 ModPatch {
                     archive: Some("a.rpf".into()),
                     path: "ok.txt".into(),
+                    display_path: None,
                     type_id: Some(0xFF),
+                    virtual_size: None,
                     base_sha256: None,
                     file: None,
                     op: vec![PatchOp::Text {
@@ -1392,12 +2191,15 @@ mod security_tests {
                 ModPatch {
                     archive: Some("b.rpf".into()),
                     path: "missing.txt".into(),
+                    display_path: None,
                     type_id: Some(0xFF),
+                    virtual_size: None,
                     base_sha256: None,
                     file: None,
                     op: vec![],
                 },
             ],
+            addon: Vec::new(),
         };
         man.save(&m_dir.join("mod.toml")).unwrap();
         let mut mgr = ModManager::open(profile.path()).unwrap();
@@ -1504,11 +2306,14 @@ mod security_tests {
                 description: "Patches 2-level nested RPF".into(),
                 author: "".into(),
                 target_archive: "outer.rpf::mid.rpf::leaf.rpf".into(),
+                mode: None,
             },
             patch: vec![ModPatch {
                 archive: None,
                 path: "data/msg.txt".into(),
+                display_path: None,
                 type_id: Some(0xFF),
+                virtual_size: None,
                 base_sha256: Some(sha256_hex(&orig_msg)),
                 file: None,
                 op: vec![PatchOp::Text {
@@ -1517,6 +2322,7 @@ mod security_tests {
                     count: 1,
                 }],
             }],
+            addon: Vec::new(),
         };
         man.save(&m_dir.join("mod.toml")).unwrap();
 
@@ -1547,6 +2353,7 @@ mod security_tests {
                     reencrypt_ctr: false,
                     reencrypt_toc: false,
                     max_nested_depth: 8,
+                    deploy_mode: DeployTargetMode::Rpf9Rebuild,
                 },
             )
             .unwrap();
@@ -1596,5 +2403,334 @@ mod security_tests {
             leaf_arch2.read_entry(msg_e2, &NoKeyProvider).unwrap(),
             orig_msg
         );
+    }
+
+    fn make_resource_rpf(entry_stem: &str, type_id: u8, payload: &[u8], v_size: u32) -> Vec<u8> {
+        let h = name64(entry_stem);
+        let (stored, chunks) = encode_chunks(payload, 3, 0x1_0000).unwrap();
+        let mut stored_with_lead = vec![0u8; vicevi_rpf9::RESOURCE_LEAD_BYTES];
+        stored_with_lead.extend_from_slice(&stored);
+        let p_size = ((payload.len() as u32)
+            .saturating_sub(v_size)
+            .saturating_add(15))
+            & !15;
+        build_rpf9_bytes(
+            1,
+            0x7A00,
+            vec![WriteItem {
+                name64: h,
+                joaat: None,
+                type_id,
+                deflate_flag: 0,
+                is_resource: true,
+                virtual_word: Some(v_size | 1),
+                physical_word: Some(p_size),
+                decoded_size: payload.len() as u64,
+                stored_bytes: stored_with_lead,
+                chunk_format: Some(3),
+                chunks,
+            }],
+            &NoKeyProvider,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn virtual_size_preserved_on_resource_replace_and_rebuild() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        let orig = vec![0xAAu8; 0x200];
+        let repl = vec![0xBBu8; 0x400];
+        let rpf = make_resource_rpf("vehicles/vice_gt", 3, &orig, 0x100);
+        fs::write(game.path().join("vehicles.rpf"), &rpf).unwrap();
+
+        let mut ws = EditWorkspace::open(profile.path()).unwrap();
+        let ch = ws
+            .stage_replacement_with_virtual_size(
+                "vehicles.rpf",
+                "vehicles/vice_gt.zft",
+                name64("vehicles/vice_gt"),
+                3,
+                "model",
+                &orig,
+                &repl,
+                Some(0x300),
+            )
+            .unwrap();
+        assert_eq!(ch.virtual_size, Some(0x300));
+
+        let exp = profile.path().join("veh_mod");
+        ws.export_as_mod_package("VehReplace", "1.0.0", "test", &exp)
+            .unwrap();
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&exp).unwrap();
+        mgr.deploy(game.path(), out_dir.path(), &NoKeyProvider, false)
+            .unwrap();
+
+        let rebuilt =
+            Archive::open_file(&out_dir.path().join("vehicles.rpf"), &NoKeyProvider).unwrap();
+        let e = rebuilt
+            .find_entry_by_name64(name64("vehicles/vice_gt"))
+            .unwrap();
+        let vw = e.location.virtual_word.unwrap();
+        assert_eq!(vw & 0x7FFF_FFF0, 0x300);
+        assert_eq!(rebuilt.read_entry(e, &NoKeyProvider).unwrap(), repl);
+    }
+
+    #[test]
+    fn vise_loose_deploy_wraps_rsc8_and_rolls_back() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        let orig_zft = vec![0x11u8; 0x200];
+        let new_zft = vec![0x22u8; 0x300];
+        let addon_ztd = vec![0x33u8; 0x180];
+        let rpf = make_resource_rpf("vehicles/vice_gt", 3, &orig_zft, 0x100);
+        fs::write(game.path().join("vehicles.rpf"), &rpf).unwrap();
+
+        let mut ws = EditWorkspace::open(profile.path()).unwrap();
+        ws.stage_replacement_with_virtual_size(
+            "vehicles.rpf",
+            "vehicles/vice_gt.zft",
+            name64("vehicles/vice_gt"),
+            3,
+            "model",
+            &orig_zft,
+            &new_zft,
+            Some(0x200),
+        )
+        .unwrap();
+        let patch_pkg = profile.path().join("patch_pkg");
+        ws.export_as_mod_package("PatchCar", "1.0.0", "patch", &patch_pkg)
+            .unwrap();
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&patch_pkg).unwrap();
+        let addon_mod = mgr
+            .create_addon_mod(
+                "AddonPack",
+                "1.2.0",
+                "custom car",
+                Some("vehicles"),
+                &[
+                    (
+                        "custom_car.ztd".into(),
+                        addon_ztd.clone(),
+                        Some(5),
+                        Some(0x100),
+                    ),
+                    (
+                        "handling.meta".into(),
+                        b"<Handling/>".to_vec(),
+                        Some(0xFF),
+                        None,
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(addon_mod.mode.as_deref(), Some("addon"));
+        assert_eq!(addon_mod.addon_count, 2);
+
+        // Rpf9Rebuild refuses when add-ons are enabled.
+        let pf_rpf = mgr
+            .check_deploy_with_options(
+                game.path(),
+                &NoKeyProvider,
+                8,
+                DeployTargetMode::Rpf9Rebuild,
+            )
+            .unwrap();
+        assert!(!pf_rpf.ok);
+        assert_eq!(pf_rpf.addon_file_count, 2);
+
+        let pf_loose = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::ViseLoose)
+            .unwrap();
+        assert!(pf_loose.ok, "loose preflight failed: {:?}", pf_loose.errors);
+        assert!(pf_loose.loose_compatible);
+
+        let receipt = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    deploy_mode: DeployTargetMode::ViseLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.deploy_mode.as_deref(), Some("vise_loose"));
+
+        let zft_out = fs::read(out_dir.path().join("mods/stream/vice_gt.zft")).unwrap();
+        let hdr = LooseResourceHeader::parse(&zft_out).unwrap();
+        assert_eq!(hdr.virtual_size(), 0x200);
+        assert_eq!(&zft_out[16..], new_zft.as_slice());
+
+        let ztd_out = fs::read(out_dir.path().join("mods/stream/custom_car.ztd")).unwrap();
+        let ztd_hdr = LooseResourceHeader::parse(&ztd_out).unwrap();
+        assert_eq!(ztd_hdr.virtual_size(), 0x100);
+        assert_eq!(&ztd_out[16..], addon_ztd.as_slice());
+
+        assert_eq!(
+            fs::read(out_dir.path().join("mods/vehicles/handling.meta")).unwrap(),
+            b"<Handling/>"
+        );
+
+        assert!(mgr.rollback(&receipt.id).unwrap());
+        assert!(!out_dir.path().join("mods/stream/vice_gt.zft").exists());
+        assert!(!out_dir.path().join("mods/vehicles/handling.meta").exists());
+        assert!(!out_dir.path().join("mods").exists());
+    }
+
+    #[test]
+    fn openrage_loose_deploy_writes_mod_json_and_rolls_back() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        let orig = vec![0x44u8; 0x100];
+        fs::write(
+            game.path().join("vehicles.rpf"),
+            make_resource_rpf("vehicles/test_car", 3, &orig, 0x80),
+        )
+        .unwrap();
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.create_addon_mod(
+            "Vice BMW Pack",
+            "2.0.0",
+            "Native loose add-on",
+            Some("vehicles"),
+            &[("bmw_m4.zft".into(), orig.clone(), Some(3), Some(0x80))],
+        )
+        .unwrap();
+
+        let receipt = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    deploy_mode: DeployTargetMode::OpenRageLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.deploy_mode.as_deref(), Some("openrage_loose"));
+
+        let mod_json_bytes = fs::read(out_dir.path().join("mods/vice-bmw-pack/mod.json")).unwrap();
+        let mod_json: serde_json::Value = serde_json::from_slice(&mod_json_bytes).unwrap();
+        assert_eq!(mod_json["name"], "Vice BMW Pack");
+        assert_eq!(mod_json["mode"], "addon");
+
+        let loose_zft = fs::read(
+            out_dir
+                .path()
+                .join("mods/vice-bmw-pack/data/vehicles/bmw_m4.zft"),
+        )
+        .unwrap();
+        let hdr = LooseResourceHeader::parse(&loose_zft).unwrap();
+        assert_eq!(hdr.virtual_size(), 0x80);
+
+        assert!(mgr.rollback(&receipt.id).unwrap());
+        assert!(!out_dir.path().join("mods/vice-bmw-pack").exists());
+    }
+
+    #[test]
+    fn hybrid_deploy_rebuilds_patch_and_streams_addon_and_rolls_back() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+
+        let orig = vec![0x55u8; 0x100];
+        let repl = vec![0x66u8; 0x180];
+        let addon_zft = vec![0x77u8; 0x120];
+        let rpf_path = game.path().join("vehicles.rpf");
+        fs::write(
+            &rpf_path,
+            make_resource_rpf("vehicles/base_car", 3, &orig, 0x80),
+        )
+        .unwrap();
+
+        let mut ws = EditWorkspace::open(profile.path()).unwrap();
+        ws.stage_replacement_with_virtual_size(
+            "vehicles.rpf",
+            "vehicles/base_car.zft",
+            name64("vehicles/base_car"),
+            3,
+            "model",
+            &orig,
+            &repl,
+            Some(0xC0),
+        )
+        .unwrap();
+        let patch_pkg = profile.path().join("hyb_patch");
+        ws.export_as_mod_package("HybPatch", "1.0.0", "patch", &patch_pkg)
+            .unwrap();
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&patch_pkg).unwrap();
+        mgr.create_addon_mod(
+            "HybAddon",
+            "1.0.0",
+            "addon",
+            Some("vehicles"),
+            &[(
+                "addon_car.zft".into(),
+                addon_zft.clone(),
+                Some(3),
+                Some(0x90),
+            )],
+        )
+        .unwrap();
+
+        let pf = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::Hybrid)
+            .unwrap();
+        assert!(pf.ok, "hybrid preflight failed: {:?}", pf.errors);
+        assert_eq!(pf.addon_file_count, 1);
+
+        let receipt = mgr
+            .deploy_with_options(
+                game.path(),
+                game.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: true,
+                    deploy_mode: DeployTargetMode::Hybrid,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(receipt.deploy_mode.as_deref(), Some("hybrid"));
+
+        let patched_arch = Archive::open_file(&rpf_path, &NoKeyProvider).unwrap();
+        let pe = patched_arch
+            .find_entry_by_name64(name64("vehicles/base_car"))
+            .unwrap();
+        assert_eq!(pe.location.virtual_word.unwrap() & 0x7FFF_FFF0, 0xC0);
+        assert_eq!(patched_arch.read_entry(pe, &NoKeyProvider).unwrap(), repl);
+        drop(patched_arch);
+
+        let streamed = fs::read(game.path().join("mods/stream/addon_car.zft")).unwrap();
+        assert_eq!(
+            LooseResourceHeader::parse(&streamed)
+                .unwrap()
+                .virtual_size(),
+            0x90
+        );
+        assert_eq!(&streamed[16..], addon_zft.as_slice());
+
+        assert!(mgr.rollback(&receipt.id).unwrap());
+        assert!(!game.path().join("mods/stream/addon_car.zft").exists());
+        let restored = Archive::open_file(&rpf_path, &NoKeyProvider).unwrap();
+        let re = restored
+            .find_entry_by_name64(name64("vehicles/base_car"))
+            .unwrap();
+        assert_eq!(restored.read_entry(re, &NoKeyProvider).unwrap(), orig);
     }
 }

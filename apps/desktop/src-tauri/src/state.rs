@@ -2,14 +2,15 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use vicevi_assets::texture::{load_bcpack_tables, BcPackTables};
 use vicevi_crypto::{
-    default_cache_dir, load_cached_key_material, load_external_tables_and_keys,
-    save_cached_key_material, scan_pe64_key_material, KeyProvider, MemoryKeyProvider,
-    NoKeyProvider, PlatformProfile,
+    default_cache_dir, load_cached_key_material, load_external_tables_and_keys, read_pe64_rdata,
+    save_cached_key_material, scan_pe64_key_material, scan_table_sets, KeyProvider,
+    MemoryKeyProvider, NoKeyProvider, PlatformProfile,
 };
-use vicevi_index::{GameProfile, IndexHandle, ProfileStore};
+use vicevi_index::{discover_bcpack_tables, GameProfile, IndexHandle, ProfileStore};
 use vicevi_names::NameRegistry;
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +18,8 @@ pub struct KeySourceStatus {
     pub source: String,
     pub has_decrypt_support: bool,
     pub detail: String,
+    pub bcpack_loaded: bool,
+    pub bcpack_path: Option<String>,
 }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
@@ -33,12 +36,15 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+type BcpackCacheEntry = Option<(PathBuf, Arc<BcPackTables>)>;
+
 pub struct AppState {
     pub profiles: Mutex<ProfileStore>,
     pub index_handles: Mutex<HashMap<String, IndexHandle>>,
     pub harvest_handles: Mutex<HashMap<String, vicevi_index::HarvestHandle>>,
     pub key_cache: Mutex<HashMap<String, Arc<dyn KeyProvider>>>,
     pub names_cache: Mutex<HashMap<String, Arc<Mutex<NameRegistry>>>>,
+    pub bcpack_cache: Mutex<HashMap<String, BcpackCacheEntry>>,
 }
 
 impl AppState {
@@ -50,6 +56,7 @@ impl AppState {
             harvest_handles: Mutex::new(HashMap::new()),
             key_cache: Mutex::new(HashMap::new()),
             names_cache: Mutex::new(HashMap::new()),
+            bcpack_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -65,6 +72,31 @@ impl AppState {
         let pdir = store.profile_dir(&prof.id);
         let db_path = store.profile_db_path(&prof.id);
         Ok((prof, pdir, db_path))
+    }
+
+    pub fn bcpack_tables_for(&self, profile: &GameProfile) -> Option<(PathBuf, Arc<BcPackTables>)> {
+        if let Ok(cache) = self.bcpack_cache.lock() {
+            if let Some(entry) = cache.get(&profile.id) {
+                return entry.clone();
+            }
+        }
+        let found =
+            discover_bcpack_tables(&profile.game_dir, profile.bcpack_tables_path.as_deref())
+                .and_then(|path| {
+                    load_bcpack_tables(&path)
+                        .ok()
+                        .map(|tables| (path, Arc::new(tables)))
+                });
+        if let Ok(mut cache) = self.bcpack_cache.lock() {
+            cache.insert(profile.id.clone(), found.clone());
+        }
+        found
+    }
+
+    pub fn invalidate_bcpack_cache(&self, profile_id: &str) {
+        if let Ok(mut cache) = self.bcpack_cache.lock() {
+            cache.remove(profile_id);
+        }
     }
 
     pub fn keys_for(&self, profile: &GameProfile) -> Arc<dyn KeyProvider> {
@@ -92,8 +124,18 @@ impl AppState {
                     let exe_sha = sha256_file_hex(&p);
                     if let (Some(ref cdir), Some(ref sha)) = (&cache_dir, &exe_sha) {
                         if let Ok(Some(mat)) = load_cached_key_material(cdir, sha) {
-                            let prov =
-                                MemoryKeyProvider::from_discovered("cached-exe", mat).into_arc();
+                            let need_candidates = mat.encrypt_tables.is_none();
+                            let mut mem = MemoryKeyProvider::from_discovered("cached-exe", mat)
+                                .with_cache_persistence(cache_dir.clone(), Some(p.clone()));
+                            if need_candidates {
+                                if let Ok(rd) = read_pe64_rdata(&p) {
+                                    let cands = scan_table_sets(&rd);
+                                    if !cands.is_empty() {
+                                        mem = mem.with_candidates(cands);
+                                    }
+                                }
+                            }
+                            let prov = mem.into_arc();
                             if let Ok(mut cache) = self.key_cache.lock() {
                                 cache.insert(profile.id.clone(), Arc::clone(&prov));
                             }
@@ -102,10 +144,14 @@ impl AppState {
                     }
                     match scan_pe64_key_material(&p) {
                         Ok(mat) => {
-                            if let Some(ref cdir) = cache_dir {
-                                let _ = save_cached_key_material(cdir, &mat);
+                            if mat.decrypt_tables.is_some() {
+                                if let Some(ref cdir) = cache_dir {
+                                    let _ = save_cached_key_material(cdir, &mat);
+                                }
                             }
-                            MemoryKeyProvider::from_discovered("runtime-exe", mat).into_arc()
+                            MemoryKeyProvider::from_discovered("runtime-exe", mat)
+                                .with_cache_persistence(cache_dir.clone(), Some(p.clone()))
+                                .into_arc()
                         }
                         Err(_) => Arc::new(NoKeyProvider),
                     }
@@ -129,10 +175,13 @@ impl AppState {
             "runtime-exe" => "Scanned from executable".to_string(),
             _ => "No decryption keys available".to_string(),
         };
+        let bcpack = self.bcpack_tables_for(profile);
         KeySourceStatus {
             source,
             has_decrypt_support,
             detail,
+            bcpack_loaded: bcpack.is_some(),
+            bcpack_path: bcpack.map(|(p, _)| p.display().to_string()),
         }
     }
 

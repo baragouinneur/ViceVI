@@ -14,6 +14,7 @@ import {
   Layers,
   ListOrdered,
   Package,
+  PackagePlus,
   Plus,
   RefreshCw,
   Rocket,
@@ -28,6 +29,7 @@ import { useI18n } from "../i18n";
 import type {
   DeployPreflight,
   DeployReceipt,
+  DeployTargetMode,
   GameProfile,
   InstalledMod,
   ModPreset,
@@ -44,6 +46,9 @@ interface ModManagerViewProps {
   searchText: string;
   rightPaneOpen: boolean;
   installSignal?: number;
+  deployMode?: DeployTargetMode;
+  onDeployModeChange?: (mode: DeployTargetMode) => void;
+  onOpenNativeImport?: () => void;
   onToggleMod: (modId: string, enabled: boolean) => Promise<void>;
   onReorderMods: (orderedIds: string[]) => Promise<void>;
   onUninstallMod: (modId: string) => Promise<void>;
@@ -54,7 +59,8 @@ interface ModManagerViewProps {
     targetDir: string,
     confirmOriginalMutation: boolean,
     reencryptCtr?: boolean,
-    reencryptToc?: boolean
+    reencryptToc?: boolean,
+    deployMode?: DeployTargetMode
   ) => Promise<void>;
   onRollback: (receiptId: string) => Promise<void>;
   onOpenExplorer: () => void;
@@ -69,6 +75,9 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   searchText,
   rightPaneOpen,
   installSignal = 0,
+  deployMode = "rpf9_rebuild",
+  onDeployModeChange,
+  onOpenNativeImport,
   onToggleMod,
   onReorderMods,
   onUninstallMod,
@@ -280,16 +289,18 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
     }
   };
 
+  const isPureLoose = deployMode === "vise_loose" || deployMode === "openrage_loose";
+
   const handleDeployClick = async () => {
     const normTarget = targetDir.trim().replace(/[\\/]+$/, "").toLowerCase();
     const normGame = profile.game_dir.trim().replace(/[\\/]+$/, "").toLowerCase();
-    if (normTarget === normGame) {
+    if (normTarget === normGame && !isPureLoose) {
       setConfirmOriginal(true);
       return;
     }
     setBusy(true);
     try {
-      await onDeploy(targetDir.trim(), false, reencryptCtr, reencryptToc);
+      await onDeploy(targetDir.trim(), false, reencryptCtr, reencryptToc, deployMode);
     } finally {
       setBusy(false);
     }
@@ -570,6 +581,16 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
               )}
             </div>
             <div style={{ display: "flex", gap: 6 }}>
+              {onOpenNativeImport && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onOpenNativeImport}
+                >
+                  <PackagePlus size={12} />
+                  <span>{t("nativeImport.openBtn")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -610,6 +631,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                     const badge = getModBadge(mod);
                     const archives = getModArchives(mod);
                     const patchCount = mod.patch_count ?? 0;
+                    const addonCount = mod.addon_count ?? 0;
 
                     return (
                       <div
@@ -652,7 +674,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                         </div>
 
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                             <span
                               className="truncate"
                               style={{
@@ -666,9 +688,24 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                             <span className="mono" style={{ fontSize: 10.5, color: "var(--subtle)", flexShrink: 0 }}>
                               v{mod.version}
                             </span>
+                            {mod.mode === "addon" && (
+                              <span className="pill pill-accent pill-mono" style={{ fontSize: 10, padding: "0 5px" }}>
+                                {t("mods.modeAddonBadge")}
+                              </span>
+                            )}
+                            {mod.mode === "hybrid" && (
+                              <span className="pill pill-amber pill-mono" style={{ fontSize: 10, padding: "0 5px" }}>
+                                {t("mods.modeHybridBadge")}
+                              </span>
+                            )}
                             {patchCount > 0 && (
                               <span className="pill pill-neutral pill-mono" style={{ fontSize: 10, padding: "0 5px" }}>
                                 {patchCount} {t("mods.patches")}
+                              </span>
+                            )}
+                            {addonCount > 0 && (
+                              <span className="pill pill-green pill-mono" style={{ fontSize: 10, padding: "0 5px" }}>
+                                +{addonCount} {t("mods.addonFilesShort")}
                               </span>
                             )}
                           </div>
@@ -887,6 +924,40 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
             </div>
 
             <div className="pane-right-footer">
+              <div className="form-field" style={{ gap: 5 }}>
+                <span className="form-label">{t("mods.deployModeLabel")}</span>
+                <div className="deploy-mode-grid" role="radiogroup" aria-label={t("mods.deployModeLabel")}>
+                  {(
+                    [
+                      { id: "rpf9_rebuild", label: t("mods.deployModeRpf9") },
+                      { id: "vise_loose", label: t("mods.deployModeVise") },
+                      { id: "openrage_loose", label: t("mods.deployModeOpenRage") },
+                      { id: "hybrid", label: t("mods.deployModeHybrid") },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={deployMode === opt.id}
+                      className={`deploy-mode-btn ${deployMode === opt.id ? "active" : ""}`}
+                      onClick={() => onDeployModeChange?.(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--subtle)" }}>
+                  {deployMode === "vise_loose"
+                    ? "mods/stream/<file> (RSC8) + mods/<mount>/"
+                    : deployMode === "openrage_loose"
+                      ? "mods/<mod>/data/<device>/ + mod.json"
+                      : deployMode === "hybrid"
+                        ? "RPF9 rebuild ([[patch]]) + mods/stream/ ([[addon]])"
+                        : "RPF9 rebuild (in-place / full rebuild)"}
+                </span>
+              </div>
+
               <div className="form-field" style={{ gap: 4 }}>
                 <label className="form-label" htmlFor="deploy-target-dir">{t("mods.deployTarget")}</label>
                 <div style={{ display: "flex", gap: 6 }}>
@@ -912,10 +983,19 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                 </div>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11 }}>
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  fontSize: 11,
+                  opacity: isPureLoose ? 0.45 : 1,
+                }}
+              >
                 <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <input
                     type="checkbox"
+                    disabled={isPureLoose}
                     checked={reencryptCtr}
                     onChange={(e) => setReencryptCtr(e.target.checked)}
                   />
@@ -924,6 +1004,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                 <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <input
                     type="checkbox"
+                    disabled={isPureLoose}
                     checked={reencryptToc}
                     onChange={(e) => setReencryptToc(e.target.checked)}
                   />
@@ -942,10 +1023,17 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
               </button>
 
               <div className="receipt-card">
-                <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
-                  <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--text)" }}>
-                    {t("mods.lastReceipt")}
-                  </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--text)" }}>
+                      {t("mods.lastReceipt")}
+                    </span>
+                    {latestReceipt?.deploy_mode && (
+                      <span className="pill pill-neutral pill-mono" style={{ fontSize: 9.5, padding: "0 5px" }}>
+                        {latestReceipt.deploy_mode}
+                      </span>
+                    )}
+                  </div>
                   <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--subtle)" }} data-testid="latest-receipt-id">
                     {latestReceipt ? `#${latestReceipt.id}` : t("mods.noSnapshot")}
                   </span>
@@ -1081,7 +1169,7 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                   setConfirmOriginal(false);
                   setBusy(true);
                   try {
-                    await onDeploy(targetDir.trim(), true, reencryptCtr, reencryptToc);
+                    await onDeploy(targetDir.trim(), true, reencryptCtr, reencryptToc, deployMode);
                   } finally {
                     setBusy(false);
                   }

@@ -10,10 +10,10 @@ pub mod workspace;
 
 pub use diff_gen::generate_structural_ops;
 pub use manager::{
-    ConflictReport, DeployArchivePlan, DeployOptions, DeployPreflight, DeployReceipt, InstalledMod,
-    ModManager,
+    ConflictReport, DeployArchivePlan, DeployOptions, DeployPreflight, DeployReceipt,
+    DeployTargetMode, InstalledMod, ModManager,
 };
-pub use manifest::{ModManifest, ModMeta, ModPatch, PatchOp};
+pub use manifest::{ModAddonFile, ModManifest, ModMeta, ModPatch, PatchOp};
 pub use patch::{apply_op, apply_patch, parse_archive_chain, sha256_hex};
 pub use presets::{ApplyPresetResult, ModPreset, ModPresetEntry, PresetStore};
 pub use workspace::{ChangeSetState, EditWorkspace, ExportModStats, StagedChange};

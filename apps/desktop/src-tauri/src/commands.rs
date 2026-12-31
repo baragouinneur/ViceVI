@@ -7,13 +7,16 @@ use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::{rbf0_to_xml, xml_to_rbf0};
-use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
+use vicevi_assets::model::{
+    build_vehicle_studio_glb, decode_drawable_or_dict, decode_fragment, DecodedDrawable,
+    StudioBuildParams, StudioRimInfo, TextureCatalog, VehicleExportOptions, VehicleStudioPayload,
+};
 use vicevi_assets::raw::inspect_raw;
 use vicevi_assets::research::{inspect_research, ResearchReport};
 use vicevi_assets::texture::codec::{
     decode_png_rgba, dxgi_format_name, encode_png_rgba, resize_rgba_bilinear,
 };
-use vicevi_assets::texture::ttpf::{TtpfStore, TtpfTextureReplacement};
+use vicevi_assets::texture::ttpf::{BcPackTables, TtpfStore, TtpfTextureReplacement};
 use vicevi_assets::texture::ztd::ZtdDictionary;
 use vicevi_assets::{
     base64_encode, classify_asset, AssetKind, AssetPreview, PreviewPayload, SpecCoverage,
@@ -29,12 +32,12 @@ use vicevi_index::{
 };
 use vicevi_mods::{
     apply_patch, parse_archive_chain, sha256_hex, ApplyPresetResult, ChangeSetState, DeployOptions,
-    DeployPreflight, DeployReceipt, EditWorkspace, InstalledMod, ModManager, ModManifest, ModMeta,
-    ModPatch, ModPreset, PatchOp, PresetStore, StagedChange,
+    DeployPreflight, DeployReceipt, DeployTargetMode, EditWorkspace, InstalledMod, ModManager,
+    ModManifest, ModMeta, ModPatch, ModPreset, PatchOp, PresetStore, StagedChange,
 };
 use vicevi_rpf9::{
-    check_edits, name64, verify_archive, Archive, RawColumnSample, SectionBChunkSummary,
-    VerifyReport,
+    check_edits, name64, verify_archive, Archive, LooseResourceHeader, RawColumnSample,
+    SectionBChunkSummary, VerifyReport,
 };
 
 const DEV_SANDBOX_PROFILE_NAME: &str = "Dev Sandbox (RPF9)";
@@ -43,7 +46,7 @@ const MAX_INDEX_NESTED_DEPTH: usize = 16;
 const MAX_LIST_ENTRIES_LIMIT: usize = 5_000;
 const MAX_STAGED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXTURE_REPLACE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -97,11 +100,14 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             description: "Reduces synthetic demo vehicle mass (1450 -> 1180) via structural XML patch".into(),
             author: "ViceVI Dev Sandbox".into(),
             target_archive: "common.rpf".into(),
+            mode: Some("replace".into()),
         },
         patch: vec![ModPatch {
             path: "data/handling.meta".into(),
+            display_path: None,
             archive: None,
             type_id: None,
+            virtual_size: None,
             base_sha256: None,
             file: None,
             op: vec![PatchOp::Xml {
@@ -111,6 +117,7 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
                 expect: Some("1450.000000".into()),
             }],
         }],
+        addon: Vec::new(),
     }
     .save(&mod1_dir.join("mod.toml"))
     .map_err(|e| e.to_string())?;
@@ -123,12 +130,15 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             description: "Boosts top speed (auto-merges with Mass Tune on handling.meta) and updates GXT welcome text".into(),
             author: "ViceVI Dev Sandbox".into(),
             target_archive: "common.rpf".into(),
+            mode: Some("replace".into()),
         },
         patch: vec![
             ModPatch {
                 path: "data/handling.meta".into(),
+                display_path: None,
                 archive: Some("common.rpf".into()),
                 type_id: None,
+                virtual_size: None,
                 base_sha256: None,
                 file: None,
                 op: vec![PatchOp::Xml {
@@ -140,8 +150,10 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
             },
             ModPatch {
                 path: "lang/american_demo".into(),
+                display_path: None,
                 archive: Some("data.rpf".into()),
                 type_id: Some(111),
+                virtual_size: None,
                 base_sha256: None,
                 file: None,
                 op: vec![PatchOp::Gxt {
@@ -151,6 +163,7 @@ fn seed_dev_sandbox_mods(profile_dir: &std::path::Path) -> Result<(), String> {
                 }],
             },
         ],
+        addon: Vec::new(),
     }
     .save(&mod2_dir.join("mod.toml"))
     .map_err(|e| e.to_string())?;
@@ -518,12 +531,12 @@ fn ttpf_staged_key(archive_rel_path: &str) -> (u64, u8) {
     (name64(archive_rel_path), 0xFF)
 }
 
-fn load_staged_payload(
+pub(crate) fn load_staged_payload_with_meta(
     pdir: &std::path::Path,
     archive_virtual_path: &str,
     entry_name64: u64,
     type_id: u8,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<u32>)> {
     let ws = EditWorkspace::open(pdir).ok()?;
     let id = format!("0x{entry_name64:016x}_t{type_id}");
     let ch = ws
@@ -531,7 +544,17 @@ fn load_staged_payload(
         .changes
         .iter()
         .find(|c| c.archive_rel_path == archive_virtual_path && c.id == id)?;
-    std::fs::read(&ch.staged_file).ok()
+    let bytes = std::fs::read(&ch.staged_file).ok()?;
+    Some((bytes, ch.virtual_size))
+}
+
+fn load_staged_payload(
+    pdir: &std::path::Path,
+    archive_virtual_path: &str,
+    entry_name64: u64,
+    type_id: u8,
+) -> Option<Vec<u8>> {
+    load_staged_payload_with_meta(pdir, archive_virtual_path, entry_name64, type_id).map(|(b, _)| b)
 }
 
 fn load_staged_ttpf_payload(pdir: &std::path::Path, archive_virtual_path: &str) -> Option<Vec<u8>> {
@@ -572,10 +595,12 @@ pub fn preview_entry(
     bypass_staged: Option<bool>,
     texture_offset: Option<usize>,
     texture_limit: Option<usize>,
+    lod_index: Option<u8>,
 ) -> Result<AssetPreview, String> {
     let bypass_staged = bypass_staged.unwrap_or(false);
     let tex_offset = texture_offset.unwrap_or(0);
     let tex_limit = texture_limit.unwrap_or(64).clamp(1, 256);
+    let requested_lod = lod_index.unwrap_or(0);
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let names = state.names_for(&prof, &pdir.join("names.json"));
@@ -604,21 +629,28 @@ pub fn preview_entry(
             let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
             TtpfStore::open(&contained).map_err(|e| e.to_string())?
         };
+        let bcpack = state.bcpack_tables_for(&prof);
+        let bcpack_ref = bcpack.as_ref().map(|(_, t)| t.as_ref());
+        let has_bcpack = store.has_bcpack_chunks();
+        let bcpack_missing = has_bcpack && bcpack_ref.is_none();
         let texs = store.textures().map_err(|e| e.to_string())?;
         let total_textures = texs.len();
         let clamped_offset = tex_offset.min(total_textures);
-        let editable_ttpf =
-            !store.has_bcpack_chunks() && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
+        let editable_ttpf = !has_bcpack && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
         let items: Vec<TexturePreviewItem> = texs
             .iter()
             .skip(clamped_offset)
             .take(tex_limit)
             .map(|t| {
-                let png_b64 = store
-                    .decode_texture_rgba(t, None)
-                    .and_then(|rgba| encode_png_rgba(&rgba, t.width, t.height))
-                    .ok()
-                    .map(|p| base64_encode(&p));
+                let (png_b64, note) = match store.decode_texture_rgba(t, bcpack_ref) {
+                    Ok(rgba) => (
+                        encode_png_rgba(&rgba, t.width, t.height)
+                            .ok()
+                            .map(|p| base64_encode(&p)),
+                        None,
+                    ),
+                    Err(e) => (None, Some(e.to_string())),
+                };
                 TexturePreviewItem {
                     name: format!("0x{:016x}", t.hash),
                     hash_hex: format!("0x{:016x}", t.hash),
@@ -629,7 +661,7 @@ pub fn preview_entry(
                     format_name: dxgi_format_name(t.dxgi).into(),
                     tile_mode: t.tile_mode,
                     png_base64: png_b64,
-                    note: None,
+                    note,
                 }
             })
             .collect();
@@ -645,6 +677,7 @@ pub fn preview_entry(
                 textures: items,
                 total_textures,
                 offset: clamped_offset,
+                bcpack_missing,
             },
         });
     }
@@ -665,31 +698,44 @@ pub fn preview_entry(
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
 
-    let data = if !bypass_staged {
-        if let Some(staged) =
-            load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-        {
-            staged
+    let (data, staged_v_sz) = if !bypass_staged {
+        if let Some((staged, sv)) = load_staged_payload_with_meta(
+            &pdir,
+            &archive_virtual_path,
+            hash64,
+            entry.location.type_id,
+        ) {
+            (staged, sv)
         } else {
-            archive
-                .read_entry(entry, keys.as_ref())
-                .map_err(|e| e.to_string())?
+            (
+                archive
+                    .read_entry(entry, keys.as_ref())
+                    .map_err(|e| e.to_string())?,
+                None,
+            )
         }
     } else {
-        archive
-            .read_entry(entry, keys.as_ref())
-            .map_err(|e| e.to_string())?
+        (
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?,
+            None,
+        )
     };
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, coverage) = classify_asset(entry.location.type_id, ext, Some(&data));
 
     match kind {
         AssetKind::TextureDict => {
-            let v_sz = entry
-                .location
-                .virtual_word
-                .map(|w| (w & 0x7FFF_FFF0) as usize)
-                .unwrap_or(0);
+            let v_sz = staged_v_sz
+                .map(|v| (v & 0x7FFF_FFF0) as usize)
+                .unwrap_or_else(|| {
+                    entry
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0)
+                });
             match ZtdDictionary::parse(&data, v_sz) {
                 Ok(dict) => {
                     let total_textures = dict.textures.len();
@@ -732,6 +778,7 @@ pub fn preview_entry(
                             textures: items,
                             total_textures,
                             offset: clamped_offset,
+                            bcpack_missing: false,
                         },
                     })
                 }
@@ -743,36 +790,69 @@ pub fn preview_entry(
                 )),
             }
         }
-        AssetKind::Drawable | AssetKind::DrawableDict => {
-            let v_sz = entry
-                .location
-                .virtual_word
-                .map(|w| (w & 0x7FFF_FFF0) as usize)
-                .unwrap_or(0);
-            match decode_drawable_or_dict(&data, v_sz, kind == AssetKind::DrawableDict)
-                .and_then(|m| encode_glb(&m))
-            {
-                Ok((glb, summary)) => Ok(AssetPreview {
-                    kind,
-                    coverage: SpecCoverage::Partial,
-                    editable: false,
-                    summary: format!(
-                        "{} drawable(s), {} verts, {} tris",
-                        summary.drawable_count, summary.vertex_count, summary.triangle_count
-                    ),
-                    warnings: Some(vec![
-                        "3D drawables are read-only (preview + glTF export) in v1.".into(),
-                    ]),
-                    payload: PreviewPayload::Model {
-                        summary,
-                        glb_base64: base64_encode(&glb),
-                    },
-                }),
+        AssetKind::Drawable | AssetKind::DrawableDict | AssetKind::Fragment => {
+            let v_sz = staged_v_sz
+                .map(|v| (v & 0x7FFF_FFF0) as usize)
+                .unwrap_or_else(|| {
+                    entry
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0)
+                });
+            let bcpack_arc = state.bcpack_tables_for(&prof).map(|(_, t)| t);
+            let db_path = pdir.join("index.sqlite");
+            match build_vehicle_studio_for_entry(
+                &archive,
+                &archive_virtual_path,
+                &prof.game_dir,
+                &db_path,
+                entry,
+                &data,
+                v_sz,
+                kind,
+                requested_lod,
+                false,
+                None,
+                None,
+                keys.as_ref(),
+                &names,
+                &plat,
+                bcpack_arc.as_deref(),
+            ) {
+                Ok((_glb, studio)) => {
+                    let mut warnings = Vec::new();
+                    warnings.push("3D models & vehicles are export-only (.glb) in v0.5.0.".into());
+                    if studio.bcpack_missing {
+                        warnings.push(
+                            "Some .ttpf textures need bcpack-tables.bin and fell back to gray."
+                                .into(),
+                        );
+                    }
+                    let summary = studio.summary.clone();
+                    Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Partial,
+                        editable: false,
+                        summary: format!(
+                            "{} drawable(s), {} verts, {} tris, {} bone(s)",
+                            summary.drawable_count,
+                            summary.vertex_count,
+                            summary.triangle_count,
+                            summary.bone_count
+                        ),
+                        warnings: Some(warnings),
+                        payload: PreviewPayload::Model {
+                            summary,
+                            glb_base64: studio.glb_base64,
+                        },
+                    })
+                }
                 Err(e) => Ok(raw_fallback(
                     &data,
                     entry.location.decoded_size,
                     hex_offset,
-                    e.to_string(),
+                    e,
                 )),
             }
         }
@@ -959,7 +1039,7 @@ fn ensure_within_dir(
     Ok(cand_canon)
 }
 
-fn open_nested_chain(
+pub(crate) fn open_nested_chain(
     game_dir: &std::path::Path,
     virtual_path: &str,
     keys: &dyn vicevi_crypto::KeyProvider,
@@ -1083,7 +1163,7 @@ pub struct StageReplaceResult {
     pub warning: Option<String>,
 }
 
-fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     if !meta.is_file() {
@@ -1100,7 +1180,7 @@ fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, 
     std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
 }
 
-fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
+pub(crate) fn ensure_edit_mode_enabled(ws: &mut EditWorkspace) -> Result<bool, String> {
     if !ws.state.edit_mode_enabled {
         ws.set_edit_mode(true).map_err(|e| e.to_string())?;
         return Ok(true);
@@ -1493,17 +1573,23 @@ pub fn stage_raw_replace(
         .read_entry(entry, keys.as_ref())
         .map_err(|e| e.to_string())?;
 
+    let (payload, virtual_size) = if let Ok(hdr) = LooseResourceHeader::parse(&new_bytes) {
+        (&new_bytes[16..], Some(hdr.virtual_size()))
+    } else {
+        (new_bytes.as_slice(), None)
+    };
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
     let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
     let change = ws
-        .stage_replacement(
+        .stage_replacement_with_virtual_size(
             &archive_rel_path,
             &entry_path,
             h64,
             entry.location.type_id,
             "raw",
             &orig,
-            &new_bytes,
+            payload,
+            virtual_size,
         )
         .map_err(|e| e.to_string())?;
     Ok(StageReplaceResult {
@@ -1564,12 +1650,18 @@ pub fn set_mod_enabled(
 pub fn check_deploy(
     state: State<'_, AppState>,
     profile_id: String,
+    deploy_mode: Option<DeployTargetMode>,
 ) -> Result<DeployPreflight, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let mgr = ModManager::open(&pdir).map_err(|e| e.to_string())?;
-    mgr.check_deploy_with_depth(&prof.game_dir, keys.as_ref(), prof.max_nested_depth)
-        .map_err(|e| e.to_string())
+    mgr.check_deploy_with_options(
+        &prof.game_dir,
+        keys.as_ref(),
+        prof.max_nested_depth,
+        deploy_mode.unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1580,6 +1672,7 @@ pub fn deploy_mods(
     confirm_original_mutation: bool,
     reencrypt_ctr: Option<bool>,
     reencrypt_toc: Option<bool>,
+    deploy_mode: Option<DeployTargetMode>,
 ) -> Result<DeployReceipt, String> {
     let (prof, pdir, _) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
@@ -1593,6 +1686,7 @@ pub fn deploy_mods(
             reencrypt_ctr: reencrypt_ctr.unwrap_or(false),
             reencrypt_toc: reencrypt_toc.unwrap_or(false),
             max_nested_depth: prof.max_nested_depth,
+            deploy_mode: deploy_mode.unwrap_or_default(),
         },
     )
     .map_err(|e| e.to_string())
@@ -1990,8 +2084,9 @@ pub fn export_texture_dds(
         let tex = texs
             .get(texture_index)
             .ok_or_else(|| "texture index out of range".to_string())?;
+        let bcpack = state.bcpack_tables_for(&prof);
         let dds = store
-            .export_texture_dds(tex, None)
+            .export_texture_dds(tex, bcpack.as_ref().map(|(_, t)| t.as_ref()))
             .map_err(|e| e.to_string())?;
         return Ok(ExportedBinary {
             filename: format!("0x{:016x}.dds", tex.hash),
@@ -3803,6 +3898,7 @@ pub fn update_profile_settings(
     profile_id: String,
     external_tables_path: Option<Option<String>>,
     external_keys_path: Option<Option<String>>,
+    bcpack_tables_path: Option<Option<String>>,
     max_nested_depth: Option<usize>,
 ) -> Result<vicevi_index::GameProfile, String> {
     let normalize_path =
@@ -3827,16 +3923,81 @@ pub fn update_profile_settings(
 
     let norm_tables = normalize_path(external_tables_path, "tables.bin")?;
     let norm_keys = normalize_path(external_keys_path, "keys.bin")?;
+    let norm_bcpack = normalize_path(bcpack_tables_path, "bcpack-tables.bin")?;
+    if let Some(Some(ref bp)) = norm_bcpack {
+        vicevi_assets::texture::load_bcpack_tables(bp)
+            .map_err(|e| format!("Invalid bcpack-tables.bin: {e}"))?;
+    }
     let clamped_depth = max_nested_depth.map(|d| d.clamp(1, MAX_INDEX_NESTED_DEPTH));
 
     let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
     let updated = store
-        .update_profile_settings(&profile_id, norm_tables, norm_keys, clamped_depth)
+        .update_profile_settings(
+            &profile_id,
+            norm_tables,
+            norm_keys,
+            norm_bcpack,
+            clamped_depth,
+        )
         .map_err(|e| e.to_string())?;
     if let Ok(mut kc) = state.key_cache.lock() {
         kc.remove(&updated.id);
     }
+    state.invalidate_bcpack_cache(&updated.id);
     Ok(updated)
+}
+
+#[tauri::command]
+pub fn set_bcpack_tables_path(
+    state: State<'_, AppState>,
+    profile_id: String,
+    path: Option<String>,
+) -> Result<KeySourceStatus, String> {
+    let normalized = match path {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let p = PathBuf::from(trimmed);
+                if !p.is_file() {
+                    return Err(format!("bcpack-tables.bin file not found: {}", p.display()));
+                }
+                vicevi_assets::texture::load_bcpack_tables(&p)
+                    .map_err(|e| format!("Invalid bcpack-tables.bin: {e}"))?;
+                Some(p)
+            }
+        }
+    };
+    let updated = {
+        let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
+        store
+            .update_profile_settings(&profile_id, None, None, Some(normalized), None)
+            .map_err(|e| e.to_string())?
+    };
+    state.invalidate_bcpack_cache(&updated.id);
+    Ok(state.key_source_status(&updated))
+}
+
+#[tauri::command]
+pub async fn diagnose_retail_install(
+    state: State<'_, AppState>,
+    profile_id: String,
+    max_archives: Option<usize>,
+) -> Result<vicevi_index::RetailDiagnosticReport, String> {
+    let (prof, _, _) = state.profile(&profile_id)?;
+    let limit = max_archives.unwrap_or(200).clamp(1, 2000);
+    tokio::task::spawn_blocking(move || {
+        vicevi_index::run_retail_diagnostic(
+            &prof.game_dir,
+            prof.exe_path.as_deref(),
+            prof.bcpack_tables_path.as_deref(),
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| format!("diagnostic task failed: {e}"))
 }
 
 #[tauri::command]
@@ -4891,7 +5052,9 @@ not_a_hash  ViceVI_bad.exe
         let patch = ModPatch {
             archive: Some("common.rpf".into()),
             path: "data/version.txt".into(),
+            display_path: None,
             type_id: Some(entry.location.type_id),
+            virtual_size: None,
             base_sha256: Some(sha256_hex(&orig)),
             file: None,
             op: vec![PatchOp::Text {
@@ -4903,5 +5066,717 @@ not_a_hash  ViceVI_bad.exe
         let preview = preview_mod_patch_helper(&archive, &patch, None, &keys).unwrap();
         assert!(preview.ok, "preview failed: {:?}", preview.error);
         assert!(preview.after_text.contains("VICEVI_TEST"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jalon 2 — Vehicle Studio / 3D Assembly Helpers & Tauri IPC Commands
+// ---------------------------------------------------------------------------
+
+const MAX_COMPANION_ZTDS: usize = 12;
+const MAX_COMPANION_ZTD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STUDIO_RIMS: usize = 24;
+
+pub(crate) fn discover_ttpf_paths(game_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![game_dir.join("data").join("ttdb")];
+    if let Ok(rd) = std::fs::read_dir(game_dir.join("pack")) {
+        for entry in rd.flatten() {
+            let p = entry.path().join("data").join("ttdb");
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    for dir in dirs {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ttpf"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn split_folder_and_base_stem(display_name: &str) -> (String, String, bool) {
+    let norm = display_name.replace('\\', "/");
+    let (folder, file) = match norm.rsplit_once('/') {
+        Some((f, name)) => (f.to_ascii_lowercase(), name),
+        None => (String::new(), norm.as_str()),
+    };
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let stem_lower = stem.to_ascii_lowercase();
+    let is_hi = stem_lower.ends_with("_hi") || stem_lower.ends_with("+hi");
+    let base = stem_lower
+        .strip_suffix("_hi")
+        .or_else(|| stem_lower.strip_suffix("+hi"))
+        .or_else(|| stem_lower.strip_suffix("_mid"))
+        .unwrap_or(&stem_lower)
+        .to_string();
+    (folder, base, is_hi)
+}
+
+fn collect_vehicle_texture_catalog(
+    archive: &Archive,
+    game_dir: &std::path::Path,
+    entry_display_name: &str,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    plat: &PlatformProfile,
+) -> TextureCatalog {
+    let mut catalog = TextureCatalog::default();
+    let (folder, base_stem, _) = split_folder_and_base_stem(entry_display_name);
+    let mut companions_loaded = 0usize;
+
+    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+    let mut candidates: Vec<(&vicevi_rpf9::Entry, String, u8)> = Vec::new();
+    for e in archive.entries() {
+        if e.location.type_id != 5 {
+            continue;
+        }
+        let disp = guard
+            .resolve(e.name64, e.joaat, e.location.type_id, plat)
+            .display_name;
+        let (efolder, ebase, ehi) = split_folder_and_base_stem(&disp);
+        let priority = if ebase == base_stem && !ehi {
+            0
+        } else if ebase == base_stem && ehi {
+            1
+        } else if ebase == "vehshare" || ebase == "vehicles_shared" {
+            2
+        } else if !folder.is_empty() && efolder == folder {
+            3
+        } else {
+            continue;
+        };
+        if e.location.decoded_size <= MAX_COMPANION_ZTD_BYTES {
+            candidates.push((e, disp, priority));
+        }
+    }
+    drop(guard);
+
+    candidates.sort_by_key(|(_, name, p)| (*p, name.clone()));
+    for (e, disp, _) in candidates {
+        if companions_loaded >= MAX_COMPANION_ZTDS {
+            break;
+        }
+        let v_sz = e
+            .location
+            .virtual_word
+            .map(|w| (w & 0x7FFF_FFF0) as usize)
+            .unwrap_or(0);
+        if v_sz < 0x40 {
+            continue;
+        }
+        if let Ok(raw) = archive.read_entry(e, keys) {
+            if let Ok(dict) = ZtdDictionary::parse(&raw, v_sz) {
+                catalog.add_companion_ztd(disp, dict, raw);
+                companions_loaded += 1;
+            }
+        }
+    }
+
+    catalog.add_ttpf_paths(discover_ttpf_paths(game_dir));
+    catalog
+}
+
+fn find_hi_variant_entry<'a>(
+    archive: &'a Archive,
+    entry: &'a vicevi_rpf9::Entry,
+    display_name: &str,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    plat: &PlatformProfile,
+) -> (bool, Option<&'a vicevi_rpf9::Entry>) {
+    let (folder, base, viewing_hi) = split_folder_and_base_stem(display_name);
+    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sibling: Option<&'a vicevi_rpf9::Entry> = None;
+    for e in archive.entries() {
+        if e.location.type_id != entry.location.type_id || e.name64 == entry.name64 {
+            continue;
+        }
+        let disp = guard
+            .resolve(e.name64, e.joaat, e.location.type_id, plat)
+            .display_name;
+        let (efolder, ebase, ehi) = split_folder_and_base_stem(&disp);
+        if efolder == folder && ebase == base && ehi != viewing_hi {
+            sibling = Some(e);
+            break;
+        }
+    }
+    let has_hi = viewing_hi || sibling.is_some();
+    (has_hi, sibling)
+}
+
+fn list_available_rims(
+    archive: &Archive,
+    archive_virtual_path: &str,
+    db_path: &std::path::Path,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    plat: &PlatformProfile,
+) -> Vec<StudioRimInfo> {
+    let mut rims = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    {
+        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+        for e in archive.entries() {
+            if !matches!(e.location.type_id, 2 | 4) {
+                continue;
+            }
+            let disp = guard
+                .resolve(e.name64, e.joaat, e.location.type_id, plat)
+                .display_name;
+            let lower = disp.to_ascii_lowercase();
+            if !(lower.contains("wheel") || lower.contains("rim")) {
+                continue;
+            }
+            let hhex = format!("0x{:016x}", e.name64);
+            let key = (
+                archive_virtual_path.to_string(),
+                hhex.clone(),
+                e.location.type_id,
+            );
+            if seen.insert(key) {
+                let short = disp
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&disp)
+                    .rsplit_once('.')
+                    .map_or(disp.as_str(), |(s, _)| s)
+                    .to_string();
+                rims.push(StudioRimInfo {
+                    id: short.clone(),
+                    name: short,
+                    archive_path: archive_virtual_path.to_string(),
+                    entry_name64_hex: hhex,
+                    type_id: e.location.type_id,
+                });
+            }
+            if rims.len() >= MAX_STUDIO_RIMS {
+                return rims;
+            }
+        }
+    }
+
+    if db_path.exists() {
+        if let Ok(db) = IndexDb::open(db_path) {
+            for kw in ["wheel", "rim"] {
+                if rims.len() >= MAX_STUDIO_RIMS {
+                    break;
+                }
+                if let Ok(page) = run_search(
+                    &db,
+                    &SearchQuery {
+                        text: kw.into(),
+                        limit: MAX_STUDIO_RIMS,
+                        ..Default::default()
+                    },
+                ) {
+                    for item in page.items {
+                        if !matches!(item.type_id, 2 | 4) {
+                            continue;
+                        }
+                        let tid = u8::try_from(item.type_id).unwrap_or(2);
+                        let key = (item.archive_path.clone(), item.name64_hex.clone(), tid);
+                        if seen.insert(key) {
+                            let short = item
+                                .display_name
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&item.display_name)
+                                .rsplit_once('.')
+                                .map_or(item.display_name.as_str(), |(s, _)| s)
+                                .to_string();
+                            rims.push(StudioRimInfo {
+                                id: short.clone(),
+                                name: short,
+                                archive_path: item.archive_path,
+                                entry_name64_hex: item.name64_hex,
+                                type_id: tid,
+                            });
+                        }
+                        if rims.len() >= MAX_STUDIO_RIMS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rims
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_vehicle_studio_for_entry(
+    archive: &Archive,
+    archive_virtual_path: &str,
+    game_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    entry: &vicevi_rpf9::Entry,
+    data: &[u8],
+    v_sz: usize,
+    kind: AssetKind,
+    lod_index: u8,
+    use_hi_variant: bool,
+    rim_override_ref: Option<(&str, &str, u8)>,
+    export_options: Option<&VehicleExportOptions>,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    plat: &PlatformProfile,
+    bcpack_tables: Option<&BcPackTables>,
+) -> Result<(Vec<u8>, VehicleStudioPayload), String> {
+    let base_display = {
+        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .resolve(entry.name64, entry.joaat, entry.location.type_id, plat)
+            .display_name
+    };
+    let (_, _, initially_hi) = split_folder_and_base_stem(&base_display);
+    let (has_hi_variant, sibling_opt) =
+        find_hi_variant_entry(archive, entry, &base_display, names, plat);
+
+    let (active_display, owned_data, active_v_sz, using_hi_variant) =
+        if use_hi_variant && !initially_hi {
+            if let Some(hi_entry) = sibling_opt {
+                let hi_raw = archive
+                    .read_entry(hi_entry, keys)
+                    .map_err(|e| format!("failed to read _hi variant: {e}"))?;
+                let hi_v = hi_entry
+                    .location
+                    .virtual_word
+                    .map(|w| (w & 0x7FFF_FFF0) as usize)
+                    .unwrap_or(0);
+                let hi_disp = {
+                    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .resolve(
+                            hi_entry.name64,
+                            hi_entry.joaat,
+                            hi_entry.location.type_id,
+                            plat,
+                        )
+                        .display_name
+                };
+                (hi_disp, Some(hi_raw), hi_v, true)
+            } else {
+                (base_display.clone(), None, v_sz, initially_hi)
+            }
+        } else if !use_hi_variant && initially_hi {
+            if let Some(base_entry) = sibling_opt {
+                let b_raw = archive
+                    .read_entry(base_entry, keys)
+                    .map_err(|e| format!("failed to read base variant: {e}"))?;
+                let b_v = base_entry
+                    .location
+                    .virtual_word
+                    .map(|w| (w & 0x7FFF_FFF0) as usize)
+                    .unwrap_or(0);
+                let b_disp = {
+                    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .resolve(
+                            base_entry.name64,
+                            base_entry.joaat,
+                            base_entry.location.type_id,
+                            plat,
+                        )
+                        .display_name
+                };
+                (b_disp, Some(b_raw), b_v, false)
+            } else {
+                (base_display.clone(), None, v_sz, initially_hi)
+            }
+        } else {
+            (base_display.clone(), None, v_sz, initially_hi)
+        };
+
+    let active_bytes = owned_data.as_deref().unwrap_or(data);
+
+    let drawables: Vec<DecodedDrawable> = match kind {
+        AssetKind::Fragment => decode_fragment(active_bytes, active_v_sz)
+            .map(|f| f.drawables)
+            .map_err(|e| e.to_string())?,
+        AssetKind::Drawable => decode_drawable_or_dict(active_bytes, active_v_sz, false)
+            .map(|m| m.drawables)
+            .map_err(|e| e.to_string())?,
+        AssetKind::DrawableDict => decode_drawable_or_dict(active_bytes, active_v_sz, true)
+            .map(|m| m.drawables)
+            .map_err(|e| e.to_string())?,
+        _ => return Err("entry is not a supported 3D model or fragment".into()),
+    };
+
+    let mut catalog =
+        collect_vehicle_texture_catalog(archive, game_dir, &active_display, keys, names, plat);
+    for d in &drawables {
+        catalog.add_embedded(&d.embedded_textures);
+    }
+
+    let available_rims = list_available_rims(archive, archive_virtual_path, db_path, names, plat);
+
+    let mut loaded_rim: Option<(StudioRimInfo, DecodedDrawable)> = None;
+    if let Some((rim_arch_path, rim_hex, rim_tid)) = rim_override_ref {
+        if let Ok(rim_h64) = u64::from_str_radix(
+            rim_hex.trim_start_matches("0x").trim_start_matches("0X"),
+            16,
+        ) {
+            let same_archive = rim_arch_path == archive_virtual_path;
+            let rim_arch_owned = if same_archive {
+                None
+            } else {
+                open_nested_chain(game_dir, rim_arch_path, keys).ok()
+            };
+            let target_arch = rim_arch_owned.as_ref().unwrap_or(archive);
+            if let Some(re) = target_arch
+                .entries()
+                .iter()
+                .find(|e| e.name64 == rim_h64 && e.location.type_id == rim_tid)
+                .or_else(|| target_arch.find_entry_by_name64(rim_h64))
+            {
+                if let Ok(rraw) = target_arch.read_entry(re, keys) {
+                    let rv = re
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0);
+                    let is_dict = re.location.type_id == 4;
+                    if let Ok(rmesh) = decode_drawable_or_dict(&rraw, rv, is_dict) {
+                        if let Some(first_d) = rmesh.drawables.into_iter().next() {
+                            catalog.add_embedded(&first_d.embedded_textures);
+                            let rim_info = available_rims
+                                .iter()
+                                .find(|r| {
+                                    r.archive_path == rim_arch_path
+                                        && r.entry_name64_hex.eq_ignore_ascii_case(rim_hex)
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| StudioRimInfo {
+                                    id: first_d.info.name.clone(),
+                                    name: first_d.info.name.clone(),
+                                    archive_path: rim_arch_path.to_string(),
+                                    entry_name64_hex: rim_hex.to_string(),
+                                    type_id: rim_tid,
+                                });
+                            loaded_rim = Some((rim_info, first_d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    build_vehicle_studio_glb(StudioBuildParams {
+        drawables: &drawables,
+        catalog: &catalog,
+        bcpack_tables,
+        lod_index,
+        has_hi_variant,
+        using_hi_variant,
+        available_rims,
+        rim_override: loaded_rim.as_ref().map(|(i, d)| (i, d)),
+        export_options,
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn load_vehicle_studio(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    lod_index: Option<u8>,
+    use_hi_variant: Option<bool>,
+    rim_archive_path: Option<String>,
+    rim_name64_hex: Option<String>,
+    rim_type_id: Option<u8>,
+) -> Result<VehicleStudioPayload, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let names = state.names_for(&prof, &pdir.join("names.json"));
+    let plat = PlatformProfile::for_kind(prof.platform);
+    let bcpack_arc = state.bcpack_tables_for(&prof).map(|(_, t)| t);
+
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+
+    let (data, staged_v_sz) = if let Some((staged, sv)) =
+        load_staged_payload_with_meta(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+    {
+        (staged, sv)
+    } else {
+        (
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?,
+            None,
+        )
+    };
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
+    let ext = plat.extension_for_type(entry.location.type_id);
+    let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&data));
+
+    let rim_ref = match (
+        rim_archive_path.as_deref(),
+        rim_name64_hex.as_deref(),
+        rim_type_id,
+    ) {
+        (Some(ap), Some(hx), Some(tid)) if !ap.is_empty() && !hx.is_empty() => Some((ap, hx, tid)),
+        _ => None,
+    };
+
+    let (_, payload) = build_vehicle_studio_for_entry(
+        &archive,
+        &archive_virtual_path,
+        &prof.game_dir,
+        &pdir.join("index.sqlite"),
+        entry,
+        &data,
+        v_sz,
+        kind,
+        lod_index.unwrap_or(0),
+        use_hi_variant.unwrap_or(false),
+        rim_ref,
+        None,
+        keys.as_ref(),
+        &names,
+        &plat,
+        bcpack_arc.as_deref(),
+    )?;
+
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn export_vehicle_glb(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    options: VehicleExportOptions,
+    dest_path: Option<String>,
+) -> Result<ExportedBinary, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let names = state.names_for(&prof, &pdir.join("names.json"));
+    let plat = PlatformProfile::for_kind(prof.platform);
+    let bcpack_arc = state.bcpack_tables_for(&prof).map(|(_, t)| t);
+
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+
+    let data = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
+    let v_sz = entry
+        .location
+        .virtual_word
+        .map(|w| (w & 0x7FFF_FFF0) as usize)
+        .unwrap_or(0);
+    let ext = plat.extension_for_type(entry.location.type_id);
+    let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&data));
+
+    let rim_ref = options.rim_override.as_ref().map(|r| {
+        (
+            r.archive_path.as_str(),
+            r.entry_name64_hex.as_str(),
+            r.type_id,
+        )
+    });
+
+    let (glb, payload) = build_vehicle_studio_for_entry(
+        &archive,
+        &archive_virtual_path,
+        &prof.game_dir,
+        &pdir.join("index.sqlite"),
+        entry,
+        &data,
+        v_sz,
+        kind,
+        options.lod_index,
+        options.use_hi_variant,
+        rim_ref,
+        Some(&options),
+        keys.as_ref(),
+        &names,
+        &plat,
+        bcpack_arc.as_deref(),
+    )?;
+
+    let base_name = payload
+        .summary
+        .names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "model".into());
+    let suffix = if options.mode.eq_ignore_ascii_case("assembled") {
+        "_assembled"
+    } else {
+        "_raw"
+    };
+    let filename = format!("{base_name}{suffix}.glb");
+
+    if let Some(ref out_p) = dest_path {
+        let trimmed = out_p.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            std::fs::write(&p, &glb).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(ExportedBinary {
+        filename,
+        ext: "glb".into(),
+        mime: "model/gltf-binary".into(),
+        data_base64: base64_encode(&glb),
+    })
+}
+
+#[cfg(test)]
+mod vehicle_studio_tests {
+    use super::*;
+
+    #[test]
+    fn build_vehicle_studio_supports_hi_variant_livery_pose_and_rim_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = generate_synthetic_game_dir(tmp.path()).unwrap();
+        let mat = vicevi_crypto::scan_pe64_key_material(&fx.exe_path).unwrap();
+        let keys = vicevi_crypto::MemoryKeyProvider::from_discovered("synthetic-test", mat);
+        let plat = PlatformProfile::xbox_series();
+
+        let mut reg = vicevi_names::NameRegistry::new();
+        reg.import_dictionary_file(&fx.dictionary_path).unwrap();
+        let names = std::sync::Mutex::new(reg);
+
+        let arch = Archive::open_file(&tmp.path().join("vehicles.rpf"), &keys).unwrap();
+        let entry = arch
+            .entries()
+            .iter()
+            .find(|e| e.name64 == name64("vehicles/vice_gt") && e.location.type_id == 3)
+            .expect("vice_gt.zft missing");
+        let raw = arch.read_entry(entry, &keys).unwrap();
+        let v_sz = (entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
+        let db_path = tmp.path().join("nonexistent.sqlite");
+
+        // Raw base load
+        let (_, base_payload) = build_vehicle_studio_for_entry(
+            &arch,
+            "vehicles.rpf",
+            tmp.path(),
+            &db_path,
+            entry,
+            &raw,
+            v_sz,
+            AssetKind::Fragment,
+            0,
+            false,
+            None,
+            None,
+            &keys,
+            &names,
+            &plat,
+            None,
+        )
+        .unwrap();
+        assert!(base_payload.is_vehicle);
+        assert!(base_payload.has_hi_variant);
+        assert!(!base_payload.using_hi_variant);
+        assert_eq!(base_payload.bones.len(), 11);
+        assert_eq!(base_payload.liveries.len(), 2);
+        assert_eq!(base_payload.available_rims.len(), 2);
+        assert!(base_payload.texture_sources.companion_ztd >= 3);
+
+        // _hi variant + assembled export + rim swap + hidden extra_1 + door angle
+        let rim = &base_payload.available_rims[0];
+        let mut angles = std::collections::HashMap::new();
+        angles.insert("door_dside_f".to_string(), -55.0);
+        let opts = VehicleExportOptions {
+            mode: "assembled".into(),
+            lod_index: 0,
+            use_hi_variant: true,
+            bone_angles_deg: angles,
+            hidden_parts: vec!["part_extra_1".into()],
+            paint_recipe: vicevi_assets::model::PaintRecipe::Livery,
+            primary_hex: "#18181b".into(),
+            secondary_hex: "#d8e32f".into(),
+            pearlescent_hex: "#ff4fd8".into(),
+            livery_id: Some(base_payload.liveries[0].id.clone()),
+            rim_override: None,
+        };
+        let (hi_glb, hi_payload) = build_vehicle_studio_for_entry(
+            &arch,
+            "vehicles.rpf",
+            tmp.path(),
+            &db_path,
+            entry,
+            &raw,
+            v_sz,
+            AssetKind::Fragment,
+            0,
+            true,
+            Some((
+                rim.archive_path.as_str(),
+                rim.entry_name64_hex.as_str(),
+                rim.type_id,
+            )),
+            Some(&opts),
+            &keys,
+            &names,
+            &plat,
+            None,
+        )
+        .unwrap();
+        assert!(hi_glb.starts_with(b"glTF"));
+        assert!(hi_payload.using_hi_variant);
+        assert!(hi_payload.summary.triangle_count > base_payload.summary.triangle_count);
     }
 }

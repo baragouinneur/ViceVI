@@ -57,7 +57,7 @@ import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import type { DiffTarget } from "./DiffCompareModal";
 import { InspectorPane } from "./InspectorPane";
 
-export type CategoryFilter = "all" | "textures" | "models" | "audio" | "metadata" | "raw";
+export type CategoryFilter = "all" | "vehicles" | "textures" | "models" | "audio" | "metadata" | "raw";
 
 const ROW_HEIGHT = 34;
 const OVERSCAN = 12;
@@ -145,8 +145,11 @@ interface ExplorerViewProps {
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
   onOpenExpandedModel: () => void;
+  activeLod?: number;
+  onSelectLod?: (lod: number) => void;
   onOpenModManager: () => void;
   onReindex: () => void;
+  onLoadBcpackTables?: () => Promise<void>;
 }
 
 function EntryIcon({ kind, className }: { kind: AssetKind; className?: string }) {
@@ -172,10 +175,31 @@ function EntryIcon({ kind, className }: { kind: AssetKind; className?: string })
   }
 }
 
+export function isVehicleEntry(entry: EntryRow): boolean {
+  if (entry.asset_kind === "fragment") return true;
+  if (
+    entry.asset_kind === "drawable" ||
+    entry.asset_kind === "drawable_dict" ||
+    entry.asset_kind === "texture_dict"
+  ) {
+    const lower = `${entry.virtual_path} ${entry.display_name}`.toLowerCase();
+    return (
+      lower.includes("vehicle") ||
+      lower.includes("vehshare") ||
+      lower.includes("wheel") ||
+      lower.includes("rim") ||
+      lower.includes("coupe")
+    );
+  }
+  return false;
+}
+
 function matchesCategory(entry: EntryRow, cat: CategoryFilter): boolean {
   switch (cat) {
     case "all":
       return true;
+    case "vehicles":
+      return isVehicleEntry(entry);
     case "textures":
       return entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store";
     case "models":
@@ -285,8 +309,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onPageHex,
   onExportAudioStream,
   onOpenExpandedModel,
+  activeLod,
+  onSelectLod,
   onOpenModManager,
   onReindex,
+  onLoadBcpackTables,
 }) => {
   const { t, locale } = useI18n();
   const [category, setCategory] = useState<CategoryFilter>("all");
@@ -366,6 +393,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const counts = useMemo(
     () => ({
       all: baseEntries.length,
+      vehicles: baseEntries.filter((e) => matchesCategory(e, "vehicles")).length,
       textures: baseEntries.filter((e) => matchesCategory(e, "textures")).length,
       models: baseEntries.filter((e) => matchesCategory(e, "models")).length,
       audio: baseEntries.filter((e) => matchesCategory(e, "audio")).length,
@@ -829,6 +857,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 {(
                   [
                     ["all", t("explorer.filterAll")],
+                    ["vehicles", t("explorer.filterVehicles")],
                     ["textures", t("explorer.filterTextures")],
                     ["models", t("explorer.filterModels")],
                     ["audio", t("explorer.filterAudio")],
@@ -1447,7 +1476,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             onPageHex={onPageHex}
             onExportAudioStream={onExportAudioStream}
             onOpenExpandedModel={onOpenExpandedModel}
+            activeLod={activeLod}
+            onSelectLod={onSelectLod}
             onOpenModManager={onOpenModManager}
+            onLoadBcpackTables={onLoadBcpackTables}
           />
         )}
       </div>

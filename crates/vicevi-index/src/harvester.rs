@@ -527,6 +527,7 @@ mod tests {
             exe_path: Some(exe_path),
             external_tables_path: None,
             external_keys_path: None,
+            bcpack_tables_path: None,
             platform: PlatformKind::XboxSeries,
             max_nested_depth: 8,
             created_at: jiff::Timestamp::now(),

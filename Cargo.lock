@@ -4535,7 +4535,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vicevi-assets"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "fast-bcpack",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-cli"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-crypto"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "aes",
  "directories",
@@ -4594,7 +4594,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-desktop"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "hex",
  "jiff",
@@ -4616,11 +4616,12 @@ dependencies = [
  "vicevi-mods",
  "vicevi-names",
  "vicevi-rpf9",
+ "zip",
 ]
 
 [[package]]
 name = "vicevi-fixtures"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "rand",
@@ -4640,7 +4641,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-index"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "directories",
  "hex",
@@ -4662,7 +4663,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-mods"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "hex",
  "jiff",
@@ -4682,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-names"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "serde",
@@ -4695,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "vicevi-rpf9"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "hex",

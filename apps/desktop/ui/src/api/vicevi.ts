@@ -36,12 +36,15 @@ import type {
   ProfileStoreData,
   ProfileValidation,
   ResearchReport,
+  RetailDiagnosticReport,
   SearchQuery,
   SearchResultPage,
   SortDir,
   StagedChange,
   StageReplaceResult,
   UpdateCheckResult,
+  VehicleExportOptions,
+  VehicleStudioPayload,
   VerifiedUpdateDownload,
   VerifyReport,
 } from "../types/vicevi";
@@ -112,21 +115,41 @@ export const viceviApi = {
     profileId: string,
     externalTablesPath?: string | null,
     externalKeysPath?: string | null,
-    maxNestedDepth?: number
+    maxNestedDepth?: number,
+    bcpackTablesPath?: string | null
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<GameProfile>("update_profile_settings", {
           profileId,
-          externalTablesPath: externalTablesPath === undefined ? null : externalTablesPath,
-          externalKeysPath: externalKeysPath === undefined ? null : externalKeysPath,
+          externalTablesPath:
+            externalTablesPath === undefined ? null : (externalTablesPath ?? ""),
+          externalKeysPath: externalKeysPath === undefined ? null : (externalKeysPath ?? ""),
+          bcpackTablesPath: bcpackTablesPath === undefined ? null : (bcpackTablesPath ?? ""),
           maxNestedDepth: maxNestedDepth ?? null,
         })
       : previewMock.updateProfileSettings(
           profileId,
           externalTablesPath,
           externalKeysPath,
-          maxNestedDepth
+          maxNestedDepth,
+          bcpackTablesPath
         ),
+
+  setBcpackTablesPath: (profileId: string, path: string | null) =>
+    !isUsingPreviewSandbox()
+      ? invoke<KeySourceStatus>("set_bcpack_tables_path", {
+          profileId,
+          path: path ?? "",
+        })
+      : previewMock.setBcpackTablesPath(profileId, path),
+
+  diagnoseRetailInstall: (profileId: string, maxArchives?: number) =>
+    !isUsingPreviewSandbox()
+      ? invoke<RetailDiagnosticReport>("diagnose_retail_install", {
+          profileId,
+          maxArchives: maxArchives ?? null,
+        })
+      : previewMock.diagnoseRetailInstall(profileId),
 
   getKeySourceStatus: (profileId: string) =>
     !isUsingPreviewSandbox()
@@ -215,7 +238,8 @@ export const viceviApi = {
     hexOffset = 0,
     bypassStaged = false,
     textureOffset?: number,
-    textureLimit?: number
+    textureLimit?: number,
+    lodIndex?: number
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<AssetPreview>("preview_entry", {
@@ -227,6 +251,7 @@ export const viceviApi = {
           bypassStaged,
           textureOffset: textureOffset ?? null,
           textureLimit: textureLimit ?? null,
+          lodIndex: lodIndex ?? null,
         })
       : previewMock.previewEntry(
           profileId,
@@ -236,7 +261,8 @@ export const viceviApi = {
           hexOffset,
           bypassStaged,
           textureOffset,
-          textureLimit
+          textureLimit,
+          lodIndex
         ),
 
   extractEntryToFile: (
@@ -383,17 +409,18 @@ export const viceviApi = {
       ? invoke<boolean>("uninstall_mod", { profileId, modId })
       : previewMock.uninstallMod(profileId, modId),
 
-  checkDeploy: (profileId: string) =>
+  checkDeploy: (profileId: string, deployMode?: import("../types/vicevi").DeployTargetMode) =>
     !isUsingPreviewSandbox()
-      ? invoke<DeployPreflight>("check_deploy", { profileId })
-      : previewMock.checkDeploy(),
+      ? invoke<DeployPreflight>("check_deploy", { profileId, deployMode: deployMode ?? null })
+      : previewMock.checkDeploy(deployMode),
 
   deployMods: (
     profileId: string,
     targetDir: string,
     confirmOriginalMutation = false,
     reencryptCtr = false,
-    reencryptToc = false
+    reencryptToc = false,
+    deployMode?: import("../types/vicevi").DeployTargetMode
   ) =>
     !isUsingPreviewSandbox()
       ? invoke<DeployReceipt>("deploy_mods", {
@@ -402,8 +429,9 @@ export const viceviApi = {
           confirmOriginalMutation,
           reencryptCtr,
           reencryptToc,
+          deployMode: deployMode ?? null,
         })
-      : previewMock.deployMods(profileId, targetDir),
+      : previewMock.deployMods(profileId, targetDir, deployMode),
 
   listDeployReceipts: (profileId: string) =>
     !isUsingPreviewSandbox()
@@ -683,6 +711,130 @@ export const viceviApi = {
           assetKind,
         })
       : previewMock.inspectEntryResearch(archiveVirtualPath, entryName64Hex, assetKind),
+
+  loadVehicleStudio: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    opts?: {
+      lodIndex?: number;
+      useHiVariant?: boolean;
+      rimArchivePath?: string | null;
+      rimName64Hex?: string | null;
+      rimTypeId?: number | null;
+    }
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<VehicleStudioPayload>("load_vehicle_studio", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          lodIndex: opts?.lodIndex ?? null,
+          useHiVariant: opts?.useHiVariant ?? null,
+          rimArchivePath: opts?.rimArchivePath ?? null,
+          rimName64Hex: opts?.rimName64Hex ?? null,
+          rimTypeId: opts?.rimTypeId ?? null,
+        })
+      : previewMock.loadVehicleStudio(
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          opts?.lodIndex ?? 0,
+          opts?.useHiVariant ?? false,
+          opts?.rimName64Hex ?? null
+        ),
+
+  exportVehicleGlb: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    options: VehicleExportOptions,
+    destPath?: string | null
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ExportedBinary>("export_vehicle_glb", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          options,
+          destPath: destPath ?? null,
+        })
+      : previewMock.exportVehicleGlb(entryName64Hex, options),
+
+  inspectExternalNativeSource: (profileId: string, sourcePath: string) =>
+    !isUsingPreviewSandbox()
+      ? invoke<import("../types/vicevi").ExternalSourceInspection>(
+          "inspect_external_native_source",
+          { profileId, sourcePath }
+        )
+      : previewMock.inspectExternalNativeSource(sourcePath),
+
+  previewExternalNativeStudio: (
+    profileId: string,
+    sourcePath: string,
+    itemId: string,
+    lodIndex = 0
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<VehicleStudioPayload>("preview_external_native_studio", {
+          profileId,
+          sourcePath,
+          itemId,
+          lodIndex,
+        })
+      : previewMock.previewExternalNativeStudio(sourcePath, itemId, lodIndex),
+
+  applyNativeReplacePack: (
+    profileId: string,
+    sourcePath: string,
+    mappings: import("../types/vicevi").NativeReplaceMapping[],
+    action: "stage" | "export_mod",
+    opts?: {
+      modName?: string;
+      modVersion?: string;
+      modDescription?: string;
+      outDir?: string | null;
+      installIntoManager?: boolean;
+    }
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<import("../types/vicevi").NativeReplaceResult>("apply_native_replace_pack", {
+          profileId,
+          sourcePath,
+          mappings,
+          action,
+          modName: opts?.modName ?? null,
+          modVersion: opts?.modVersion ?? null,
+          modDescription: opts?.modDescription ?? null,
+          outDir: opts?.outDir ?? null,
+          installIntoManager: opts?.installIntoManager ?? false,
+        })
+      : previewMock.applyNativeReplacePack(sourcePath, mappings, action, opts),
+
+  createNativeAddonMod: (
+    profileId: string,
+    sourcePath: string,
+    modName: string,
+    version: string,
+    description: string,
+    mountFolder: string,
+    itemIds: string[]
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<InstalledMod>("create_native_addon_mod", {
+          profileId,
+          sourcePath,
+          modName,
+          version,
+          description,
+          mountFolder,
+          itemIds,
+        })
+      : previewMock.createNativeAddonMod(sourcePath, modName, version, description, mountFolder, itemIds),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub const TABLES_BIN_SIZE: usize = TABLE_SET_SIZE; // 20,480 bytes
 /// Expected size of `forge9`-compatible `keys.bin` (22 expanded key schedules x 4,340 bytes).
 pub const KEYS_BIN_SIZE: usize = 22 * KEY_BLOB_SIZE; // 95,480 bytes
+/// Cache schema version; bumped whenever table/cipher decoding format changes.
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// OS user app-data cache directory for extracted key material (never stored in repo).
 pub fn default_cache_dir() -> Option<PathBuf> {
@@ -23,6 +25,7 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 /// Load external `tables.bin` (20,480 B) and `keys.bin` (95,480 B, or multiple of 4,340 B).
 /// Optional `key_ids` maps schedule index -> key_id; otherwise index 0 maps to `TOC_KEY_DEFAULT`
 /// and subsequent entries map to `index as u32`.
+/// If sibling `enc_tables.bin` or `toc_ivs.json` exist beside `tables_path`, they are loaded too.
 pub fn load_external_tables_and_keys(
     tables_path: &Path,
     keys_path: &Path,
@@ -47,6 +50,34 @@ pub fn load_external_tables_and_keys(
 
     let count = keys_bytes.len() / KEY_BLOB_SIZE;
     let mut provider = MemoryKeyProvider::new("external-tables-keys").with_decrypt_tables(tables);
+    if let Some(parent) = tables_path.parent() {
+        let enc_path = parent.join("enc_tables.bin");
+        if enc_path.is_file() {
+            if let Ok(enc_bytes) = fs::read(&enc_path) {
+                if enc_bytes.len() == TABLES_BIN_SIZE {
+                    if let Ok(enc_tables) = TableSet::from_bytes(&enc_bytes) {
+                        provider = provider.with_encrypt_tables(enc_tables);
+                    }
+                }
+            }
+        }
+        let ivs_path = parent.join("toc_ivs.json");
+        if ivs_path.is_file() {
+            if let Ok(raw) = fs::read(&ivs_path) {
+                if let Ok(map) = serde_json::from_slice::<HashMap<String, String>>(&raw) {
+                    for (k, v) in map {
+                        if let (Ok(desc), Ok(bytes)) = (k.parse::<u8>(), hex::decode(v)) {
+                            if bytes.len() == 16 {
+                                let mut iv = [0u8; 16];
+                                iv.copy_from_slice(&bytes);
+                                provider.insert_toc_iv(desc, iv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for i in 0..count {
         let off = i * KEY_BLOB_SIZE;
         let blob = KeyBlob::from_bytes(&keys_bytes[off..off + KEY_BLOB_SIZE])?;
@@ -64,6 +95,8 @@ pub fn load_external_tables_and_keys(
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedKeyManifest {
+    #[serde(default)]
+    schema_version: u32,
     exe_sha256: String,
     has_decrypt_tables: bool,
     has_encrypt_tables: bool,
@@ -113,6 +146,7 @@ pub fn save_cached_key_material(
     }
 
     let manifest = CachedKeyManifest {
+        schema_version: CACHE_SCHEMA_VERSION,
         exe_sha256: mat.exe_sha256.clone(),
         has_decrypt_tables: mat.decrypt_tables.is_some(),
         has_encrypt_tables: mat.encrypt_tables.is_some(),
@@ -131,6 +165,8 @@ pub fn save_cached_key_material(
 }
 
 /// Load cached key material previously extracted for `exe_sha256`.
+/// Returns `Ok(None)` if absent, outdated (`schema_version != CACHE_SCHEMA_VERSION`),
+/// or lacking settled decrypt tables.
 pub fn load_cached_key_material(
     cache_dir: &Path,
     exe_sha256: &str,
@@ -141,13 +177,12 @@ pub fn load_cached_key_material(
         return Ok(None);
     }
     let manifest: CachedKeyManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    let decrypt_tables = if manifest.has_decrypt_tables {
-        Some(TableSet::from_bytes(&fs::read(
-            dir.join("dec_tables.bin"),
-        )?)?)
-    } else {
-        None
-    };
+    if manifest.schema_version != CACHE_SCHEMA_VERSION || !manifest.has_decrypt_tables {
+        return Ok(None);
+    }
+    let decrypt_tables = Some(TableSet::from_bytes(&fs::read(
+        dir.join("dec_tables.bin"),
+    )?)?);
     let encrypt_tables = if manifest.has_encrypt_tables {
         Some(TableSet::from_bytes(&fs::read(
             dir.join("enc_tables.bin"),
@@ -192,6 +227,8 @@ pub fn load_cached_key_material(
         encrypt_keys,
         toc_ivs,
         rsa_public_keys_der,
+        candidate_table_sets: Vec::new(),
+        rdata_bytes: None,
     }))
 }
 
@@ -233,6 +270,8 @@ mod tests {
             encrypt_keys,
             toc_ivs,
             rsa_public_keys_der,
+            candidate_table_sets: Vec::new(),
+            rdata_bytes: None,
         };
 
         assert!(load_cached_key_material(&dir, "deadbeef")

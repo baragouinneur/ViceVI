@@ -10,6 +10,7 @@ import {
   Grid,
   Layers,
   List,
+  PackagePlus,
   PanelRight,
   Pencil,
   Search,
@@ -41,6 +42,7 @@ interface TopToolbarProps {
   extractDisabled?: boolean;
   selectedCount?: number;
   onOpenInstallMod?: () => void;
+  onOpenNativeImport?: () => void;
   editMode: boolean;
   onToggleEditMode: () => void;
   rightPaneOpen: boolean;
@@ -72,6 +74,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   extractDisabled = false,
   selectedCount = 0,
   onOpenInstallMod,
+  onOpenNativeImport,
   editMode,
   onToggleEditMode,
   rightPaneOpen,
@@ -287,21 +290,49 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             </form>
 
             {view === "mods" ? (
-              <button type="button" className="btn btn-secondary" onClick={onOpenInstallMod}>
-                <FolderPlus size={13} />
-                <span>{t("toolbar.installMod")}</span>
-              </button>
+              <div style={{ display: "flex", gap: 6 }}>
+                {onOpenNativeImport && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={!hasProfile}
+                    onClick={onOpenNativeImport}
+                    title={t("nativeImport.title")}
+                  >
+                    <PackagePlus size={13} />
+                    <span>{t("nativeImport.openBtn")}</span>
+                  </button>
+                )}
+                <button type="button" className="btn btn-secondary" onClick={onOpenInstallMod}>
+                  <FolderPlus size={13} />
+                  <span>{t("toolbar.installMod")}</span>
+                </button>
+              </div>
             ) : (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={!hasProfile || extractDisabled}
-                onClick={onExtract}
-                title={selectedCount > 1 ? `${t("explorer.extractSelected")} (${selectedCount})` : t("toolbar.extract")}
-              >
-                <Download size={13} />
-                <span>{selectedCount > 1 ? `${t("toolbar.extract")} (${selectedCount})` : t("toolbar.extract")}</span>
-              </button>
+              <div style={{ display: "flex", gap: 6 }}>
+                {onOpenNativeImport && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={!hasProfile}
+                    onClick={onOpenNativeImport}
+                    title={t("nativeImport.title")}
+                  >
+                    <PackagePlus size={13} />
+                    <span>{t("nativeImport.openBtn")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!hasProfile || extractDisabled}
+                  onClick={onExtract}
+                  title={selectedCount > 1 ? `${t("explorer.extractSelected")} (${selectedCount})` : t("toolbar.extract")}
+                >
+                  <Download size={13} />
+                  <span>{selectedCount > 1 ? `${t("toolbar.extract")} (${selectedCount})` : t("toolbar.extract")}</span>
+                </button>
+              </div>
             )}
 
             {/* Canonical Edit Mode button: OFF = solid yellow fill, ON = yellow outline only */}

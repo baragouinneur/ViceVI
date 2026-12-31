@@ -103,15 +103,18 @@ describe("SettingsModal", () => {
 
     const tablesInput = screen.getByLabelText(/External tables\.bin/i);
     const keysInput = screen.getByLabelText(/External keys\.bin/i);
+    const bcpackInput = screen.getByLabelText(/BCPack tables/i);
     await user.clear(tablesInput);
     await user.type(tablesInput, "/keys/new_tables.bin");
     await user.clear(keysInput);
     await user.type(keysInput, "/keys/new_keys.bin");
+    await user.type(bcpackInput, "/keys/bcpack-tables.bin");
 
     await user.click(screen.getByRole("button", { name: "Save Settings" }));
     expect(props.onSaveProfileSettings).toHaveBeenCalledWith({
       externalTablesPath: "/keys/new_tables.bin",
       externalKeysPath: "/keys/new_keys.bin",
+      bcpackTablesPath: "/keys/bcpack-tables.bin",
       maxNestedDepth: 9,
     });
     expect(props.onClose).toHaveBeenCalled();

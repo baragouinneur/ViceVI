@@ -19,6 +19,9 @@ use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::xml_to_rbf0;
 use vicevi_assets::model::drawable::build_synthetic_zdr;
+use vicevi_assets::model::fragment::{
+    build_synthetic_vehicle_zft, build_synthetic_wheel_zdr, SyntheticWheelStyle,
+};
 use vicevi_assets::texture::codec::{gfx10_mip_chain, retile_level};
 use vicevi_assets::texture::ttpf::TtpfStore;
 use vicevi_assets::texture::ztd::ZtdDictionary;
@@ -66,6 +69,12 @@ pub const SYNTHETIC_NAMES: &[&str] = &[
     "models/demo_pyramid",
     "audio/demo_tone.awc",
     "audio/demo_opus.awc",
+    "vehicles/vice_gt",
+    "vehicles/vice_gt_hi",
+    "vehicles/vehshare",
+    "vehicles/wheel_sport",
+    "vehicles/wheel_deepdish",
+    "vehicles/handling.meta",
 ];
 
 /// Generate a complete minimal PE64 binary carrying the synthetic key manifest.
@@ -143,6 +152,8 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
         encrypt_keys,
         toc_ivs,
         rsa_public_keys_der,
+        candidate_table_sets: Vec::new(),
+        rdata_bytes: None,
     };
     let exe_bytes = build_synthetic_pe64(&encode_synthetic_manifest(&keymat));
     let exe_path = out_dir.join("game_scarlett_master.exe");
@@ -347,6 +358,145 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     )?;
     fs::write(out_dir.join("audio.rpf"), audio_bytes)?;
 
+    // --- 5b. vehicles.rpf (articulated .zft vehicle, _hi.zft, BC7/BC5/BC4 .ztd, vehshare.ztd, 2 rims) ---
+    let (vw, vh) = (64usize, 64usize);
+    let mut body_rgba = vec![0u8; vw * vh * 4];
+    let mut liv1_rgba = vec![0u8; vw * vh * 4];
+    let mut liv2_rgba = vec![0u8; vw * vh * 4];
+    let mut norm_rgba = vec![0u8; vw * vh * 4];
+    let mut rough_rgba = vec![0u8; vw * vh * 4];
+    let mut tire_rgba = vec![0u8; vw * vh * 4];
+    let mut carbon_rgba = vec![0u8; vw * vh * 4];
+    for y in 0..vh {
+        for x in 0..vw {
+            let o = (y * vw + x) * 4;
+            // Subtle metallic panel texture for body
+            let seam = x == 0 || y == 0 || x == 32 || y == 32;
+            let shade: u8 = if seam {
+                165
+            } else {
+                218u8.saturating_add(((x ^ y) & 7) as u8 * 2)
+            };
+            body_rgba[o..o + 4].copy_from_slice(&[shade, shade, shade.saturating_add(4), 255]);
+
+            // Livery 1: Vice neon pink & cyan twin racing stripes (transparent background)
+            if (18..=26).contains(&x) {
+                liv1_rgba[o..o + 4].copy_from_slice(&[255, 58, 178, 238]);
+            } else if (36..=44).contains(&x) {
+                liv1_rgba[o..o + 4].copy_from_slice(&[28, 224, 240, 238]);
+            } else if (28..=34).contains(&x) && (22..=40).contains(&y) && ((x + y) % 4 < 2) {
+                liv1_rgba[o..o + 4].copy_from_slice(&[245, 245, 250, 230]);
+            }
+
+            // Livery 2: Sunset gold & midnight wave stripe
+            let wave = ((x as f32 * 0.16).sin() * 6.0) as isize + 32;
+            let dy = (y as isize - wave).abs();
+            if dy <= 5 {
+                liv2_rgba[o..o + 4].copy_from_slice(&[255, 180, 48, 235]);
+            } else if dy <= 9 {
+                liv2_rgba[o..o + 4].copy_from_slice(&[138, 46, 226, 215]);
+            }
+
+            // BC5 tangent-space normal map with panel seam bevels
+            let nx: u8 = if x == 31 {
+                96
+            } else if x == 33 {
+                160
+            } else {
+                128
+            };
+            let ny: u8 = if y == 31 {
+                96
+            } else if y == 33 {
+                160
+            } else {
+                128
+            };
+            norm_rgba[o..o + 4].copy_from_slice(&[nx, ny, 255, 255]);
+
+            // BC4 roughness (low clearcoat on panels, higher in seams)
+            let rv: u8 = if seam {
+                190
+            } else {
+                52 + ((x * 3 + y) % 24) as u8
+            };
+            rough_rgba[o..o + 4].copy_from_slice(&[rv, rv, rv, 255]);
+
+            // Tire tread (dark rubber with grooves)
+            let groove = (x % 8 < 2) || ((y + x / 8 * 4) % 12 < 2);
+            let tv: u8 = if groove { 18 } else { 44 };
+            tire_rgba[o..o + 4].copy_from_slice(&[tv, tv, tv + 2, 255]);
+
+            // Carbon weave
+            let weave = ((x / 2 + y / 2) % 2) == 0;
+            let cv: u8 = if weave { 32 } else { 62 };
+            carbon_rgba[o..o + 4].copy_from_slice(&[cv, cv, cv + 4, 255]);
+        }
+    }
+
+    let (v_ztd_virt, v_ztd_phys) = ZtdDictionary::build_multi_synthetic(&[
+        ("vice_gt_body", vw as u16, vh as u16, 98, &body_rgba), // BC7
+        ("vice_gt_livery_1", vw as u16, vh as u16, 98, &liv1_rgba), // BC7
+        ("vice_gt_livery_2", vw as u16, vh as u16, 98, &liv2_rgba), // BC7
+        ("vice_gt_normal", vw as u16, vh as u16, 83, &norm_rgba), // BC5
+        ("vice_gt_rough", vw as u16, vh as u16, 80, &rough_rgba), // BC4
+    ])?;
+    let (vs_ztd_virt, vs_ztd_phys) = ZtdDictionary::build_multi_synthetic(&[
+        ("vehshare_tire", vw as u16, vh as u16, 98, &tire_rgba),
+        ("vehshare_carbon", vw as u16, vh as u16, 98, &carbon_rgba),
+    ])?;
+    let (v_zft_virt, v_zft_phys) = build_synthetic_vehicle_zft("vice_gt", false);
+    let (v_hi_virt, v_hi_phys) = build_synthetic_vehicle_zft("vice_gt_hi", true);
+    let (ws_virt, ws_phys) =
+        build_synthetic_wheel_zdr("wheel_sport", SyntheticWheelStyle::Sport5Spoke);
+    let (wd_virt, wd_phys) =
+        build_synthetic_wheel_zdr("wheel_deepdish", SyntheticWheelStyle::DeepDishRetro);
+
+    let vice_gt_handling = br#"<?xml version="1.0" encoding="utf-8"?>
+<CHandlingDataMgr>
+  <HandlingData>
+    <Item>
+      <handlingName>VICE_GT</handlingName>
+      <fMass value="1320.000000" />
+      <fInitialDriveMaxFlatVel value="182.000000" />
+      <fInitialDragCoeff value="3.400000" />
+      <fDriveBiasFront value="0.250000" />
+    </Item>
+  </HandlingData>
+</CHandlingDataMgr>
+"#;
+    let (vgh_stored, vgh_chunks) = encode_chunks(vice_gt_handling, 3, 0x1_0000)?;
+    let vgh_item = WriteItem {
+        name64: name64("vehicles/handling.meta"),
+        joaat: Some(joaat(b"vehicles/handling.meta")),
+        type_id: 0xFF,
+        deflate_flag: 0,
+        is_resource: false,
+        virtual_word: None,
+        physical_word: None,
+        decoded_size: vice_gt_handling.len() as u64,
+        stored_bytes: vgh_stored,
+        chunk_format: Some(3),
+        chunks: vgh_chunks,
+    };
+
+    let vehicles_bytes = build_rpf9_bytes(
+        0x1006,
+        0x7A00,
+        vec![
+            resource_item("vehicles/vice_gt", 3, &v_zft_virt, &v_zft_phys, false)?,
+            resource_item("vehicles/vice_gt_hi", 3, &v_hi_virt, &v_hi_phys, false)?,
+            resource_item("vehicles/vice_gt", 5, &v_ztd_virt, &v_ztd_phys, false)?,
+            resource_item("vehicles/vehshare", 5, &vs_ztd_virt, &vs_ztd_phys, false)?,
+            resource_item("vehicles/wheel_sport", 2, &ws_virt, &ws_phys, false)?,
+            resource_item("vehicles/wheel_deepdish", 2, &wd_virt, &wd_phys, false)?,
+            vgh_item,
+        ],
+        &keys,
+        Some(&crypto_opts),
+    )?;
+    fs::write(out_dir.join("vehicles.rpf"), vehicles_bytes)?;
+
     // --- 6. Synthetic name dictionary ---
     let dict_path = out_dir.join("vicevi_demo_names.txt");
     fs::write(&dict_path, SYNTHETIC_NAMES.join("\n") + "\n")?;
@@ -361,6 +511,7 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
             "textures.rpf".into(),
             "models.rpf".into(),
             "audio.rpf".into(),
+            "vehicles.rpf".into(),
         ],
     })
 }

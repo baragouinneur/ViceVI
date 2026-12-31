@@ -26,10 +26,13 @@ import type {
   ProfileStoreData,
   ProfileValidation,
   ResearchReport,
+  RetailDiagnosticReport,
   SearchQuery,
   SearchResultPage,
   StagedChange,
   UpdateCheckResult,
+  VehicleExportOptions,
+  VehicleStudioPayload,
   VerifyReport,
 } from "../types/vicevi";
 import { bytesToBase64 } from "../utils/format";
@@ -118,110 +121,172 @@ function makeProceduralTexturePng(
   }
 }
 
-/** Generate a minimal valid binary glTF 2.0 (.glb) low-poly coupe chassis mesh in memory. */
-function makeSyntheticCarGlbBase64(): string {
-  // Build a stylized low-poly prism/wedge car body + cabin (symmetric triangles).
+/** Generate a valid hierarchical glTF 2.0 (.glb) articulated sports coupe with named bone nodes. */
+function makeSyntheticCarGlbBase64(hi = false, rimStyle: "stock" | "sport" | "deepdish" = "stock"): string {
   const verts: number[] = [];
   const norms: number[] = [];
+  const uvs: number[] = [];
   const indices: number[] = [];
 
-  function pushBox(cx: number, cy: number, cz: number, sx: number, sy: number, sz: number) {
-    const x0 = cx - sx / 2, x1 = cx + sx / 2;
-    const y0 = cy - sy / 2, y1 = cy + sy / 2;
-    const z0 = cz - sz / 2, z1 = cz + sz / 2;
-    const faces: Array<{ p: [number, number, number][]; n: [number, number, number] }> = [
-      { p: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], n: [0, 0, 1] },
-      { p: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], n: [0, 0, -1] },
-      { p: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], n: [0, 1, 0] },
-      { p: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], n: [0, -1, 0] },
-      { p: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], n: [1, 0, 0] },
-      { p: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], n: [-1, 0, 0] },
-    ];
-    for (const f of faces) {
-      const base = verts.length / 3;
-      for (const pt of f.p) {
-        verts.push(pt[0], pt[1], pt[2]);
-        norms.push(f.n[0], f.n[1], f.n[2]);
-      }
-      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-    }
+  type PrimSpec = { startIdx: number; count: number; mat: number; startV: number };
+  function makePart() {
+    const prims: PrimSpec[] = [];
+    let curV = verts.length / 3;
+    return {
+      pushBox(cx: number, cy: number, cz: number, sx: number, sy: number, sz: number, mat: number) {
+        const x0 = cx - sx / 2, x1 = cx + sx / 2;
+        const y0 = cy - sy / 2, y1 = cy + sy / 2;
+        const z0 = cz - sz / 2, z1 = cz + sz / 2;
+        const faces: Array<{ p: [number, number, number][]; n: [number, number, number] }> = [
+          { p: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], n: [0, 0, 1] },
+          { p: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], n: [0, 0, -1] },
+          { p: [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], n: [0, 1, 0] },
+          { p: [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], n: [0, -1, 0] },
+          { p: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], n: [1, 0, 0] },
+          { p: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], n: [-1, 0, 0] },
+        ];
+        const startIdx = indices.length;
+        const startV = curV;
+        for (const f of faces) {
+          const base = verts.length / 3;
+          for (const pt of f.p) {
+            verts.push(pt[0], pt[1], pt[2]);
+            norms.push(f.n[0], f.n[1], f.n[2]);
+          }
+          uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+          indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        }
+        curV = verts.length / 3;
+        prims.push({ startIdx, count: indices.length - startIdx, mat, startV });
+      },
+      prims,
+    };
   }
 
-  // Lower chassis
-  pushBox(0, 0.36, 0, 1.88, 0.44, 4.25);
-  // Front splitter / hood bevel
-  pushBox(0, 0.56, 1.15, 1.78, 0.16, 1.65);
-  // Cabin greenhouse
-  pushBox(0, 0.82, -0.18, 1.44, 0.48, 1.78);
-  // Rear spoiler
-  pushBox(0, 0.86, -1.95, 1.72, 0.08, 0.28);
-  // Wheels
-  pushBox(-0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
-  pushBox(0.92, 0.28, 1.25, 0.28, 0.56, 0.56);
-  pushBox(-0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
-  pushBox(0.92, 0.28, -1.25, 0.32, 0.58, 0.58);
+  // Bone local spaces (Y-up directly for browser mock simplicity).
+  const chassis = makePart();
+  chassis.pushBox(0, 0.42, 0, 1.74, 0.36, 4.18, 0);
+  chassis.pushBox(0, 0.88, -0.22, 1.42, 0.42, 1.62, 1); // glass
+  chassis.pushBox(0, 1.12, -0.25, 1.28, 0.08, 1.38, 0); // roof
+  chassis.pushBox(0, 0.24, 2.12, 1.80, 0.07, 0.22, 2); // splitter
+  chassis.pushBox(0, 0.26, -2.10, 1.66, 0.14, 0.24, 2); // diffuser
+  chassis.pushBox(-0.62, 0.52, 2.12, 0.34, 0.10, 0.08, 4); // headlight L
+  chassis.pushBox(0.62, 0.52, 2.12, 0.34, 0.10, 0.08, 4); // headlight R
+  chassis.pushBox(0, 0.56, -2.12, 1.44, 0.08, 0.06, 4); // rear lightbar
+  if (hi) {
+    chassis.pushBox(-0.46, 0.26, -2.22, 0.12, 0.10, 0.16, 2);
+    chassis.pushBox(0.46, 0.26, -2.22, 0.12, 0.10, 0.16, 2);
+  }
+
+  const doorL = makePart();
+  doorL.pushBox(0, 0, 0.52, 0.10, 0.42, 1.08, 0);
+  if (hi) doorL.pushBox(-0.10, 0.22, 0.14, 0.16, 0.09, 0.12, 0);
+
+  const doorR = makePart();
+  doorR.pushBox(0, 0, 0.52, 0.10, 0.42, 1.08, 0);
+  if (hi) doorR.pushBox(0.10, 0.22, 0.14, 0.16, 0.09, 0.12, 0);
+
+  const bonnet = makePart();
+  bonnet.pushBox(0, -0.04, 0.66, 1.32, 0.10, 1.28, 0);
+  if (hi) bonnet.pushBox(0, 0.04, 0.62, 0.46, 0.05, 0.36, 2);
+
+  const boot = makePart();
+  boot.pushBox(0, -0.02, -0.38, 1.28, 0.10, 0.78, 0);
+
+  const spoiler = makePart();
+  spoiler.pushBox(0, 0.06, 0, 1.72, 0.05, 0.28, 2);
+  spoiler.pushBox(-0.56, -0.06, 0, 0.06, 0.20, 0.16, 2);
+  spoiler.pushBox(0.56, -0.06, 0, 0.06, 0.20, 0.16, 2);
+
+  const extra1 = makePart();
+  extra1.pushBox(0, 0, 0, 0.34, 0.12, 0.56, 2);
+
+  const rimScale = rimStyle === "deepdish" ? 1.12 : rimStyle === "sport" ? 1.04 : 1.0;
+  const wheelParts = [0, 1, 2, 3].map(() => {
+    const wp = makePart();
+    wp.pushBox(0, 0, 0, 0.26 * rimScale, 0.62, 0.62, 3);
+    wp.pushBox(0, 0, 0, 0.28 * rimScale, 0.36 * rimScale, 0.36 * rimScale, 2);
+    return wp;
+  });
 
   const pos = new Float32Array(verts);
   const nrm = new Float32Array(norms);
+  const uvArr = new Float32Array(uvs);
   const idx = new Uint16Array(indices);
-
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < pos.length; i += 3) {
-    minX = Math.min(minX, pos[i]); maxX = Math.max(maxX, pos[i]);
-    minY = Math.min(minY, pos[i + 1]); maxY = Math.max(maxY, pos[i + 1]);
-    minZ = Math.min(minZ, pos[i + 2]); maxZ = Math.max(maxZ, pos[i + 2]);
-  }
-
   const posLen = pos.byteLength;
   const nrmLen = nrm.byteLength;
+  const uvLen = uvArr.byteLength;
   const idxLen = idx.byteLength;
-  const rawBinLen = posLen + nrmLen + idxLen;
+  const rawBinLen = posLen + nrmLen + uvLen + idxLen;
   const binLen = (rawBinLen + 3) & ~3;
   const bin = new Uint8Array(binLen);
   bin.set(new Uint8Array(pos.buffer), 0);
   bin.set(new Uint8Array(nrm.buffer), posLen);
-  bin.set(new Uint8Array(idx.buffer), posLen + nrmLen);
+  bin.set(new Uint8Array(uvArr.buffer), posLen + nrmLen);
+  bin.set(new Uint8Array(idx.buffer), posLen + nrmLen + uvLen);
+
+  const bufferViews = [
+    { buffer: 0, byteOffset: 0, byteLength: posLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen, byteLength: nrmLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen + nrmLen, byteLength: uvLen, target: 34962 },
+    { buffer: 0, byteOffset: posLen + nrmLen + uvLen, byteLength: idxLen, target: 34963 },
+  ];
+  const accessors: Array<Record<string, unknown>> = [
+    { bufferView: 0, componentType: 5126, count: pos.length / 3, type: "VEC3", min: [-1.1, -0.5, -2.3], max: [1.1, 1.3, 2.3] },
+    { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: "VEC3" },
+    { bufferView: 2, componentType: 5126, count: uvArr.length / 2, type: "VEC2" },
+  ];
+  const meshes: Array<Record<string, unknown>> = [];
+  function pushMesh(name: string, prims: PrimSpec[]) {
+    const outPrims = prims.map((p) => {
+      const accIdx = accessors.length;
+      accessors.push({ bufferView: 3, byteOffset: p.startIdx * 2, componentType: 5123, count: p.count, type: "SCALAR" });
+      return { attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: accIdx, material: p.mat };
+    });
+    const mIdx = meshes.length;
+    meshes.push({ name, primitives: outPrims });
+    return mIdx;
+  }
+
+  const mChassis = pushMesh("chassis", chassis.prims);
+  const mDoorL = pushMesh("door_dside_f", doorL.prims);
+  const mDoorR = pushMesh("door_pside_f", doorR.prims);
+  const mBonnet = pushMesh("bonnet", bonnet.prims);
+  const mBoot = pushMesh("boot", boot.prims);
+  const mSpoiler = pushMesh("spoiler", spoiler.prims);
+  const mExtra = pushMesh("extra_1", extra1.prims);
+  const mW = wheelParts.map((wp, i) => pushMesh(`wheel_${i}`, wp.prims));
+
+  const nodes = [
+    { name: "bone::chassis", mesh: mChassis, children: [1, 2, 3, 4, 5, 6, 7, 8, 10], extras: { partId: "part_chassis", boneName: "chassis", category: "chassis" } },
+    { name: "bone::wheel_lf", mesh: mW[0], translation: [-0.88, 0.31, 1.32], extras: { partId: "part_wheel_lf", boneName: "wheel_lf", category: "wheel" } },
+    { name: "bone::wheel_rf", mesh: mW[1], translation: [0.88, 0.31, 1.32], extras: { partId: "part_wheel_rf", boneName: "wheel_rf", category: "wheel" } },
+    { name: "bone::wheel_lr", mesh: mW[2], translation: [-0.90, 0.31, -1.30], extras: { partId: "part_wheel_lr", boneName: "wheel_lr", category: "wheel" } },
+    { name: "bone::wheel_rr", mesh: mW[3], translation: [0.90, 0.31, -1.30], extras: { partId: "part_wheel_rr", boneName: "wheel_rr", category: "wheel" } },
+    { name: "bone::door_dside_f", mesh: mDoorL, translation: [-0.88, 0.56, -0.52], extras: { partId: "part_door_dside_f", boneName: "door_dside_f", category: "door" } },
+    { name: "bone::door_pside_f", mesh: mDoorR, translation: [0.88, 0.56, -0.52], extras: { partId: "part_door_pside_f", boneName: "door_pside_f", category: "door" } },
+    { name: "bone::bonnet", mesh: mBonnet, translation: [0, 0.68, 0.72], extras: { partId: "part_bonnet", boneName: "bonnet", category: "hood" } },
+    { name: "bone::boot", mesh: mBoot, translation: [0, 0.72, -1.24], children: [9], extras: { partId: "part_boot", boneName: "boot", category: "trunk" } },
+    { name: "bone::spoiler", mesh: mSpoiler, translation: [0, 0.16, -0.66], extras: { partId: "part_spoiler", boneName: "spoiler", category: "extra" } },
+    { name: "bone::extra_1", mesh: mExtra, translation: [0, 1.22, -0.10], extras: { partId: "part_extra_1", boneName: "extra_1", category: "extra" } },
+  ];
 
   const jsonObj = {
     asset: { version: "2.0", generator: "ViceVI Synthetic Preview" },
     scene: 0,
     scenes: [{ nodes: [0] }],
-    nodes: [{ mesh: 0, name: "synthetic_coupe_zdr" }],
+    nodes,
     materials: [
-      {
-        name: "chassis_accent",
-        pbrMetallicRoughness: {
-          baseColorFactor: [0.84, 0.28, 0.34, 1.0],
-          metallicFactor: 0.45,
-          roughnessFactor: 0.32,
-        },
-      },
+      { name: "d0_shader0_paint", pbrMetallicRoughness: { baseColorFactor: [0.85, 0.89, 0.18, 1.0], metallicFactor: 0.72, roughnessFactor: 0.22 }, extras: { role: "paint", shaderIndex: 0 } },
+      { name: "d0_shader1_glass", alphaMode: "BLEND", doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [0.06, 0.08, 0.12, 0.48], metallicFactor: 0.15, roughnessFactor: 0.08 }, extras: { role: "glass", shaderIndex: 1 } },
+      { name: "d0_shader2_trim", pbrMetallicRoughness: { baseColorFactor: [0.18, 0.19, 0.22, 1.0], metallicFactor: 0.48, roughnessFactor: 0.4 }, extras: { role: "trim", shaderIndex: 2 } },
+      { name: "d0_shader3_wheel", pbrMetallicRoughness: { baseColorFactor: [0.12, 0.12, 0.14, 1.0], metallicFactor: 0.05, roughnessFactor: 0.82 }, extras: { role: "wheel", shaderIndex: 3 } },
+      { name: "d0_shader4_emissive", emissiveFactor: [0.95, 0.22, 0.62], pbrMetallicRoughness: { baseColorFactor: [1.0, 0.32, 0.72, 1.0], metallicFactor: 0.0, roughnessFactor: 0.15 }, extras: { role: "emissive", shaderIndex: 4 } },
     ],
-    meshes: [
-      {
-        name: "synthetic_coupe_lod0",
-        primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2, material: 0 }],
-      },
-    ],
+    meshes,
     buffers: [{ byteLength: binLen }],
-    bufferViews: [
-      { buffer: 0, byteOffset: 0, byteLength: posLen, target: 34962 },
-      { buffer: 0, byteOffset: posLen, byteLength: nrmLen, target: 34962 },
-      { buffer: 0, byteOffset: posLen + nrmLen, byteLength: idxLen, target: 34963 },
-    ],
-    accessors: [
-      {
-        bufferView: 0,
-        componentType: 5126,
-        count: pos.length / 3,
-        type: "VEC3",
-        min: [minX, minY, minZ],
-        max: [maxX, maxY, maxZ],
-      },
-      { bufferView: 1, componentType: 5126, count: nrm.length / 3, type: "VEC3" },
-      { bufferView: 2, componentType: 5123, count: idx.length, type: "SCALAR" },
-    ],
+    bufferViews,
+    accessors,
   };
 
   const jsonStr = JSON.stringify(jsonObj);
@@ -234,16 +299,15 @@ function makeSyntheticCarGlbBase64(): string {
   const totalLen = 12 + 8 + jsonPad + 8 + binLen;
   const glb = new Uint8Array(totalLen);
   const dv = new DataView(glb.buffer);
-  dv.setUint32(0, 0x46546c67, true); // glTF
+  dv.setUint32(0, 0x46546c67, true);
   dv.setUint32(4, 2, true);
   dv.setUint32(8, totalLen, true);
   dv.setUint32(12, jsonPad, true);
-  dv.setUint32(16, 0x4e4f534a, true); // JSON
+  dv.setUint32(16, 0x4e4f534a, true);
   glb.set(jsonChunk, 20);
   dv.setUint32(20 + jsonPad, binLen, true);
-  dv.setUint32(24 + jsonPad, 0x004e4942, true); // BIN
+  dv.setUint32(24 + jsonPad, 0x004e4942, true);
   glb.set(bin, 28 + jsonPad);
-
   return bytesToBase64(glb);
 }
 
@@ -435,6 +499,86 @@ const mockArchives: ArchiveRow[] = [
 ];
 
 const mockEntries: EntryRow[] = [
+  {
+    id: 199,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 0,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/vice_gt.zft",
+    display_name: "vehicles/vice_gt.zft",
+    extension: "zft",
+    name64_hex: "0x7c10ab0022990001",
+    joaat_hex: "0x7c10ab00",
+    type_id: 3,
+    asset_kind: "fragment",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 4_120_512,
+    decoded_size: 9_842_176,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 198,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 1,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/vice_gt_hi.zft",
+    display_name: "vehicles/vice_gt_hi.zft",
+    extension: "zft",
+    name64_hex: "0x7c10ab0022990002",
+    joaat_hex: "0x7c10ab01",
+    type_id: 3,
+    asset_kind: "fragment",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 6_840_120,
+    decoded_size: 14_920_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 197,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 2,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/wheel_sport.zdr",
+    display_name: "vehicles/wheel_sport.zdr",
+    extension: "zdr",
+    name64_hex: "0x7c10ab0022990003",
+    joaat_hex: "0x7c10ab02",
+    type_id: 2,
+    asset_kind: "drawable",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 412_000,
+    decoded_size: 980_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
+  {
+    id: 196,
+    archive_id: 3,
+    archive_path: "x64/levels/leonida/vehicles.rpf",
+    entry_index: 3,
+    virtual_path: "x64/levels/leonida/vehicles.rpf/vehicles/wheel_deepdish.zdr",
+    display_name: "vehicles/wheel_deepdish.zdr",
+    extension: "zdr",
+    name64_hex: "0x7c10ab0022990004",
+    joaat_hex: "0x7c10ab03",
+    type_id: 2,
+    asset_kind: "drawable",
+    spec_coverage: "partial",
+    storage_form: "resource",
+    stored_size: 488_000,
+    decoded_size: 1_120_000,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "dictionary",
+  },
   {
     id: 101,
     archive_id: 3,
@@ -1029,23 +1173,104 @@ export const previewMock = {
     profileId: string,
     externalTablesPath?: string | null,
     externalKeysPath?: string | null,
-    maxNestedDepth?: number
+    maxNestedDepth?: number,
+    bcpackTablesPath?: string | null
   ): Promise<GameProfile> => {
     const prof = state.profiles.profiles.find((p) => p.id === profileId);
     if (!prof) throw new Error(`Profile '${profileId}' not found`);
     if (externalTablesPath !== undefined) prof.external_tables_path = externalTablesPath;
     if (externalKeysPath !== undefined) prof.external_keys_path = externalKeysPath;
+    if (bcpackTablesPath !== undefined) prof.bcpack_tables_path = bcpackTablesPath;
     if (maxNestedDepth !== undefined) prof.max_nested_depth = Math.max(1, Math.min(16, maxNestedDepth));
     return structuredClone(prof);
   },
 
+  setBcpackTablesPath: async (profileId: string, path: string | null): Promise<KeySourceStatus> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    if (!prof) throw new Error(`Profile '${profileId}' not found`);
+    prof.bcpack_tables_path = path?.trim() ? path.trim() : null;
+    return previewMock.getKeySourceStatus(profileId);
+  },
+
+  diagnoseRetailInstall: async (profileId: string): Promise<RetailDiagnosticReport> => {
+    const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    return {
+      game_dir: prof?.game_dir ?? "/sandbox/gtavi",
+      platform: prof?.platform ?? "synthetic_demo",
+      overall_status: "ready",
+      executable: {
+        found: true,
+        path: prof?.exe_path ?? "/sandbox/gtavi/game_scarlett_master.exe",
+        sha256: "ab".repeat(32),
+        scan_ok: true,
+        scan_error: null,
+        decrypt_key_count: 2,
+        encrypt_key_count: 2,
+        rsa_key_count: 1,
+        decrypt_key_ids: ["0x00000001", "0x10000001"],
+        encrypt_key_ids: ["0x10000001", "0x10000002"],
+        candidate_table_sets: 2,
+        decrypt_tables_settled: true,
+        encrypt_tables_settled: true,
+      },
+      bcpack: {
+        found: !!prof?.bcpack_tables_path,
+        path: prof?.bcpack_tables_path ?? null,
+        valid: !!prof?.bcpack_tables_path,
+        error: null,
+      },
+      archives_total: 2,
+      archives_opened: 2,
+      archives_failed: 0,
+      rsa_verified: 2,
+      rsa_failed: 0,
+      total_entries: 13,
+      encrypted_entries: 1,
+      zft_fragments_found: 0,
+      ttpf_stores_found: 1,
+      ttpf_with_bcpack: 0,
+      bcpack_sample_decode_ok: null,
+      toc_descriptors_resolved: [4],
+      encrypt_tables_settled: true,
+      samples: [
+        {
+          rel_path: "common.rpf",
+          opened: true,
+          entry_count: 9,
+          toc_encrypted: true,
+          toc_descriptor: 4,
+          rsa_status: "valid",
+          ctr_sample_ok: true,
+          zft_count: 0,
+          error: null,
+        },
+        {
+          rel_path: "data.rpf",
+          opened: true,
+          entry_count: 4,
+          toc_encrypted: true,
+          toc_descriptor: 4,
+          rsa_status: "valid",
+          ctr_sample_ok: null,
+          zft_count: 0,
+          error: null,
+        },
+      ],
+      recommendations: [],
+    };
+  },
+
   getKeySourceStatus: async (profileId: string): Promise<KeySourceStatus> => {
     const prof = state.profiles.profiles.find((p) => p.id === profileId);
+    const bcpackLoaded = !!prof?.bcpack_tables_path;
+    const bcpackPath = prof?.bcpack_tables_path ?? null;
     if (prof?.external_tables_path && prof?.external_keys_path) {
       return {
         source: "external-tables-keys",
         has_decrypt_support: true,
         detail: "External tables.bin / keys.bin",
+        bcpack_loaded: bcpackLoaded,
+        bcpack_path: bcpackPath,
       };
     }
     if (prof?.platform === "synthetic_demo") {
@@ -1053,12 +1278,16 @@ export const previewMock = {
         source: "cached-exe",
         has_decrypt_support: true,
         detail: "Cached PE64 key material",
+        bcpack_loaded: bcpackLoaded,
+        bcpack_path: bcpackPath,
       };
     }
     return {
       source: "none",
       has_decrypt_support: false,
       detail: "No decryption keys available",
+      bcpack_loaded: bcpackLoaded,
+      bcpack_path: bcpackPath,
     };
   },
 
@@ -1316,7 +1545,8 @@ export const previewMock = {
     hexOffset = 0,
     bypassStaged = false,
     _textureOffset?: number,
-    _textureLimit?: number
+    _textureLimit?: number,
+    lodIndex = 0
   ): Promise<AssetPreview> => {
     const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
     if (!entry) {
@@ -1397,25 +1627,37 @@ export const previewMock = {
       };
     }
 
-    if (entry.asset_kind === "drawable" || entry.asset_kind === "drawable_dict") {
+    if (
+      entry.asset_kind === "drawable" ||
+      entry.asset_kind === "drawable_dict" ||
+      entry.asset_kind === "fragment"
+    ) {
+      const isFrag = entry.asset_kind === "fragment";
+      const tris = lodIndex === 0 ? (isFrag ? 312 : 96) : 118;
       return {
         kind: entry.asset_kind,
         coverage: "partial",
         editable: false,
-        summary: "1 drawable, 192 verts, 96 tris",
-        warnings: ["3D drawables are read-only (preview + glTF export) in v1."],
+        summary: `1 drawable, ${tris * 2} verts, ${tris} tris${isFrag ? ", 11 bones" : ""}`,
+        warnings: ["3D models & vehicles are export-only (.glb) in v0.5.0."],
         payload: {
           type: "model",
           summary: {
             drawable_count: 1,
-            primitive_count: 8,
-            vertex_count: 192,
-            triangle_count: 96,
-            aabb_min: [-1.08, -0.01, -2.12],
-            aabb_max: [1.08, 1.06, 2.12],
-            names: ["synthetic_coupe_lod0"],
+            primitive_count: 11,
+            vertex_count: tris * 2,
+            triangle_count: tris,
+            aabb_min: [-1.1, -0.5, -2.3],
+            aabb_max: [1.1, 1.3, 2.3],
+            names: [entry.display_name],
+            lod_count: isFrag ? 2 : 1,
+            bone_count: isFrag ? 11 : 0,
+            material_count: 5,
+            is_vehicle: isFrag || entry.display_name.toLowerCase().includes("coupe"),
+            has_hi_variant: entry.display_name.includes("vice_gt"),
+            bcpack_missing: false,
           },
-          glb_base64: state.getGlb(),
+          glb_base64: makeSyntheticCarGlbBase64(entry.display_name.includes("_hi")),
         },
       };
     }
@@ -1709,20 +1951,58 @@ export const previewMock = {
     return structuredClone(state.mods);
   },
 
-  checkDeploy: async (): Promise<DeployPreflight> => {
+  checkDeploy: async (
+    deployMode: import("../types/vicevi").DeployTargetMode = "rpf9_rebuild"
+  ): Promise<DeployPreflight> => {
     const legacyEnabled = state.mods.some((m) => m.id === "mod-6" && m.enabled);
+    const addonCount = state.mods
+      .filter((m) => m.enabled)
+      .reduce((acc, m) => acc + (m.addon_count ?? 0), 0);
+    const isLoose = deployMode === "vise_loose" || deployMode === "openrage_loose";
+    const errors: string[] = [];
+    if (legacyEnabled && !isLoose) {
+      errors.push("Legacy Keytable Patch (Unverified) blocked by RPF9 signature guard.");
+    }
+    if (deployMode === "rpf9_rebuild" && addonCount > 0) {
+      errors.push(
+        `Enabled mods contain ${addonCount} add-on file(s); switch deploy mode to vise_loose, openrage_loose, or hybrid.`
+      );
+    }
     return {
-      ok: !legacyEnabled,
+      ok: errors.length === 0,
+      deploy_mode: deployMode,
+      addon_file_count: addonCount,
+      loose_compatible: true,
       archives: [
-        { archive: "x64/levels/leonida/vehicles.rpf", mode: "in_place_signed", patch_count: 2, refusals: [] },
-        { archive: "x64/textures.rpf", mode: "in_place_signed", patch_count: 1, refusals: [] },
-        { archive: "common.rpf", mode: "full_rebuild", patch_count: 2, refusals: [] },
-        { archive: "x64/audio/sfx.rpf", mode: "full_rebuild", patch_count: 1, refusals: [] },
+        {
+          archive: "x64/levels/leonida/vehicles.rpf",
+          mode: isLoose ? deployMode : "in_place_signed",
+          patch_count: 2,
+          refusals: [],
+        },
+        {
+          archive: "x64/textures.rpf",
+          mode: isLoose ? deployMode : "in_place_signed",
+          patch_count: 1,
+          refusals: [],
+        },
+        {
+          archive: "common.rpf",
+          mode: isLoose ? deployMode : "full_rebuild",
+          patch_count: 2,
+          refusals: [],
+        },
+        {
+          archive: "x64/audio/sfx.rpf",
+          mode: isLoose ? deployMode : "full_rebuild",
+          patch_count: 1,
+          refusals: [],
+        },
         {
           archive: "update/update.rpf",
-          mode: "refused",
+          mode: isLoose ? deployMode : "refused",
           patch_count: 0,
-          refusals: ["Truncated TOC chunk directory — unsafe to rebuild"],
+          refusals: isLoose ? [] : ["Truncated TOC chunk directory — unsafe to rebuild"],
         },
       ],
       conflicts: [
@@ -1745,18 +2025,32 @@ export const previewMock = {
           resolution: "last_mod_wins",
         },
       ],
-      errors: legacyEnabled ? ["Legacy Keytable Patch (Unverified) blocked by RPF9 signature guard."] : [],
+      errors,
     };
   },
 
-  deployMods: async (_profileId: string, targetDir: string): Promise<DeployReceipt> => {
+  deployMods: async (
+    _profileId: string,
+    targetDir: string,
+    deployMode: import("../types/vicevi").DeployTargetMode = "rpf9_rebuild"
+  ): Promise<DeployReceipt> => {
+    const written =
+      deployMode === "vise_loose"
+        ? ["mods/stream/vice_gt.zft", "mods/vehicles/handling.meta"]
+        : deployMode === "openrage_loose"
+          ? ["mods/vice-pack/mod.json", "mods/vice-pack/data/vehicles/vice_gt.zft"]
+          : ["x64/levels/leonida/vehicles.rpf", "x64/textures.rpf", "common.rpf"];
     const receipt: DeployReceipt = {
       id: `deploy_${new Date().toISOString().slice(0, 10).replace(/-/g, "")}_${state.receipts.length + 1}`,
       deployed_at: new Date().toISOString(),
       target_dir: targetDir,
-      written_files: ["x64/levels/leonida/vehicles.rpf", "x64/textures.rpf", "common.rpf"],
-      backups: [["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"]],
+      written_files: written,
+      backups:
+        deployMode === "vise_loose" || deployMode === "openrage_loose"
+          ? []
+          : [["x64/levels/leonida/vehicles.rpf", "backups/vehicles.rpf.bak", "sha256:9f4a2c10"]],
       mods_included: state.mods.filter((m) => m.enabled).map((m) => m.name),
+      deploy_mode: deployMode,
     };
     state.receipts.unshift(receipt);
     return structuredClone(receipt);
@@ -2156,6 +2450,297 @@ export const previewMock = {
     ],
     raw_strings: ["PSIN", "LSNS", "vicevi_preview"],
   }),
+
+  loadVehicleStudio: async (
+    _arch: string,
+    entryName64Hex: string,
+    _typeId: number,
+    lodIndex = 0,
+    useHiVariant = false,
+    rimName64Hex: string | null = null
+  ): Promise<VehicleStudioPayload> => {
+    const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
+    const rimStyle =
+      rimName64Hex === "0x7c10ab0022990004"
+        ? "deepdish"
+        : rimName64Hex === "0x7c10ab0022990003"
+          ? "sport"
+          : "stock";
+    const hi = useHiVariant || !!entry?.display_name.includes("_hi");
+    const glb = makeSyntheticCarGlbBase64(hi, rimStyle);
+    const tris = lodIndex === 0 ? (hi ? 428 : 312) : 124;
+    const liv1 = makeProceduralTexturePng(128, 128, "#ff3ab2", "#1ce0f0", "VICE 86");
+    const liv2 = makeProceduralTexturePng(128, 128, "#ffb430", "#8a2ee2", "SUNSET");
+    return {
+      summary: {
+        drawable_count: 1,
+        primitive_count: 11,
+        vertex_count: tris * 2,
+        triangle_count: tris,
+        aabb_min: [-1.1, -0.5, -2.3],
+        aabb_max: [1.1, 1.3, 2.3],
+        names: [entry?.display_name ?? "vehicles/vice_gt.zft"],
+        lod_count: 2,
+        bone_count: 11,
+        material_count: 5,
+        is_vehicle: true,
+        has_hi_variant: true,
+        bcpack_missing: false,
+      },
+      glb_base64: glb,
+      available_lods: [0, 1],
+      active_lod: lodIndex,
+      has_hi_variant: true,
+      using_hi_variant: hi,
+      is_vehicle: true,
+      bones: [
+        { index: 0, name: "chassis", parent: null, category: "chassis", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 0, 0] },
+        { index: 1, name: "wheel_lf", parent: 0, category: "wheel", articulation_axis: "y", min_angle_deg: -30, max_angle_deg: 30, default_angle_deg: 0, local_pos: [-0.88, 0.31, 1.32] },
+        { index: 2, name: "wheel_rf", parent: 0, category: "wheel", articulation_axis: "y", min_angle_deg: -30, max_angle_deg: 30, default_angle_deg: 0, local_pos: [0.88, 0.31, 1.32] },
+        { index: 3, name: "wheel_lr", parent: 0, category: "wheel", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [-0.9, 0.31, -1.3] },
+        { index: 4, name: "wheel_rr", parent: 0, category: "wheel", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0.9, 0.31, -1.3] },
+        { index: 5, name: "door_dside_f", parent: 0, category: "door", articulation_axis: "y", min_angle_deg: 0, max_angle_deg: -65, default_angle_deg: 0, local_pos: [-0.88, 0.56, -0.52] },
+        { index: 6, name: "door_pside_f", parent: 0, category: "door", articulation_axis: "y", min_angle_deg: 0, max_angle_deg: 65, default_angle_deg: 0, local_pos: [0.88, 0.56, -0.52] },
+        { index: 7, name: "bonnet", parent: 0, category: "hood", articulation_axis: "x", min_angle_deg: 0, max_angle_deg: -52, default_angle_deg: 0, local_pos: [0, 0.68, 0.72] },
+        { index: 8, name: "boot", parent: 0, category: "trunk", articulation_axis: "x", min_angle_deg: 0, max_angle_deg: 58, default_angle_deg: 0, local_pos: [0, 0.72, -1.24] },
+        { index: 9, name: "spoiler", parent: 8, category: "extra", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 0.16, -0.66] },
+        { index: 10, name: "extra_1", parent: 0, category: "extra", articulation_axis: null, min_angle_deg: 0, max_angle_deg: 0, default_angle_deg: 0, local_pos: [0, 1.22, -0.1] },
+      ],
+      parts: [
+        { id: "part_chassis", name: "chassis", bone_name: "chassis", category: "chassis", default_visible: true, triangle_count: 96 },
+        { id: "part_door_dside_f", name: "door_dside_f", bone_name: "door_dside_f", category: "door", default_visible: true, triangle_count: 24 },
+        { id: "part_door_pside_f", name: "door_pside_f", bone_name: "door_pside_f", category: "door", default_visible: true, triangle_count: 24 },
+        { id: "part_bonnet", name: "bonnet", bone_name: "bonnet", category: "hood", default_visible: true, triangle_count: 24 },
+        { id: "part_boot", name: "boot", bone_name: "boot", category: "trunk", default_visible: true, triangle_count: 12 },
+        { id: "part_spoiler", name: "spoiler", bone_name: "spoiler", category: "extra", default_visible: true, triangle_count: 36 },
+        { id: "part_extra_1", name: "extra_1", bone_name: "extra_1", category: "extra", default_visible: true, triangle_count: 12 },
+      ],
+      materials: [
+        { index: 0, name: "d0_shader0_paint", role: "paint", diffuse_source: "companion_ztd", normal_source: "companion_ztd", roughness_source: "companion_ztd", diffuse_name: "vice_gt_body", bcpack_blocked: false },
+        { index: 1, name: "d0_shader1_glass", role: "glass", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+        { index: 2, name: "d0_shader2_trim", role: "trim", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+        { index: 3, name: "d0_shader3_wheel", role: "wheel", diffuse_source: "companion_ztd", normal_source: "fallback", roughness_source: "fallback", diffuse_name: "vehshare_tire", bcpack_blocked: false },
+        { index: 4, name: "d0_shader4_emissive", role: "emissive", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
+      ],
+      liveries: [
+        ...(liv1 ? [{ id: "vice_gt_livery_1", name: "vice_gt_livery_1", png_base64: liv1 }] : []),
+        ...(liv2 ? [{ id: "vice_gt_livery_2", name: "vice_gt_livery_2", png_base64: liv2 }] : []),
+      ],
+      available_rims: [
+        { id: "wheel_sport", name: "wheel_sport", archive_path: "x64/levels/leonida/vehicles.rpf", entry_name64_hex: "0x7c10ab0022990003", type_id: 2 },
+        { id: "wheel_deepdish", name: "wheel_deepdish", archive_path: "x64/levels/leonida/vehicles.rpf", entry_name64_hex: "0x7c10ab0022990004", type_id: 2 },
+      ],
+      active_rim_id: rimStyle === "stock" ? null : rimStyle === "sport" ? "wheel_sport" : "wheel_deepdish",
+      bcpack_missing: false,
+      bcpack_missing_count: 0,
+      texture_sources: { embedded: 0, companion_ztd: 4, ttpf: 0, fallback: 0, bcpack_blocked: 0 },
+    };
+  },
+
+  exportVehicleGlb: async (entryName64Hex: string, options: VehicleExportOptions) => {
+    const entry = mockEntries.find((e) => e.name64_hex === entryName64Hex);
+    const base = (entry?.display_name ?? "vice_gt").split("/").pop()?.replace(/\.[^.]+$/, "") ?? "vice_gt";
+    const suffix = options.mode === "assembled" ? "_assembled" : "_raw";
+    return {
+      filename: `${base}${suffix}.glb`,
+      ext: "glb",
+      mime: "model/gltf-binary",
+      data_base64: makeSyntheticCarGlbBase64(options.use_hi_variant),
+    };
+  },
+
+  inspectExternalNativeSource: async (
+    sourcePath: string
+  ): Promise<import("../types/vicevi").ExternalSourceInspection> => {
+    const label = sourcePath.split(/[\\/]/).pop() || "custom_bmw_pack";
+    const kind = label.toLowerCase().endsWith(".zip")
+      ? "zip"
+      : label.toLowerCase().endsWith(".rpf")
+        ? "rpf"
+        : /\.[a-z0-9]{2,5}$/i.test(label)
+          ? "file"
+          : "folder";
+    return {
+      source_path: sourcePath,
+      source_kind: kind,
+      source_label: label,
+      is_vehicle_pack: true,
+      detected_stem: "vice_gt",
+      warnings: [],
+      items: [
+        {
+          id: "file::vice_gt.zft",
+          rel_path: "vice_gt.zft",
+          display_name: "vice_gt.zft",
+          ext: "zft",
+          type_id: 3,
+          asset_kind: "fragment",
+          size: 482_120,
+          virtual_size: 262_144,
+          has_rsc8: true,
+          is_hi_variant: false,
+          previewable_3d: true,
+          source_container: kind,
+        },
+        {
+          id: "file::vice_gt_hi.zft",
+          rel_path: "vice_gt_hi.zft",
+          display_name: "vice_gt_hi.zft",
+          ext: "zft",
+          type_id: 3,
+          asset_kind: "fragment",
+          size: 742_900,
+          virtual_size: 393_216,
+          has_rsc8: true,
+          is_hi_variant: true,
+          previewable_3d: true,
+          source_container: kind,
+        },
+        {
+          id: "file::vice_gt.ztd",
+          rel_path: "vice_gt.ztd",
+          display_name: "vice_gt.ztd",
+          ext: "ztd",
+          type_id: 5,
+          asset_kind: "texture_dict",
+          size: 1_240_000,
+          virtual_size: 524_288,
+          has_rsc8: true,
+          is_hi_variant: false,
+          previewable_3d: false,
+          source_container: kind,
+        },
+      ],
+      suggested_targets: [
+        {
+          archive_path: "x64/levels/leonida/vehicles.rpf",
+          entry_path: "vehicles/vice_gt.zft",
+          entry_name64_hex: "0x7c10ab0022990001",
+          type_id: 3,
+          display_name: "vehicles/vice_gt.zft",
+          stem: "vice_gt",
+          score: 100,
+        },
+      ],
+      suggested_mappings: [
+        {
+          item_id: "file::vice_gt.zft",
+          target_archive_path: "x64/levels/leonida/vehicles.rpf",
+          target_entry_path: "vehicles/vice_gt.zft",
+          target_name64_hex: "0x7c10ab0022990001",
+          target_type_id: 3,
+        },
+      ],
+    };
+  },
+
+  previewExternalNativeStudio: async (
+    _sourcePath: string,
+    itemId: string,
+    lodIndex = 0
+  ): Promise<VehicleStudioPayload> => {
+    const hi = itemId.includes("_hi");
+    return previewMock.loadVehicleStudio(
+      "x64/levels/leonida/vehicles.rpf",
+      "0x7c10ab0022990001",
+      3,
+      lodIndex,
+      hi,
+      null
+    );
+  },
+
+  applyNativeReplacePack: async (
+    _sourcePath: string,
+    mappings: import("../types/vicevi").NativeReplaceMapping[],
+    action: "stage" | "export_mod",
+    opts?: {
+      modName?: string;
+      modVersion?: string;
+      modDescription?: string;
+      outDir?: string | null;
+      installIntoManager?: boolean;
+    }
+  ): Promise<import("../types/vicevi").NativeReplaceResult> => {
+    if (action === "stage") {
+      const staged = mappings.map((m) => {
+        const ch: StagedChange = {
+          id: `${m.target_name64_hex}_t${m.target_type_id}`,
+          archive_rel_path: m.target_archive_path,
+          entry_path: m.target_entry_path,
+          entry_name64_hex: m.target_name64_hex,
+          type_id: m.target_type_id,
+          kind: m.target_type_id === 5 ? "texture" : "model",
+          base_sha256: "preview-mock-sha256",
+          staged_file: `mods/workspace/${m.target_entry_path}`,
+          new_size: 482_120,
+          virtual_size: 262_144,
+          updated_at: new Date().toISOString(),
+        };
+        state.editState.changes = state.editState.changes.filter(
+          (c) => !(c.archive_rel_path === ch.archive_rel_path && c.id === ch.id)
+        );
+        state.editState.changes.push(ch);
+        return ch;
+      });
+      state.editState.edit_mode_enabled = true;
+      return {
+        action: "stage",
+        applied_count: staged.length,
+        auto_enabled_edit_mode: true,
+        staged_changes: staged,
+      };
+    }
+    const mod: InstalledMod = {
+      id: `mod-replace-${Date.now()}`,
+      name: opts?.modName || "Native Replace Pack",
+      version: opts?.modVersion || "1.0.0",
+      description: opts?.modDescription || "",
+      package_dir: opts?.outDir || "mods/packages/native_replace",
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+      target_archives: Array.from(new Set(mappings.map((m) => m.target_archive_path))),
+      patch_count: mappings.length,
+      mode: "replace",
+      addon_count: 0,
+    };
+    if (opts?.installIntoManager) state.mods.push(mod);
+    return {
+      action: "export_mod",
+      applied_count: mappings.length,
+      auto_enabled_edit_mode: false,
+      staged_changes: [],
+      exported_mod_dir: mod.package_dir,
+      installed_mod: opts?.installIntoManager ? mod : null,
+    };
+  },
+
+  createNativeAddonMod: async (
+    _sourcePath: string,
+    modName: string,
+    version: string,
+    description: string,
+    _mountFolder: string,
+    itemIds: string[]
+  ): Promise<InstalledMod> => {
+    const mod: InstalledMod = {
+      id: `mod-addon-${Date.now()}`,
+      name: modName,
+      version,
+      description,
+      package_dir: "mods/packages/native_addon",
+      enabled: true,
+      load_order: state.mods.length,
+      installed_at: new Date().toISOString(),
+      target_archives: [],
+      patch_count: 0,
+      mode: "addon",
+      addon_count: itemIds.length,
+    };
+    state.mods.push(mod);
+    return structuredClone(mod);
+  },
 };
 
 let mockPresets: ModPreset[] = [];

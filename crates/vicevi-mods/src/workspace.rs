@@ -22,6 +22,8 @@ pub struct StagedChange {
     #[serde(default)]
     pub orig_file: Option<PathBuf>,
     pub new_size: u64,
+    #[serde(default)]
+    pub virtual_size: Option<u32>,
     pub updated_at: Timestamp,
 }
 
@@ -85,6 +87,31 @@ impl EditWorkspace {
         original_payload: &[u8],
         new_payload: &[u8],
     ) -> ModResult<StagedChange> {
+        self.stage_replacement_with_virtual_size(
+            archive_rel_path,
+            entry_path,
+            entry_name64,
+            type_id,
+            kind,
+            original_payload,
+            new_payload,
+            None,
+        )
+    }
+
+    /// Stage a replacement payload with an optional RAGE resource virtual segment size override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_replacement_with_virtual_size(
+        &mut self,
+        archive_rel_path: &str,
+        entry_path: &str,
+        entry_name64: u64,
+        type_id: u8,
+        kind: &str,
+        original_payload: &[u8],
+        new_payload: &[u8],
+        virtual_size: Option<u32>,
+    ) -> ModResult<StagedChange> {
         let id = format!("0x{entry_name64:016x}_t{type_id}");
         let safe_archive = archive_rel_path.replace(['/', '\\', ':'], "_");
         let staged_dir = self.root_dir.join("payloads").join(&safe_archive);
@@ -109,6 +136,7 @@ impl EditWorkspace {
             staged_file,
             orig_file: Some(orig_file),
             new_size: new_payload.len() as u64,
+            virtual_size,
             updated_at: Timestamp::now(),
         };
         self.state
@@ -202,8 +230,10 @@ impl EditWorkspace {
                 structural_patches += 1;
                 patches.push(ModPatch {
                     path: ch.entry_name64_hex.clone(),
+                    display_path: Some(ch.entry_path.clone()),
                     archive: Some(ch.archive_rel_path.clone()),
                     type_id: Some(ch.type_id),
+                    virtual_size: None,
                     base_sha256: Some(ch.base_sha256.clone()),
                     file: None,
                     op: ops,
@@ -216,8 +246,10 @@ impl EditWorkspace {
                 patches.push(ModPatch {
                     // Export canonical hash so typed extensions and custom labels never mismatch on deploy.
                     path: ch.entry_name64_hex.clone(),
+                    display_path: Some(ch.entry_path.clone()),
                     archive: Some(ch.archive_rel_path.clone()),
                     type_id: Some(ch.type_id),
+                    virtual_size: ch.virtual_size,
                     base_sha256: Some(ch.base_sha256.clone()),
                     file: Some(rel),
                     op: Vec::new(),
@@ -237,8 +269,10 @@ impl EditWorkspace {
                 description: description.to_string(),
                 author: String::new(),
                 target_archive,
+                mode: Some("replace".into()),
             },
             patch: patches,
+            addon: Vec::new(),
         };
         manifest.save(&out_dir.join("mod.toml"))?;
         Ok(ExportModStats {

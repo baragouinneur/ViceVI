@@ -171,11 +171,69 @@ impl Archive {
                     cipher.alg
                 )));
             }
-            let enc_tables = keys
-                .encrypt_tables()
-                .map_err(|e| RpfError::Crypto(e.to_string()))?;
             let enc_key = keys
                 .encrypt_key(cipher.key_id)
+                .map_err(|e| RpfError::Crypto(e.to_string()))?;
+            let storage_form = entry.storage_form();
+            let validate_enc = |cand: &vicevi_crypto::TableSet| -> bool {
+                const MAX_PROBE_BYTES: usize = 2 * 1024 * 1024;
+                if payload_bytes.len() > MAX_PROBE_BYTES {
+                    return false;
+                }
+                match storage_form {
+                    StorageForm::Resource | StorageForm::ChunkedFile => {
+                        let use_explicit_offset = entry.chunk_format == Some(3);
+                        let mut cursor = 0usize;
+                        let mut found_chunk = None;
+                        for ch in &entry.chunks {
+                            let start = if use_explicit_offset {
+                                match usize::try_from(ch.offset) {
+                                    Ok(v) => v,
+                                    Err(_) => return false,
+                                }
+                            } else {
+                                cursor
+                            };
+                            let Some(end) = start.checked_add(ch.stored_size as usize) else {
+                                return false;
+                            };
+                            if ch.codec == CHUNK_CODEC_ZLIB && end <= payload_bytes.len() {
+                                found_chunk = Some((start, end, ch.decoded_size));
+                                break;
+                            }
+                            let Some(next) = start.checked_add(ch.aligned_total() as usize) else {
+                                return false;
+                            };
+                            cursor = next;
+                        }
+                        let Some((start, end, decoded_size)) = found_chunk else {
+                            return false;
+                        };
+                        let mut trial = payload_bytes.to_vec();
+                        ctr_stripes(cand, enc_key, cipher, &mut trial);
+                        let dec = ZlibDecoder::new(&trial[start..end]);
+                        read_bounded(dec, decoded_size as u64, "ctr probe")
+                            .is_ok_and(|out| out.len() == decoded_size as usize)
+                    }
+                    StorageForm::RawDeflate => {
+                        let cap = if entry.location.decoded_size > 0 {
+                            entry
+                                .location
+                                .decoded_size
+                                .min(MAX_DECOMPRESSED_ENTRY_BYTES)
+                        } else {
+                            MAX_PROBE_BYTES as u64
+                        };
+                        let mut trial = payload_bytes.to_vec();
+                        ctr_stripes(cand, enc_key, cipher, &mut trial);
+                        let dec = DeflateDecoder::new(&trial[..]);
+                        read_bounded(dec, cap, "ctr probe").is_ok()
+                    }
+                    StorageForm::RawFile => false,
+                }
+            };
+            let enc_tables = keys
+                .resolve_encrypt_tables(&validate_enc)
                 .map_err(|e| RpfError::Crypto(e.to_string()))?;
             ctr_stripes(enc_tables, enc_key, cipher, payload_bytes);
         }

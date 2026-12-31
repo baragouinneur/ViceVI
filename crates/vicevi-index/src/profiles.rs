@@ -40,6 +40,8 @@ pub struct GameProfile {
     pub exe_path: Option<PathBuf>,
     pub external_tables_path: Option<PathBuf>,
     pub external_keys_path: Option<PathBuf>,
+    #[serde(default)]
+    pub bcpack_tables_path: Option<PathBuf>,
     #[serde(default = "default_max_nested_depth")]
     pub max_nested_depth: usize,
     pub created_at: Timestamp,
@@ -131,6 +133,7 @@ impl ProfileStore {
         let prof_spec = PlatformProfile::for_kind(detected_platform);
         let exe_candidate = game_dir.join(&prof_spec.executable_name);
         let exe_path = exe_candidate.exists().then_some(exe_candidate);
+        let bcpack_tables_path = discover_bcpack_tables(&game_dir, None);
         let now = Timestamp::now();
 
         let id = Uuid::new_v4().to_string();
@@ -142,6 +145,7 @@ impl ProfileStore {
             exe_path,
             external_tables_path: None,
             external_keys_path: None,
+            bcpack_tables_path,
             max_nested_depth: default_max_nested_depth(),
             created_at: now,
             last_opened_at: now,
@@ -159,6 +163,7 @@ impl ProfileStore {
         id_or_name: &str,
         external_tables_path: Option<Option<PathBuf>>,
         external_keys_path: Option<Option<PathBuf>>,
+        bcpack_tables_path: Option<Option<PathBuf>>,
         max_nested_depth: Option<usize>,
     ) -> IndexResult<GameProfile> {
         let p = self
@@ -169,6 +174,9 @@ impl ProfileStore {
         }
         if let Some(k) = external_keys_path {
             p.external_keys_path = k;
+        }
+        if let Some(b) = bcpack_tables_path {
+            p.bcpack_tables_path = b;
         }
         if let Some(d) = max_nested_depth {
             p.max_nested_depth = d.clamp(1, 16);
@@ -226,6 +234,9 @@ impl ProfileStore {
         p.game_dir = new_dir;
         p.platform = platform;
         p.exe_path = exe_candidate.exists().then_some(exe_candidate);
+        if p.bcpack_tables_path.is_none() {
+            p.bcpack_tables_path = discover_bcpack_tables(&p.game_dir, None);
+        }
         p.last_opened_at = Timestamp::now();
         let cloned = p.clone();
         self.save()?;
@@ -383,7 +394,28 @@ pub fn auto_detect_installations() -> Vec<DetectedInstallation> {
     found
 }
 
-fn infer_platform(dir: &Path) -> PlatformKind {
+/// Locate a user-supplied `bcpack-tables.bin` without bundling copyrighted tables.
+/// Search order: explicit path -> `<game_dir>/bcpack-tables.bin` -> `<game_dir>/data/ttdb/bcpack-tables.bin`
+/// -> OS app cache dir -> OS app-data root.
+pub fn discover_bcpack_tables(game_dir: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let candidates = [
+        Some(game_dir.join("bcpack-tables.bin")),
+        Some(game_dir.join("data/ttdb/bcpack-tables.bin")),
+        vicevi_crypto::default_cache_dir()
+            .and_then(|d| d.parent().map(|p| p.join("bcpack-tables.bin"))),
+        ProfileStore::default_root()
+            .ok()
+            .map(|r| r.join("bcpack-tables.bin")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+pub(crate) fn infer_platform(dir: &Path) -> PlatformKind {
     if dir.join("eboot.bin").exists() {
         PlatformKind::Ps5
     } else if dir.join("GTA6.exe").exists() {
@@ -428,17 +460,27 @@ mod tests {
 
         let tbl = game.path().join("tables.bin");
         let keys = game.path().join("keys.bin");
+        let bcpack = game.path().join("bcpack-tables.bin");
         let updated = store
             .update_profile_settings(
                 &prof.id,
                 Some(Some(tbl.clone())),
                 Some(Some(keys.clone())),
+                Some(Some(bcpack.clone())),
                 Some(99),
             )
             .unwrap();
         assert_eq!(updated.max_nested_depth, 16);
         assert_eq!(updated.external_tables_path, Some(tbl));
         assert_eq!(updated.external_keys_path, Some(keys));
+        assert_eq!(updated.bcpack_tables_path, Some(bcpack));
+
+        // Auto-discovery finds game_dir/data/ttdb/bcpack-tables.bin.
+        let ttdb = game.path().join("data/ttdb");
+        fs::create_dir_all(&ttdb).unwrap();
+        let auto_bcpack = ttdb.join("bcpack-tables.bin");
+        fs::write(&auto_bcpack, b"placeholder").unwrap();
+        assert_eq!(discover_bcpack_tables(game.path(), None), Some(auto_bcpack));
 
         // Reload from disk to confirm atomic persistence.
         let mut reloaded = ProfileStore::load_from(root.path().to_path_buf()).unwrap();

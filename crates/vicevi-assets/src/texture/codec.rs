@@ -580,8 +580,54 @@ pub fn encode_png_channel(rgba: &[u8], w: u32, h: u32, view: ChannelView) -> Ass
     encode_png_rgba(&filtered, w, h)
 }
 
+/// Box-filter downsample an RGBA8 image by 2x (clamping minimum dimension to 1x1).
+pub fn downsample_box2(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(w - 1);
+                    let sy = (y * 2 + dy).min(h - 1);
+                    let off = ((sy * w + sx) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += src[off + c] as u32;
+                    }
+                    cnt += 1;
+                }
+            }
+            let doff = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                out[doff + c] = (sum[c] / cnt) as u8;
+            }
+        }
+    }
+    (nw, nh, out)
+}
+
+/// Generate a box-filtered RGBA8 mip chain of length `levels` (largest level first).
+pub fn generate_rgba_mip_chain(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    levels: u32,
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let count = levels.max(1) as usize;
+    let mut chain = Vec::with_capacity(count);
+    chain.push((w, h, rgba.to_vec()));
+    for i in 1..count {
+        let (pw, ph, ref prev) = chain[i - 1];
+        chain.push(downsample_box2(prev, pw, ph));
+    }
+    chain
+}
+
 /// Pure-Rust PNG/RGBA -> DXGI encoder supporting uncompressed RGBA8/BGRA8/R8/A8 plus
-/// clean-room BC1 and BC3 block encoders (zero external C/ISPC binaries required).
+/// clean-room BC1, BC3, BC4, BC5, and BC7 block encoders (zero external C/ISPC binaries required).
 pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<Vec<u8>> {
     let npx = (w as usize) * (h as usize);
     if rgba.len() != npx * 4 {
@@ -602,6 +648,21 @@ pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<
         65 => Ok(rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
         70..=72 => Ok(encode_bc1(rgba, w as usize, h as usize)),
         76..=78 => Ok(encode_bc3(rgba, w as usize, h as usize)),
+        79..=80 => Ok(crate::texture::bcn::encode_bc4(
+            rgba, w as usize, h as usize, false,
+        )),
+        81 => Ok(crate::texture::bcn::encode_bc4(
+            rgba, w as usize, h as usize, true,
+        )),
+        82..=83 => Ok(crate::texture::bcn::encode_bc5(
+            rgba, w as usize, h as usize, false,
+        )),
+        84 => Ok(crate::texture::bcn::encode_bc5(
+            rgba, w as usize, h as usize, true,
+        )),
+        97..=99 => Ok(crate::texture::bcn::encode_bc7(
+            rgba, w as usize, h as usize,
+        )),
         other => Err(AssetError::WriteRefused(format!(
             "PNG re-encode to DXGI {other} ({}) is not supported in pure Rust yet; supply a matching DDS file instead",
             dxgi_format_name(other)

@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Box, Download, Maximize2, RotateCcw, Grid3x3 } from "lucide-react";
+import { Box, Download, Grid3x3, Maximize2, RotateCcw, Wrench, AlertTriangle } from "lucide-react";
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { useI18n } from "../../i18n";
 import type { ModelSummary } from "../../types/vicevi";
 import { base64ToBytes, triggerDownloadBase64 } from "../../utils/format";
@@ -12,6 +13,9 @@ interface ModelInspectorProps {
   summary: ModelSummary;
   glbBase64: string;
   expanded?: boolean;
+  activeLod?: number;
+  onSelectLod?: (lod: number) => void;
+  onLoadBcpackTables?: () => Promise<void>;
   onRequestExpand?: () => void;
 }
 
@@ -20,6 +24,9 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   summary,
   glbBase64,
   expanded = false,
+  activeLod = 0,
+  onSelectLod,
+  onLoadBcpackTables,
   onRequestExpand,
 }) => {
   const { t } = useI18n();
@@ -51,11 +58,22 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.12;
     host.innerHTML = "";
     host.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    try {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const room = new RoomEnvironment();
+      envRT = pmrem.fromScene(room, 0.04);
+      scene.environment = envRT.texture;
+      room.dispose();
+      pmrem.dispose();
+    } catch {
+      // Headless / minimal WebGL contexts fall back to direct lights.
+    }
 
     const camera = new THREE.PerspectiveCamera(42, width / Math.max(height, 1), 0.05, 500);
     camera.position.set(3.2, 2.2, 4.4);
@@ -64,14 +82,14 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
 
-    const hemi = new THREE.HemisphereLight(0xf5f5f7, 0x262629, 1.3);
+    const hemi = new THREE.HemisphereLight(0xf5f5f7, 0x262629, 1.25);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.1);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
     keyLight.position.set(5, 8, 6);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xd8e32f, 0.9);
+    const rimLight = new THREE.DirectionalLight(0xd8e32f, 0.8);
     rimLight.position.set(-5, 3, -6);
     scene.add(rimLight);
 
@@ -121,7 +139,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
           scene.add(helper);
 
           const dist = maxDim * 1.45;
-          camera.position.set(dist * 0.85, dist * 0.55, dist * 1.1);
+          camera.position.set(dist * 0.85, dist * 0.52, dist * 1.12);
           controls.target.set(0, size.y * 0.42, 0);
           controls.update();
         },
@@ -163,6 +181,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
           mats.forEach((m) => m.dispose());
         }
       });
+      envRT?.dispose();
       renderer.dispose();
       modelRootRef.current = null;
       boxHelperRef.current = null;
@@ -192,6 +211,9 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   }, [showBox]);
 
   const outGlb = filename.replace(/\.[^.]+$/, "") + ".glb";
+  const lodCount = summary.lod_count ?? 1;
+  const boneCount = summary.bone_count ?? 0;
+  const matCount = summary.material_count ?? 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -210,6 +232,79 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
           <span style={{ color: "var(--accent)" }}>RAGE 9</span>
         </div>
       </div>
+
+      {/* Telemetry pills */}
+      {(lodCount > 1 || boneCount > 0 || matCount > 0) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          {lodCount > 1 && (
+            <span className="pill pill-mono">
+              {lodCount} {t("model.lod")}
+            </span>
+          )}
+          {boneCount > 0 && (
+            <span className="pill pill-mono">
+              {boneCount} {t("model.bones")}
+            </span>
+          )}
+          {matCount > 0 && (
+            <span className="pill pill-mono">
+              {matCount} {t("model.materials")}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Quick LOD pill switcher */}
+      {lodCount > 1 && onSelectLod && (
+        <div className="segmented" role="group" aria-label={t("model.lod")}>
+          {Array.from({ length: Math.min(lodCount, 4) }, (_, lod) => (
+            <button
+              key={lod}
+              type="button"
+              className={`segmented-btn ${activeLod === lod ? "active" : ""}`}
+              onClick={() => onSelectLod(lod)}
+            >
+              <span>
+                {t("model.lod")}
+                {lod}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Non-blocking BCPack warning */}
+      {summary.bcpack_missing && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 9px",
+            borderRadius: "var(--radius-md)",
+            background: "rgba(245, 158, 11, 0.12)",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+            fontSize: 11,
+            color: "var(--amber)",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+            <span>{t("model.bcpackFallbackHint")}</span>
+          </span>
+          {onLoadBcpackTables && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ flexShrink: 0 }}
+              onClick={() => void onLoadBcpackTables()}
+            >
+              {t("model.loadBcpack")}
+            </button>
+          )}
+        </div>
+      )}
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
         <div style={{ display: "inline-flex", gap: 4 }}>
@@ -238,27 +333,26 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
           </button>
         </div>
 
-        <div style={{ display: "inline-flex", gap: 4 }}>
-          {!expanded && onRequestExpand && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onRequestExpand}
-              title={t("model.expand")}
-              aria-label={t("model.expand")}
-            >
-              <Maximize2 size={12} />
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => triggerDownloadBase64(glbBase64, outGlb, "model/gltf-binary")}
-          >
-            <Download size={12} /> .glb
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => triggerDownloadBase64(glbBase64, outGlb, "model/gltf-binary")}
+        >
+          <Download size={12} /> .glb
+        </button>
       </div>
+
+      {!expanded && onRequestExpand && (
+        <button
+          type="button"
+          className="btn btn-primary"
+          style={{ width: "100%", justifyContent: "center" }}
+          onClick={onRequestExpand}
+        >
+          {summary.is_vehicle ? <Wrench size={14} /> : <Maximize2 size={14} />}
+          <span>{summary.is_vehicle ? t("model.openGarage") : t("model.openStudio")}</span>
+        </button>
+      )}
 
       <span className="pill pill-amber" style={{ alignSelf: "flex-start" }}>
         {t("model.readOnlyBadge")} · glTF 2.0

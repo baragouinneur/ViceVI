@@ -41,6 +41,7 @@ export interface GameProfile {
   exe_path: string | null;
   external_tables_path: string | null;
   external_keys_path: string | null;
+  bcpack_tables_path?: string | null;
   max_nested_depth?: number;
   created_at: string;
   last_opened_at: string;
@@ -155,6 +156,12 @@ export interface ModelSummary {
   aabb_min: [number, number, number];
   aabb_max: [number, number, number];
   names: string[];
+  lod_count?: number;
+  bone_count?: number;
+  material_count?: number;
+  is_vehicle?: boolean;
+  has_hi_variant?: boolean;
+  bcpack_missing?: boolean;
 }
 
 export interface AwcStreamSummary {
@@ -184,7 +191,13 @@ export interface RawInspection {
 export type PreviewPayload =
   | { type: "text"; language: string; content: string; line_count: number }
   | { type: "text_table"; entries: TextTableEntry[]; groups: number; string_pages: number }
-  | { type: "textures"; textures: TexturePreviewItem[]; total_textures?: number; offset?: number }
+  | {
+      type: "textures";
+      textures: TexturePreviewItem[];
+      total_textures?: number;
+      offset?: number;
+      bcpack_missing?: boolean;
+    }
   | { type: "model"; summary: ModelSummary; glb_base64: string }
   | { type: "audio"; streams: AwcStreamSummary[] }
   | { type: "raw"; info: RawInspection };
@@ -198,6 +211,8 @@ export interface AssetPreview {
   payload: PreviewPayload;
 }
 
+export type DeployTargetMode = "rpf9_rebuild" | "vise_loose" | "openrage_loose" | "hybrid";
+
 export interface StagedChange {
   id: string;
   archive_rel_path: string;
@@ -208,6 +223,7 @@ export interface StagedChange {
   base_sha256: string;
   staged_file: string;
   new_size: number;
+  virtual_size?: number | null;
   updated_at: string;
 }
 
@@ -227,6 +243,8 @@ export interface InstalledMod {
   installed_at: string;
   target_archives?: string[];
   patch_count?: number;
+  mode?: string | null;
+  addon_count?: number;
 }
 
 export interface ConflictReport {
@@ -238,7 +256,7 @@ export interface ConflictReport {
 
 export interface DeployArchivePlan {
   archive: string;
-  mode: "in_place_signed" | "full_rebuild" | "refused";
+  mode: "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "refused";
   patch_count: number;
   refusals: string[];
 }
@@ -248,6 +266,9 @@ export interface DeployPreflight {
   archives: DeployArchivePlan[];
   conflicts: ConflictReport[];
   errors: string[];
+  deploy_mode?: DeployTargetMode;
+  addon_file_count?: number;
+  loose_compatible?: boolean;
 }
 
 export interface DeployReceipt {
@@ -257,6 +278,7 @@ export interface DeployReceipt {
   written_files: string[];
   backups: [string, string, string][];
   mods_included: string[];
+  deploy_mode?: string | null;
 }
 
 export type EntrySortField = "name" | "kind" | "coverage" | "storage" | "size";
@@ -325,6 +347,8 @@ export interface KeySourceStatus {
   source: string;
   has_decrypt_support: boolean;
   detail: string;
+  bcpack_loaded?: boolean;
+  bcpack_path?: string | null;
 }
 
 export interface VerifyIssue {
@@ -440,6 +464,7 @@ export interface ModMeta {
   description: string;
   author: string;
   target_archive: string;
+  mode?: string | null;
 }
 
 export type PatchOp =
@@ -451,16 +476,81 @@ export type PatchOp =
 
 export interface ModPatch {
   path: string;
+  display_path?: string | null;
   archive?: string | null;
   type_id?: number | null;
+  virtual_size?: number | null;
   base_sha256?: string | null;
   file?: string | null;
   op: PatchOp[];
 }
 
+export interface ModAddonFile {
+  target_path: string;
+  file: string;
+  type_id?: number | null;
+  virtual_size?: number | null;
+  mount?: string | null;
+}
+
 export interface ModManifest {
   mod: ModMeta;
   patch: ModPatch[];
+  addon?: ModAddonFile[];
+}
+
+export interface ExternalNativeItem {
+  id: string;
+  rel_path: string;
+  display_name: string;
+  ext: string;
+  type_id: number;
+  asset_kind: string;
+  size: number;
+  virtual_size?: number | null;
+  has_rsc8: boolean;
+  is_hi_variant: boolean;
+  previewable_3d: boolean;
+  source_container: "file" | "folder" | "zip" | "rpf" | string;
+}
+
+export interface SuggestedVehicleTarget {
+  archive_path: string;
+  entry_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+  display_name: string;
+  stem: string;
+  score: number;
+}
+
+export interface NativeReplaceMapping {
+  item_id: string;
+  target_archive_path: string;
+  target_entry_path: string;
+  target_name64_hex: string;
+  target_type_id: number;
+}
+
+export interface ExternalSourceInspection {
+  source_path: string;
+  source_kind: "file" | "folder" | "zip" | "rpf" | string;
+  source_label: string;
+  items: ExternalNativeItem[];
+  is_vehicle_pack: boolean;
+  detected_stem?: string | null;
+  suggested_targets: SuggestedVehicleTarget[];
+  suggested_mappings: NativeReplaceMapping[];
+  warnings: string[];
+}
+
+export interface NativeReplaceResult {
+  action: string;
+  applied_count: number;
+  auto_enabled_edit_mode: boolean;
+  staged_changes: StagedChange[];
+  exported_mod_dir?: string | null;
+  installed_mod?: InstalledMod | null;
 }
 
 export interface PatchPreviewResult {
@@ -583,4 +673,166 @@ export interface ApplyUpdateResult {
 }
 
 export type AppView = "onboarding" | "explorer" | "mods";
+
+export type DiagnosticStatus = "ready" | "partial" | "error";
+
+export interface ExecutableDiagnostic {
+  found: boolean;
+  path: string | null;
+  sha256: string | null;
+  scan_ok: boolean;
+  scan_error: string | null;
+  decrypt_key_count: number;
+  encrypt_key_count: number;
+  rsa_key_count: number;
+  decrypt_key_ids: string[];
+  encrypt_key_ids: string[];
+  candidate_table_sets: number;
+  decrypt_tables_settled: boolean;
+  encrypt_tables_settled: boolean;
+}
+
+export interface BcpackDiagnostic {
+  found: boolean;
+  path: string | null;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface ArchiveDiagnosticSample {
+  rel_path: string;
+  opened: boolean;
+  entry_count: number;
+  toc_encrypted: boolean;
+  toc_descriptor: number | null;
+  rsa_status: string;
+  ctr_sample_ok: boolean | null;
+  zft_count: number;
+  error: string | null;
+}
+
+export interface RetailDiagnosticReport {
+  game_dir: string;
+  platform: PlatformKind;
+  overall_status: DiagnosticStatus;
+  executable: ExecutableDiagnostic;
+  bcpack: BcpackDiagnostic;
+  archives_total: number;
+  archives_opened: number;
+  archives_failed: number;
+  rsa_verified: number;
+  rsa_failed: number;
+  total_entries: number;
+  encrypted_entries: number;
+  zft_fragments_found: number;
+  ttpf_stores_found: number;
+  ttpf_with_bcpack: number;
+  bcpack_sample_decode_ok: boolean | null;
+  toc_descriptors_resolved: number[];
+  encrypt_tables_settled: boolean;
+  samples: ArchiveDiagnosticSample[];
+  recommendations: string[];
+}
+
+export type TextureSourceKind = "embedded" | "companion_ztd" | "ttpf" | "fallback";
+
+export type BoneCategory = "door" | "hood" | "trunk" | "wheel" | "extra" | "chassis" | "other";
+
+export type PaintRecipe = "metallic" | "matte" | "pearlescent" | "chrome" | "two_tone" | "livery";
+
+export interface StudioBoneInfo {
+  index: number;
+  name: string;
+  parent: number | null;
+  category: BoneCategory;
+  articulation_axis: string | null;
+  min_angle_deg: number;
+  max_angle_deg: number;
+  default_angle_deg: number;
+  local_pos: [number, number, number];
+}
+
+export interface StudioPartInfo {
+  id: string;
+  name: string;
+  bone_name: string | null;
+  category: BoneCategory;
+  default_visible: boolean;
+  triangle_count: number;
+}
+
+export interface StudioMaterialInfo {
+  index: number;
+  name: string;
+  role: string;
+  diffuse_source: TextureSourceKind;
+  normal_source: TextureSourceKind;
+  roughness_source: TextureSourceKind;
+  diffuse_name: string | null;
+  bcpack_blocked: boolean;
+}
+
+export interface StudioLiveryInfo {
+  id: string;
+  name: string;
+  png_base64: string;
+}
+
+export interface StudioRimInfo {
+  id: string;
+  name: string;
+  archive_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+}
+
+export interface TextureResolutionReport {
+  embedded: number;
+  companion_ztd: number;
+  ttpf: number;
+  fallback: number;
+  bcpack_blocked: number;
+}
+
+export interface RimOverrideSpec {
+  id: string;
+  name: string;
+  archive_path: string;
+  entry_name64_hex: string;
+  type_id: number;
+}
+
+export interface VehicleExportOptions {
+  mode: "raw" | "assembled";
+  lod_index: number;
+  use_hi_variant: boolean;
+  bone_angles_deg: Record<string, number>;
+  hidden_parts: string[];
+  paint_recipe: PaintRecipe;
+  primary_hex: string;
+  secondary_hex: string;
+  pearlescent_hex: string;
+  livery_id: string | null;
+  rim_override: RimOverrideSpec | null;
+}
+
+export interface VehicleStudioPayload {
+  summary: ModelSummary;
+  glb_base64: string;
+  available_lods: number[];
+  active_lod: number;
+  has_hi_variant: boolean;
+  using_hi_variant: boolean;
+  is_vehicle: boolean;
+  bones: StudioBoneInfo[];
+  parts: StudioPartInfo[];
+  materials: StudioMaterialInfo[];
+  liveries: StudioLiveryInfo[];
+  available_rims: StudioRimInfo[];
+  active_rim_id: string | null;
+  bcpack_missing: boolean;
+  bcpack_missing_count: number;
+  texture_sources: TextureResolutionReport;
+}
+
 

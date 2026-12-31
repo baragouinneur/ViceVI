@@ -7,7 +7,10 @@ use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::rbf0_to_xml;
-use vicevi_assets::model::{decode_drawable_or_dict, encode_glb};
+use vicevi_assets::model::{
+    build_vehicle_studio_glb, decode_drawable_or_dict, decode_fragment, encode_glb,
+    StudioBuildParams, TextureCatalog,
+};
 use vicevi_assets::texture::codec::{encode_dds_dx10, encode_png_rgba};
 use vicevi_assets::texture::ttpf::TtpfStore;
 use vicevi_assets::texture::ztd::ZtdDictionary;
@@ -17,13 +20,13 @@ use vicevi_crypto::{
 };
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
-    auto_detect_installations, run_harvest, run_index, search_entries, HarvestConfig,
-    HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress, NoopHarvestSink, ProfileStore,
-    ProgressSink, SearchQuery,
+    auto_detect_installations, run_harvest, run_index, run_retail_diagnostic, search_entries,
+    HarvestConfig, HarvestHandle, IndexConfig, IndexDb, IndexHandle, IndexProgress,
+    NoopHarvestSink, ProfileStore, ProgressSink, SearchQuery,
 };
-use vicevi_mods::{ModManager, ModManifest};
+use vicevi_mods::{DeployOptions, DeployTargetMode, ModManager, ModManifest};
 use vicevi_names::NameRegistry;
-use vicevi_rpf9::{name64, verify_archive, Archive};
+use vicevi_rpf9::{name64, verify_archive, Archive, LooseResourceHeader};
 use walkdir::WalkDir;
 
 #[derive(Parser)]
@@ -108,6 +111,18 @@ enum Commands {
         #[arg(long)]
         exe: Option<PathBuf>,
     },
+    /// Run a zero-key-leak diagnostic report on a retail or synthetic GTA VI directory.
+    DiagnoseRetail {
+        dir: PathBuf,
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        #[arg(long)]
+        bcpack: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 200)]
+        max_archives: usize,
+    },
     /// Extract an entry from an RPF9 archive (`archive.rpf` + entry name or `0xhash`).
     Extract {
         archive: PathBuf,
@@ -155,6 +170,25 @@ enum ProfileCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CliDeployMode {
+    Rpf9Rebuild,
+    ViseLoose,
+    OpenrageLoose,
+    Hybrid,
+}
+
+impl From<CliDeployMode> for DeployTargetMode {
+    fn from(m: CliDeployMode) -> Self {
+        match m {
+            CliDeployMode::Rpf9Rebuild => Self::Rpf9Rebuild,
+            CliDeployMode::ViseLoose => Self::ViseLoose,
+            CliDeployMode::OpenrageLoose => Self::OpenRageLoose,
+            CliDeployMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ModCmd {
     Init {
@@ -166,6 +200,8 @@ enum ModCmd {
     },
     Check {
         profile: String,
+        #[arg(long, value_enum, default_value_t = CliDeployMode::Rpf9Rebuild)]
+        mode: CliDeployMode,
     },
     Install {
         profile: String,
@@ -177,6 +213,8 @@ enum ModCmd {
         target_dir: PathBuf,
         #[arg(long)]
         confirm_original_mutation: bool,
+        #[arg(long, value_enum, default_value_t = CliDeployMode::Rpf9Rebuild)]
+        mode: CliDeployMode,
     },
     Rollback {
         profile: String,
@@ -473,6 +511,67 @@ async fn main() -> Result<()> {
                 bail!("verification reported errors");
             }
         }
+        Commands::DiagnoseRetail {
+            dir,
+            exe,
+            bcpack,
+            json,
+            max_archives,
+        } => {
+            let report =
+                run_retail_diagnostic(&dir, exe.as_deref(), bcpack.as_deref(), max_archives);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("ViceVI Retail Diagnostic (zero raw key material exported)");
+                println!("  Directory:  {}", report.game_dir);
+                println!("  Platform:   {:?}", report.platform);
+                println!("  Status:     {:?}", report.overall_status);
+                println!(
+                    "  Executable: found={} scan_ok={} dec_keys={} enc_keys={} rsa_keys={} table_sets={} dec_settled={} enc_settled={}",
+                    report.executable.found,
+                    report.executable.scan_ok,
+                    report.executable.decrypt_key_count,
+                    report.executable.encrypt_key_count,
+                    report.executable.rsa_key_count,
+                    report.executable.candidate_table_sets,
+                    report.executable.decrypt_tables_settled,
+                    report.executable.encrypt_tables_settled
+                );
+                if let Some(ref sha) = report.executable.sha256 {
+                    println!("  Exe SHA256: {sha}");
+                }
+                println!(
+                    "  Archives:   {}/{} opened ({} failed) | RSA valid={} failed={}",
+                    report.archives_opened,
+                    report.archives_total,
+                    report.archives_failed,
+                    report.rsa_verified,
+                    report.rsa_failed
+                );
+                println!(
+                    "  Entries:    {} total ({} CTR-encrypted, {} .zft fragments)",
+                    report.total_entries, report.encrypted_entries, report.zft_fragments_found
+                );
+                println!(
+                    "  TTPF/BCPack: {} store(s) ({} BCPack) | tables_found={} valid={} sample_ok={:?}",
+                    report.ttpf_stores_found,
+                    report.ttpf_with_bcpack,
+                    report.bcpack.found,
+                    report.bcpack.valid,
+                    report.bcpack_sample_decode_ok
+                );
+                if !report.recommendations.is_empty() {
+                    println!("  Recommendations:");
+                    for rec in &report.recommendations {
+                        println!("    - {rec}");
+                    }
+                }
+            }
+            if report.overall_status == vicevi_index::DiagnosticStatus::Error {
+                bail!("retail diagnostic reported error status");
+            }
+        }
         Commands::Extract {
             archive,
             entry,
@@ -481,23 +580,49 @@ async fn main() -> Result<()> {
         } => {
             let keys = load_keys_for_path(&archive, exe.as_deref(), None, None)?;
             let arch = Archive::open_file(&archive, keys.as_ref())?;
-            let h = if let Some(hx) = entry
+            let (lookup_name, preferred_type): (&str, Option<u8>) =
+                if let Some(stem) = entry.strip_suffix(".zft") {
+                    (stem, Some(3))
+                } else if let Some(stem) = entry.strip_suffix(".zdr") {
+                    (stem, Some(2))
+                } else if let Some(stem) = entry.strip_suffix(".zdd") {
+                    (stem, Some(4))
+                } else if let Some(stem) = entry.strip_suffix(".ztd") {
+                    (stem, Some(5))
+                } else {
+                    (entry.as_str(), None)
+                };
+            let h = if let Some(hx) = lookup_name
                 .strip_prefix("0x")
-                .or_else(|| entry.strip_prefix("0X"))
+                .or_else(|| lookup_name.strip_prefix("0X"))
             {
                 u64::from_str_radix(hx, 16)?
             } else {
-                name64(&entry)
+                name64(lookup_name)
             };
-            let found = arch
-                .find_entry_by_name64(h)
+            let found = preferred_type
+                .and_then(|tid| {
+                    arch.entries()
+                        .iter()
+                        .find(|e| e.name64 == h && e.location.type_id == tid)
+                })
+                .or_else(|| arch.find_entry_by_name64(h))
                 .with_context(|| format!("entry '{entry}' (0x{h:016x}) not found"))?;
             let bytes = arch.read_entry(found, keys.as_ref())?;
             if let Some(p) = out.parent() {
                 fs::create_dir_all(p)?;
             }
             fs::write(&out, bytes)?;
-            println!("Extracted {} to {}", entry, out.display());
+            if let Some(vw) = found.location.virtual_word {
+                let vs = vw & 0x7FFF_FFF0;
+                println!(
+                    "Extracted {} to {} (virtual_size={vs})",
+                    entry,
+                    out.display()
+                );
+            } else {
+                println!("Extracted {} to {}", entry, out.display());
+            }
         }
         Commands::Convert {
             input,
@@ -525,27 +650,45 @@ async fn main() -> Result<()> {
                     encode_dds_dx10(&[lin], w, h, texs[0].dxgi)?
                 }
                 ("ztd", "png") => {
-                    let vs = if virtual_size > 0 {
-                        virtual_size
-                    } else {
-                        0x200
-                    };
-                    let dict = ZtdDictionary::parse(&data, vs)?;
-                    let rgba = dict.decode_rgba(&data, 0)?;
+                    let (payload, vs) = unwrap_rsc8_payload(&data, virtual_size, 0x200);
+                    let dict = ZtdDictionary::parse(payload, vs)?;
+                    let rgba = dict.decode_rgba(payload, 0)?;
                     encode_png_rgba(
                         &rgba,
                         dict.textures[0].width as u32,
                         dict.textures[0].height as u32,
                     )?
                 }
-                ("zdr", "glb") => {
-                    let vs = if virtual_size > 0 {
-                        virtual_size
-                    } else {
-                        0x500
-                    };
-                    let mesh = decode_drawable_or_dict(&data, vs, false)?;
+                ("zdr", "glb") | ("zdd", "glb") => {
+                    let (payload, vs) = unwrap_rsc8_payload(&data, virtual_size, 0x500);
+                    let mesh = decode_drawable_or_dict(payload, vs, ext == "zdd")?;
                     encode_glb(&mesh)?.0
+                }
+                ("zft", "glb") => {
+                    let (payload, vs) = if let Ok(hdr) = LooseResourceHeader::parse(&data) {
+                        (&data[16..], hdr.virtual_size() as usize)
+                    } else if virtual_size > 0 {
+                        (&data[..], virtual_size)
+                    } else {
+                        bail!("pass --virtual-size <bytes> for raw .zft resources (or use an RSC8-wrapped file)");
+                    };
+                    let frag = decode_fragment(payload, vs)?;
+                    let mut catalog = TextureCatalog::default();
+                    for d in &frag.drawables {
+                        catalog.add_embedded(&d.embedded_textures);
+                    }
+                    build_vehicle_studio_glb(StudioBuildParams {
+                        drawables: &frag.drawables,
+                        catalog: &catalog,
+                        bcpack_tables: None,
+                        lod_index: 0,
+                        has_hi_variant: false,
+                        using_hi_variant: false,
+                        available_rims: Vec::new(),
+                        rim_override: None,
+                        export_options: None,
+                    })?
+                    .0
                 }
                 ("awc", "wav") | ("awc", "opus") => {
                     let awc = AwcContainer::parse(data)?;
@@ -576,7 +719,7 @@ async fn main() -> Result<()> {
                 m.save(&out)?;
                 println!("Wrote mod template to {}", out.display());
             }
-            ModCmd::Check { profile } => {
+            ModCmd::Check { profile, mode } => {
                 let store = ProfileStore::load_default()?;
                 let prof = store
                     .find(&profile)
@@ -588,7 +731,12 @@ async fn main() -> Result<()> {
                     prof.external_keys_path.as_deref(),
                 )?;
                 let mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let pf = mgr.check_deploy(&prof.game_dir, keys.as_ref())?;
+                let pf = mgr.check_deploy_with_options(
+                    &prof.game_dir,
+                    keys.as_ref(),
+                    prof.max_nested_depth,
+                    mode.into(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&pf)?);
                 if !pf.ok {
                     bail!("preflight check refused deployment");
@@ -617,6 +765,7 @@ async fn main() -> Result<()> {
                 profile,
                 target_dir,
                 confirm_original_mutation,
+                mode,
             } => {
                 let store = ProfileStore::load_default()?;
                 let prof = store
@@ -629,11 +778,16 @@ async fn main() -> Result<()> {
                     prof.external_keys_path.as_deref(),
                 )?;
                 let mut mgr = ModManager::open(&store.profile_dir(&prof.id))?;
-                let rec = mgr.deploy(
+                let rec = mgr.deploy_with_options(
                     &prof.game_dir,
                     &target_dir,
                     keys.as_ref(),
-                    confirm_original_mutation,
+                    &DeployOptions {
+                        confirm_original_mutation,
+                        max_nested_depth: prof.max_nested_depth,
+                        deploy_mode: mode.into(),
+                        ..Default::default()
+                    },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             }
@@ -652,6 +806,16 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+fn unwrap_rsc8_payload(data: &[u8], virtual_size: usize, fallback_vs: usize) -> (&[u8], usize) {
+    if let Ok(hdr) = LooseResourceHeader::parse(data) {
+        (&data[16..], hdr.virtual_size() as usize)
+    } else if virtual_size > 0 {
+        (data, virtual_size)
+    } else {
+        (data, fallback_vs)
+    }
 }
 
 fn print_entries(

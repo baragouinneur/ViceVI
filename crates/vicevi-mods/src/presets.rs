@@ -263,8 +263,10 @@ mod tests {
                         description: "".into(),
                         author: "".into(),
                         target_archive: "common.rpf".into(),
+                        mode: None,
                     },
                     patch: Vec::new(),
+                    addon: Vec::new(),
                 },
             )
             .unwrap();
@@ -278,8 +280,10 @@ mod tests {
                         description: "".into(),
                         author: "".into(),
                         target_archive: "common.rpf".into(),
+                        mode: None,
                     },
                     patch: Vec::new(),
+                    addon: Vec::new(),
                 },
             )
             .unwrap();
