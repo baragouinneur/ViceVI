@@ -5,6 +5,8 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
 [![CI — Tests, Clippy & Security Checks](https://github.com/baragouinneur/ViceVI/actions/workflows/ci.yml/badge.svg)](https://github.com/baragouinneur/ViceVI/actions/workflows/ci.yml)
 [![Build ViceVI Release Binaries](https://github.com/baragouinneur/ViceVI/actions/workflows/build.yml/badge.svg)](https://github.com/baragouinneur/ViceVI/actions/workflows/build.yml)
 
+**Documentation:** [Roadmap (`v0.6`–`v1.0`)](docs/ROADMAP.md) · [Format Spec Coverage](docs/SPEC_COVERAGE.md) · [Design System](DESIGN.md)
+
 ---
 
 ## Screenshots
