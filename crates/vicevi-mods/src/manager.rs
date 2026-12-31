@@ -690,9 +690,30 @@ impl ModManager {
             DeployTargetMode::ViseLoose | DeployTargetMode::OpenRageLoose
         );
         for (outer_rel, node) in tree {
+            let total_patches = node.total_patch_count();
+            if outer_rel == crate::LOOSE_FILES_ARCHIVE {
+                match resolve_loose_file_edits(game_dir, &node) {
+                    Ok(_) => archives_plan.push(DeployArchivePlan {
+                        archive: outer_rel,
+                        mode: "loose_files".into(),
+                        patch_count: total_patches,
+                        refusals: Vec::new(),
+                    }),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        errors.push(format!("{outer_rel}: {msg}"));
+                        archives_plan.push(DeployArchivePlan {
+                            archive: outer_rel,
+                            mode: "refused".into(),
+                            patch_count: total_patches,
+                            refusals: vec![msg],
+                        });
+                    }
+                }
+                continue;
+            }
             let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
-            let total_patches = node.total_patch_count();
             if !src_path.exists() {
                 let msg = format!("target archive not found: {}", src_path.display());
                 errors.push(msg.clone());
@@ -744,9 +765,11 @@ impl ModManager {
             addons.iter().all(|(_, pkg_dir, addon)| {
                 safe_relative_path(&addon.target_path).is_ok()
                     && safe_relative_path(&addon.file).is_ok_and(|rel| pkg_dir.join(rel).is_file())
-            }) && archives_plan
-                .iter()
-                .all(|a| !a.archive.is_empty() && game_dir.join(&a.archive).exists())
+            }) && archives_plan.iter().all(|a| {
+                !a.archive.is_empty()
+                    && (a.archive == crate::LOOSE_FILES_ARCHIVE
+                        || game_dir.join(&a.archive).exists())
+            })
         };
 
         Ok(DeployPreflight {
@@ -826,6 +849,45 @@ impl ModManager {
             match opts.deploy_mode {
                 DeployTargetMode::Rpf9Rebuild | DeployTargetMode::Hybrid => {
                     for (outer_rel, node) in tree {
+                        if outer_rel == crate::LOOSE_FILES_ARCHIVE {
+                            let loose_edits = resolve_loose_file_edits(game_dir, &node)?;
+                            for (safe_rel, rel_key, new_bytes) in loose_edits {
+                                let src_path = game_dir.join(&safe_rel);
+                                let dst_path = target_dir.join(&safe_rel);
+                                if let Some(parent) = dst_path.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                if same_dir {
+                                    fs::create_dir_all(&backup_root)?;
+                                    let bkp_file = backup_root.join(format!(
+                                        "loose_{}",
+                                        rel_key.replace(['/', '\\'], "_")
+                                    ));
+                                    let orig_hash = sha256_file(&src_path)?;
+                                    fs::copy(&src_path, &bkp_file)?;
+                                    let bkp_hash = sha256_file(&bkp_file)?;
+                                    if orig_hash != bkp_hash {
+                                        return Err(ModError::SafetyRefusal(
+                                            "backup SHA-256 verification failed".into(),
+                                        ));
+                                    }
+                                    backups.push((src_path.clone(), bkp_file, orig_hash));
+                                    let stage_dst = dst_path.with_file_name(format!(
+                                        ".{}.vicevi-stage",
+                                        dst_path.file_name().unwrap_or_default().to_string_lossy()
+                                    ));
+                                    fs::write(&stage_dst, &new_bytes)?;
+                                    if let Err(e) = fs::rename(&stage_dst, &dst_path) {
+                                        let _ = fs::remove_file(&stage_dst);
+                                        return Err(e.into());
+                                    }
+                                } else {
+                                    fs::write(&dst_path, &new_bytes)?;
+                                }
+                                written_files.push(dst_path);
+                            }
+                            continue;
+                        }
                         let safe_rel = safe_relative_path(&outer_rel)?;
                         let src_path = game_dir.join(&safe_rel);
                         let dst_path = target_dir.join(&safe_rel);
@@ -915,6 +977,22 @@ impl ModManager {
                 }
                 DeployTargetMode::ViseLoose => {
                     for (outer_rel, node) in tree {
+                        if outer_rel == crate::LOOSE_FILES_ARCHIVE {
+                            let loose_edits = resolve_loose_file_edits(game_dir, &node)?;
+                            for (safe_rel, _rel_key, new_bytes) in loose_edits {
+                                let dst_path = target_dir
+                                    .join("mods")
+                                    .join("stream")
+                                    .join("loose")
+                                    .join(&safe_rel);
+                                if let Some(parent) = dst_path.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                fs::write(&dst_path, &new_bytes)?;
+                                written_files.push(dst_path);
+                            }
+                            continue;
+                        }
                         let safe_rel = safe_relative_path(&outer_rel)?;
                         let src_path = game_dir.join(&safe_rel);
                         let archive = Archive::open_file(&src_path, keys)?;
@@ -1735,6 +1813,20 @@ fn write_openrage_mod_dir(
         }
         let tree = build_archive_tree(grouped, max_nested_depth)?;
         for (outer_rel, node) in tree {
+            if outer_rel == crate::LOOSE_FILES_ARCHIVE {
+                let loose_edits = resolve_loose_file_edits(game_dir, &node)?;
+                for (safe_rel, _rel_key, new_bytes) in loose_edits {
+                    let rel_out = PathBuf::from("loose").join(&safe_rel);
+                    let dst_path = mod_root.join(&rel_out);
+                    if let Some(parent) = dst_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dst_path, &new_bytes)?;
+                    deployed_files.push(rel_out.to_string_lossy().replace('\\', "/"));
+                    written_files.push(dst_path);
+                }
+                continue;
+            }
             let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
             let archive = Archive::open_file(&src_path, keys)?;
@@ -1815,6 +1907,85 @@ fn write_openrage_mod_dir(
     fs::write(&mod_json_path, serde_json::to_vec_pretty(&mod_json)?)?;
     written_files.push(mod_json_path);
     Ok(())
+}
+
+fn resolve_loose_file_edits(
+    game_dir: &Path,
+    node: &ArchiveNode,
+) -> ModResult<Vec<(PathBuf, String, Vec<u8>)>> {
+    if !node.children.is_empty() {
+        return Err(ModError::Precondition(
+            "loose file target '@loose' cannot contain nested archive segments".into(),
+        ));
+    }
+    let game_canon = game_dir.canonicalize().ok();
+    let mut order: Vec<String> = Vec::new();
+    let mut rel_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut vanilla_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut current_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+
+    for (mod_name, pkg_dir, patch) in &node.patches {
+        let rel_str = patch
+            .display_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(patch.path.trim());
+        let safe_rel = safe_relative_path(rel_str)?;
+        let rel_key = safe_rel.to_string_lossy().replace('\\', "/");
+        let src_path = game_dir.join(&safe_rel);
+        if !src_path.is_file() {
+            return Err(ModError::Precondition(format!(
+                "mod '{mod_name}': loose file '{}' not found in game directory",
+                rel_key
+            )));
+        }
+        if let (Some(ref root_c), Ok(src_c)) = (&game_canon, src_path.canonicalize()) {
+            if !src_c.starts_with(root_c) {
+                return Err(ModError::SafetyRefusal(format!(
+                    "loose file '{}' escapes game directory",
+                    rel_key
+                )));
+            }
+        }
+
+        if let std::collections::hash_map::Entry::Vacant(e) = vanilla_bytes.entry(rel_key.clone()) {
+            let orig = fs::read(&src_path)?;
+            rel_paths.insert(rel_key.clone(), safe_rel);
+            e.insert(orig.clone());
+            current_bytes.insert(rel_key.clone(), orig);
+            order.push(rel_key.clone());
+        }
+
+        let orig_buf = vanilla_bytes.get(&rel_key).unwrap();
+        let next_buf = if patch.file.is_some() {
+            apply_patch(orig_buf, patch, Some(pkg_dir))?
+        } else {
+            if let Some(ref expected) = patch.base_sha256 {
+                let actual = crate::patch::sha256_hex(orig_buf);
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    return Err(ModError::Precondition(format!(
+                        "base_sha256 mismatch for loose file '{rel_key}': expected {expected}, got {actual}"
+                    )));
+                }
+            }
+            let mut acc = current_bytes.get(&rel_key).unwrap().clone();
+            for op in &patch.op {
+                acc = apply_op(&acc, op, &rel_key)?;
+            }
+            acc
+        };
+        current_bytes.insert(rel_key, next_buf);
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|k| {
+            let p = rel_paths.remove(&k).unwrap();
+            let b = current_bytes.remove(&k).unwrap();
+            (p, k, b)
+        })
+        .collect())
 }
 
 fn rollback_files(
@@ -2732,5 +2903,152 @@ mod security_tests {
             .find_entry_by_name64(name64("vehicles/base_car"))
             .unwrap();
         assert_eq!(restored.read_entry(re, &NoKeyProvider).unwrap(), orig);
+    }
+
+    #[test]
+    fn loose_file_patches_automerge_deploy_all_modes_and_rollback() {
+        let game = tempdir().unwrap();
+        let profile = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        fs::create_dir_all(game.path().join("config")).unwrap();
+        let xml_path = game.path().join("config/startup.xml");
+        let orig_xml = "<startup><title>Vice</title><fps>60</fps></startup>";
+        fs::write(&xml_path, orig_xml).unwrap();
+
+        let mk_pkg = |name: &str, path: &str, find: &str, repl: &str| {
+            let pkg = profile.path().join(name);
+            let m = ModManifest {
+                meta: crate::manifest::ModMeta {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    description: "loose test".into(),
+                    author: String::new(),
+                    target_archive: crate::LOOSE_FILES_ARCHIVE.into(),
+                    mode: Some("replace".into()),
+                },
+                patch: vec![ModPatch {
+                    path: format!("0x{:016x}", name64(path)),
+                    display_path: Some(path.into()),
+                    archive: Some(crate::LOOSE_FILES_ARCHIVE.into()),
+                    type_id: Some(0xFF),
+                    virtual_size: None,
+                    base_sha256: Some(sha256_hex(orig_xml.as_bytes())),
+                    file: None,
+                    op: vec![PatchOp::Text {
+                        find: find.into(),
+                        replace: repl.into(),
+                        count: 1,
+                    }],
+                }],
+                addon: Vec::new(),
+            };
+            m.save(&pkg.join("mod.toml")).unwrap();
+            pkg
+        };
+
+        let p1 = mk_pkg(
+            "ModA",
+            "config/startup.xml",
+            "<title>Vice</title>",
+            "<title>ViceVI</title>",
+        );
+        let p2 = mk_pkg(
+            "ModB",
+            "config/startup.xml",
+            "<fps>60</fps>",
+            "<fps>120</fps>",
+        );
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&p1).unwrap();
+        mgr.install_folder(&p2).unwrap();
+
+        // Preflight reports loose_files mode cleanly.
+        let pf = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::Hybrid)
+            .unwrap();
+        assert!(pf.ok, "loose preflight failed: {:?}", pf.errors);
+        assert_eq!(pf.archives[0].mode, "loose_files");
+
+        // Refuse same_dir mutation without confirmation.
+        let refused = mgr.deploy_with_options(
+            game.path(),
+            game.path(),
+            &NoKeyProvider,
+            &DeployOptions {
+                confirm_original_mutation: false,
+                deploy_mode: DeployTargetMode::Rpf9Rebuild,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(refused, Err(ModError::SafetyRefusal(_))));
+
+        // ViseLoose writes under mods/stream/loose/.
+        let r_vise = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: false,
+                    deploy_mode: DeployTargetMode::ViseLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let vise_xml =
+            fs::read_to_string(out_dir.path().join("mods/stream/loose/config/startup.xml"))
+                .unwrap();
+        assert_eq!(
+            vise_xml,
+            "<startup><title>ViceVI</title><fps>120</fps></startup>"
+        );
+        assert!(mgr.rollback(&r_vise.id).unwrap());
+        assert!(!out_dir
+            .path()
+            .join("mods/stream/loose/config/startup.xml")
+            .exists());
+
+        // OpenRageLoose writes under mods/<slug>/loose/.
+        let r_or = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: false,
+                    deploy_mode: DeployTargetMode::OpenRageLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let or_xml =
+            fs::read_to_string(out_dir.path().join("mods/moda/loose/config/startup.xml")).unwrap();
+        assert_eq!(
+            or_xml,
+            "<startup><title>ViceVI</title><fps>60</fps></startup>"
+        );
+        assert!(mgr.rollback(&r_or.id).unwrap());
+
+        // Hybrid in-place on game_dir creates SHA-256 backup and rolls back cleanly.
+        let r_hyb = mgr
+            .deploy_with_options(
+                game.path(),
+                game.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: true,
+                    deploy_mode: DeployTargetMode::Hybrid,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&xml_path).unwrap(),
+            "<startup><title>ViceVI</title><fps>120</fps></startup>"
+        );
+        assert!(mgr.rollback(&r_hyb.id).unwrap());
+        assert_eq!(fs::read_to_string(&xml_path).unwrap(), orig_xml);
     }
 }

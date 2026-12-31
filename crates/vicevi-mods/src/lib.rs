@@ -18,6 +18,9 @@ pub use patch::{apply_op, apply_patch, parse_archive_chain, sha256_hex};
 pub use presets::{ApplyPresetResult, ModPreset, ModPresetEntry, PresetStore};
 pub use workspace::{ChangeSetState, EditWorkspace, ExportModStats, StagedChange};
 
+/// Virtual archive key targeting loose non-archive files on disk inside `game_dir`.
+pub const LOOSE_FILES_ARCHIVE: &str = "@loose";
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

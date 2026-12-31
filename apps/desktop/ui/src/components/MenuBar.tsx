@@ -27,6 +27,9 @@ interface MenuBarProps {
   hasSelection: boolean;
   viewMode: "list" | "grid";
   rightPaneOpen: boolean;
+  canBack?: boolean;
+  canForward?: boolean;
+  canUp?: boolean;
   pendingUpdate?: PendingUpdate | null;
   applyingUpdate?: boolean;
   onApplyPendingUpdate?: () => void;
@@ -43,6 +46,9 @@ interface MenuBarProps {
   onChangeView: (view: AppView) => void;
   onToggleViewMode: () => void;
   onToggleRightPane: () => void;
+  onBack?: () => void;
+  onForward?: () => void;
+  onUp?: () => void;
   onRefreshIndex: () => void;
   onImportHashDict?: () => void;
   onVerifyArchiveIntegrity?: () => void;
@@ -63,6 +69,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   hasSelection,
   viewMode,
   rightPaneOpen,
+  canBack = false,
+  canForward = false,
+  canUp = false,
   pendingUpdate = null,
   applyingUpdate = false,
   onApplyPendingUpdate,
@@ -79,6 +88,9 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onChangeView,
   onToggleViewMode,
   onToggleRightPane,
+  onBack,
+  onForward,
+  onUp,
   onRefreshIndex,
   onImportHashDict,
   onVerifyArchiveIntegrity,
@@ -171,6 +183,25 @@ export const MenuBar: React.FC<MenuBarProps> = ({
         shortcut: "Ctrl+2",
         disabled: !hasProfile,
         onClick: () => onChangeView("mods"),
+      },
+      { separator: true },
+      {
+        label: t("toolbar.back"),
+        shortcut: "Alt+←",
+        disabled: !hasProfile || view !== "explorer" || !canBack || !onBack,
+        onClick: onBack,
+      },
+      {
+        label: t("toolbar.forward"),
+        shortcut: "Alt+→",
+        disabled: !hasProfile || view !== "explorer" || !canForward || !onForward,
+        onClick: onForward,
+      },
+      {
+        label: t("toolbar.up"),
+        shortcut: "Backspace",
+        disabled: !hasProfile || view !== "explorer" || !canUp || !onUp,
+        onClick: onUp,
       },
       { separator: true },
       {

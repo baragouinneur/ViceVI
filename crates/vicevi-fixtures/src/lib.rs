@@ -501,6 +501,28 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     let dict_path = out_dir.join("vicevi_demo_names.txt");
     fs::write(&dict_path, SYNTHETIC_NAMES.join("\n") + "\n")?;
 
+    // --- 7. Synthetic loose non-archive files (v0.6.0 Explorer) ---
+    fs::create_dir_all(out_dir.join("config"))?;
+    fs::create_dir_all(out_dir.join("videos"))?;
+    fs::write(
+        out_dir.join("config/startup.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StartupConfig>\n  <WindowTitle>ViceVI Dev Sandbox</WindowTitle>\n  <TargetFps>60</TargetFps>\n  <Language>auto</Language>\n</StartupConfig>\n",
+    )?;
+    fs::write(
+        out_dir.join("config/graphics.json"),
+        "{\n  \"preset\": \"high\",\n  \"hdr\": true,\n  \"anisotropic_filtering\": 16,\n  \"ray_tracing\": false\n}\n",
+    )?;
+    let mut bk2 = vec![0u8; 48];
+    bk2[0..4].copy_from_slice(b"KB2j");
+    bk2[4..8].copy_from_slice(&40u32.to_le_bytes());
+    bk2[8..12].copy_from_slice(&120u32.to_le_bytes());
+    bk2[20..24].copy_from_slice(&1920u32.to_le_bytes());
+    bk2[24..28].copy_from_slice(&1080u32.to_le_bytes());
+    bk2[28..32].copy_from_slice(&60u32.to_le_bytes());
+    bk2[32..36].copy_from_slice(&1u32.to_le_bytes());
+    bk2[40..44].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(out_dir.join("videos/intro_demo.bk2"), &bk2)?;
+
     Ok(GeneratedFixtures {
         root_dir: out_dir.to_path_buf(),
         exe_path,

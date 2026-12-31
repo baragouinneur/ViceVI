@@ -498,6 +498,9 @@ impl IndexDb {
                 vicevi_names::NameSource::Dictionary => "dictionary",
                 vicevi_names::NameSource::Unresolved => "unresolved",
             };
+            if arch_vpath == crate::LOOSE_FILES_ARCHIVE || cur_src == "disk" {
+                continue;
+            }
             if cur_src == "custom_label" && new_src != "custom_label" {
                 continue;
             }
@@ -522,6 +525,48 @@ impl IndexDb {
         }
         tx.commit()?;
         Ok(count)
+    }
+
+    /// Look up a single indexed entry by archive virtual path, Murmur3-64 hex hash, and optional type id.
+    pub fn find_entry_by_archive_and_hash(
+        &self,
+        archive_virtual_path: &str,
+        name64_hex: &str,
+        type_id: Option<i64>,
+    ) -> IndexResult<Option<EntryRow>> {
+        let lower_hash = name64_hex.to_ascii_lowercase();
+        let row = if let Some(tid) = type_id {
+            self.conn
+                .query_row(
+                    "SELECT e.id, e.archive_id, a.virtual_path, e.entry_index, e.virtual_path,
+                            e.display_name, e.extension, e.name64_hex, e.joaat_hex, e.type_id,
+                            e.asset_kind, e.spec_coverage, e.storage_form, e.stored_size, e.decoded_size,
+                            e.is_encrypted, e.is_nested_rpf, e.name_source
+                     FROM entries e
+                     JOIN archives a ON a.id = e.archive_id
+                     WHERE a.virtual_path = ?1 AND LOWER(e.name64_hex) = ?2 AND e.type_id = ?3
+                     LIMIT 1",
+                    params![archive_virtual_path, lower_hash, tid],
+                    map_entry_row,
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT e.id, e.archive_id, a.virtual_path, e.entry_index, e.virtual_path,
+                            e.display_name, e.extension, e.name64_hex, e.joaat_hex, e.type_id,
+                            e.asset_kind, e.spec_coverage, e.storage_form, e.stored_size, e.decoded_size,
+                            e.is_encrypted, e.is_nested_rpf, e.name_source
+                     FROM entries e
+                     JOIN archives a ON a.id = e.archive_id
+                     WHERE a.virtual_path = ?1 AND LOWER(e.name64_hex) = ?2
+                     LIMIT 1",
+                    params![archive_virtual_path, lower_hash],
+                    map_entry_row,
+                )
+                .optional()?
+        };
+        Ok(row)
     }
 
     /// Delete archive rows for top-level files that no longer exist on disk.

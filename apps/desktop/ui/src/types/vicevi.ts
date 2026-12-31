@@ -256,7 +256,7 @@ export interface ConflictReport {
 
 export interface DeployArchivePlan {
   archive: string;
-  mode: "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "refused";
+  mode: "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "loose_files" | "refused";
   patch_count: number;
   refusals: string[];
 }
@@ -833,6 +833,28 @@ export interface VehicleStudioPayload {
   bcpack_missing: boolean;
   bcpack_missing_count: number;
   texture_sources: TextureResolutionReport;
+}
+
+export interface EntryThumbnail {
+  png_base64: string | null;
+  texture_count: number;
+  mosaic: boolean;
+  width: number;
+  height: number;
+  cached: boolean;
+  skipped_reason: string | null;
+}
+
+export interface ExplorerLocation {
+  archivePath: string;
+  folderPath: string;
+}
+
+export interface BreadcrumbSegment {
+  label: string;
+  kind: "archive" | "loose" | "folder" | "unresolved";
+  archivePath: string;
+  folderPath: string;
 }
 
 

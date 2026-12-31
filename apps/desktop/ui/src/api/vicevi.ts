@@ -836,5 +836,20 @@ export const viceviApi = {
         })
       : previewMock.createNativeAddonMod(sourcePath, modName, version, description, mountFolder, itemIds),
 
+  getEntryThumbnail: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<import("../types/vicevi").EntryThumbnail>("get_entry_thumbnail", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+        })
+      : previewMock.getEntryThumbnail(archiveVirtualPath, entryName64Hex, typeId),
+
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

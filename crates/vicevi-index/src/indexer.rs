@@ -18,12 +18,27 @@ use vicevi_names::{NameRegistry, NameSource};
 use vicevi_rpf9::{Archive, StorageForm};
 use walkdir::WalkDir;
 
+/// Virtual archive key grouping loose non-`.rpf` / non-`.ttpf` files on disk inside `game_dir`.
+pub const LOOSE_FILES_ARCHIVE: &str = "@loose";
+
+fn default_max_loose_files() -> usize {
+    50_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexConfig {
     pub max_nested_depth: usize,
     pub max_archives_per_scan: usize,
     pub full_reindex: bool,
     pub sniff_entry_magic: bool,
+    #[serde(default = "default_max_loose_files")]
+    pub max_loose_files: usize,
+    #[serde(default = "default_true")]
+    pub index_loose_files: bool,
 }
 
 impl Default for IndexConfig {
@@ -33,6 +48,8 @@ impl Default for IndexConfig {
             max_archives_per_scan: 20_000,
             full_reindex: false,
             sniff_entry_magic: true,
+            max_loose_files: default_max_loose_files(),
+            index_loose_files: true,
         }
     }
 }
@@ -205,12 +222,33 @@ pub async fn run_index(
         p.warnings.clear();
     });
 
-    // Discover disk `.rpf` and loose `.ttpf` files without loading payloads.
+    // Discover disk `.rpf`, loose `.ttpf`, and loose non-archive files without loading payloads.
     let mut disk_rpfs: Vec<(PathBuf, String, u64, i64)> = Vec::new();
     let mut loose_ttpfs: Vec<(PathBuf, String, u64, i64)> = Vec::new();
+    let mut loose_files: Vec<(PathBuf, String, u64, i64)> = Vec::new();
     let mut valid_disk_paths = HashSet::new();
+    let mut loose_cap_warned = false;
 
-    for entry in WalkDir::new(&game_dir).into_iter().filter_map(Result::ok) {
+    for entry in WalkDir::new(&game_dir)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_symlink() {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "mods" | "extracted" | ".git"
+                );
+            }
+            true
+        })
+        .filter_map(Result::ok)
+    {
         if handle.is_cancelled() {
             handle.update(sink.as_ref(), |p| {
                 p.state = IndexState::Cancelled;
@@ -218,13 +256,22 @@ pub async fn run_index(
             });
             return Ok(handle.status());
         }
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || entry.file_type().is_symlink() {
             continue;
         }
         let path = entry.path().to_path_buf();
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == ".vicevi-sandbox")
+        {
             continue;
-        };
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -242,21 +289,37 @@ pub async fn run_index(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if ext.eq_ignore_ascii_case("rpf") {
+        if ext == "rpf" {
             valid_disk_paths.insert(path.display().to_string());
             disk_rpfs.push((path, rel, size, mtime_ns));
-        } else if ext.eq_ignore_ascii_case("ttpf") {
+        } else if ext == "ttpf" {
             valid_disk_paths.insert(path.display().to_string());
             loose_ttpfs.push((path, rel, size, mtime_ns));
+        } else if config.index_loose_files {
+            if loose_files.len() < config.max_loose_files {
+                loose_files.push((path, rel, size, mtime_ns));
+            } else if !loose_cap_warned {
+                loose_cap_warned = true;
+                let cap = config.max_loose_files;
+                handle.update(sink.as_ref(), |p| {
+                    p.warnings
+                        .push(format!("loose file limit ({cap}) reached; truncating scan"));
+                });
+            }
         }
     }
 
     disk_rpfs.sort_by(|a, b| a.1.cmp(&b.1));
     loose_ttpfs.sort_by(|a, b| a.1.cmp(&b.1));
+    loose_files.sort_by(|a, b| a.1.cmp(&b.1));
+    if !loose_files.is_empty() {
+        valid_disk_paths.insert(game_dir.display().to_string());
+    }
 
-    let total_bytes: u64 =
-        disk_rpfs.iter().map(|x| x.2).sum::<u64>() + loose_ttpfs.iter().map(|x| x.2).sum::<u64>();
-    let total_count = disk_rpfs.len() + loose_ttpfs.len();
+    let total_bytes: u64 = disk_rpfs.iter().map(|x| x.2).sum::<u64>()
+        + loose_ttpfs.iter().map(|x| x.2).sum::<u64>()
+        + loose_files.iter().map(|x| x.2).sum::<u64>();
+    let total_count = disk_rpfs.len() + loose_ttpfs.len() + usize::from(!loose_files.is_empty());
 
     handle.update(sink.as_ref(), |p| {
         p.phase = "indexing".into();
@@ -269,6 +332,12 @@ pub async fn run_index(
         db.clear_all()?;
     } else {
         let _ = db.prune_missing_disk_archives(&valid_disk_paths)?;
+        if loose_files.is_empty() {
+            let _ = db.conn.execute(
+                "DELETE FROM archives WHERE virtual_path = ?1",
+                [LOOSE_FILES_ARCHIVE],
+            );
+        }
     }
 
     let mut total_entries_indexed = 0usize;
@@ -478,6 +547,97 @@ pub async fn run_index(
         });
     }
 
+    // Index loose non-`.rpf` / non-`.ttpf` files inside `game_dir` into the virtual `@loose` node.
+    if !loose_files.is_empty() && !handle.is_cancelled() {
+        let loose_total_size: u64 = loose_files.iter().map(|x| x.2).sum();
+        let loose_max_mtime: i64 = loose_files.iter().map(|x| x.3).max().unwrap_or(0);
+        let mut fp_hasher = Sha256::new();
+        fp_hasher.update((loose_files.len() as u64).to_le_bytes());
+        fp_hasher.update(loose_total_size.to_le_bytes());
+        fp_hasher.update(loose_max_mtime.to_le_bytes());
+        let loose_fp = hex::encode(&fp_hasher.finalize()[..8]);
+
+        let should_skip_loose = !config.full_reindex
+            && db
+                .lookup_archive(LOOSE_FILES_ARCHIVE)
+                .ok()
+                .flatten()
+                .is_some_and(|prev| {
+                    prev.header_fingerprint == loose_fp
+                        && prev.entry_count == loose_files.len() as i64
+                        && prev.status == "ok"
+                });
+
+        if should_skip_loose {
+            archives_skipped += 1;
+            archives_done += 1;
+            bytes_scanned += loose_total_size;
+            total_entries_indexed += loose_files.len();
+            handle.update(sink.as_ref(), |p| {
+                p.archives_done = archives_done;
+                p.archives_skipped_unchanged = archives_skipped;
+                p.entries_indexed = total_entries_indexed;
+                p.bytes_scanned = bytes_scanned;
+            });
+        } else {
+            let mut records = Vec::with_capacity(loose_files.len());
+            for (idx, (path, rel_path, size, _mtime_ns)) in loose_files.iter().enumerate() {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let head = if config.sniff_entry_magic {
+                    let mut buf = [0u8; 32];
+                    File::open(path)
+                        .and_then(|mut f| f.read(&mut buf))
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .map(|n| buf[..n].to_vec())
+                } else {
+                    None
+                };
+                let (kind, cov) = classify_asset(0xFF, ext.as_deref(), head.as_deref());
+                records.push(NewEntryRecord {
+                    entry_index: idx as i64,
+                    virtual_path: format!("{LOOSE_FILES_ARCHIVE}/{rel_path}"),
+                    display_name: rel_path.clone(),
+                    extension: ext,
+                    name64_hex: format!("0x{:016x}", vicevi_rpf9::name64(rel_path)),
+                    joaat_hex: Some(format!("0x{:08x}", vicevi_rpf9::joaat(rel_path.as_bytes()))),
+                    type_id: 0xFF,
+                    asset_kind: kind.as_str().into(),
+                    spec_coverage: cov.as_str().into(),
+                    storage_form: "loose_file".into(),
+                    stored_size: *size as i64,
+                    decoded_size: *size as i64,
+                    is_encrypted: false,
+                    is_nested_rpf: false,
+                    name_source: "disk".into(),
+                });
+            }
+            let _ = db.upsert_archive_and_entries(
+                LOOSE_FILES_ARCHIVE,
+                &game_dir.display().to_string(),
+                None,
+                loose_total_size as i64,
+                loose_max_mtime,
+                &loose_fp,
+                false,
+                "ok",
+                None,
+                &records,
+            );
+            archives_done += 1;
+            bytes_scanned += loose_total_size;
+            total_entries_indexed += records.len();
+            handle.update(sink.as_ref(), |p| {
+                p.archives_done = archives_done;
+                p.entries_indexed = total_entries_indexed;
+                p.bytes_scanned = bytes_scanned;
+            });
+        }
+    }
+
     let final_state = if handle.is_cancelled() {
         IndexState::Cancelled
     } else {
@@ -651,4 +811,112 @@ fn estimate_eta(start: Instant, done: u64, total: u64) -> Option<f64> {
         return None;
     }
     Some((total - done) as f64 / rate)
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use super::*;
+    use crate::search::{search_entries, SearchQuery};
+    use tempfile::tempdir;
+    use vicevi_crypto::NoKeyProvider;
+
+    #[tokio::test]
+    async fn indexes_loose_files_skips_working_dirs_and_preserves_disk_names() {
+        let dir = tempdir().unwrap();
+        let game = dir.path().join("game");
+        let db_path = dir.path().join("index.db");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        std::fs::create_dir_all(game.join("videos")).unwrap();
+        std::fs::create_dir_all(game.join("mods/workspace")).unwrap();
+        std::fs::create_dir_all(game.join("extracted")).unwrap();
+
+        std::fs::write(game.join("config/startup.xml"), "<startup><ok/></startup>").unwrap();
+        std::fs::write(game.join("config/graphics.json"), r#"{"preset":"ultra"}"#).unwrap();
+        let mut bk2 = vec![0u8; 48];
+        bk2[0..4].copy_from_slice(b"KB2j");
+        std::fs::write(game.join("videos/intro_demo.bk2"), &bk2).unwrap();
+        std::fs::write(game.join(".vicevi-sandbox"), "marker").unwrap();
+        std::fs::write(game.join("mods/workspace/ignored.txt"), "skip me").unwrap();
+        std::fs::write(game.join("extracted/ignored.xml"), "<skip/>").unwrap();
+
+        let keys: Arc<dyn KeyProvider> = Arc::new(NoKeyProvider);
+        let names = Arc::new(Mutex::new(NameRegistry::new()));
+        let handle = IndexHandle::new("test".into());
+        let sink: Arc<dyn ProgressSink> = Arc::new(NoopProgressSink);
+
+        let prog = run_index(
+            game.clone(),
+            db_path.clone(),
+            PlatformProfile::xbox_series(),
+            keys,
+            Arc::clone(&names),
+            IndexConfig::default(),
+            handle,
+            sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prog.state, IndexState::Completed);
+
+        let mut db = IndexDb::open(&db_path).unwrap();
+        let archs = db.list_archives().unwrap();
+        let loose_arch = archs
+            .iter()
+            .find(|a| a.virtual_path == LOOSE_FILES_ARCHIVE)
+            .expect("@loose virtual archive should exist");
+        assert_eq!(loose_arch.entry_count, 3);
+
+        let page = db
+            .list_entries_in_archive_paged(
+                LOOSE_FILES_ARCHIVE,
+                50,
+                0,
+                crate::EntrySortField::Name,
+                crate::SortDir::Asc,
+            )
+            .unwrap();
+        let names_list: Vec<&str> = page.items.iter().map(|e| e.display_name.as_str()).collect();
+        assert_eq!(
+            names_list,
+            vec![
+                "config/graphics.json",
+                "config/startup.xml",
+                "videos/intro_demo.bk2"
+            ]
+        );
+        assert!(page
+            .items
+            .iter()
+            .all(|e| e.storage_form == "loose_file" && e.name_source == "disk"));
+        assert_eq!(page.items[2].asset_kind, "video_bk2");
+        assert_eq!(page.items[2].spec_coverage, "unverified_raw");
+
+        // Lookup by hash helper works for @loose.
+        let startup_hex = format!("0x{:016x}", vicevi_rpf9::name64("config/startup.xml"));
+        let found = db
+            .find_entry_by_archive_and_hash(LOOSE_FILES_ARCHIVE, &startup_hex, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.display_name, "config/startup.xml");
+
+        // Dictionary refresh must never overwrite real disk names or name_source.
+        let mut dict_reg = NameRegistry::new();
+        dict_reg.insert_dictionary_name("config/startup.xml");
+        let updated = db
+            .refresh_resolved_names(&dict_reg, vicevi_crypto::PlatformKind::XboxSeries)
+            .unwrap();
+        assert_eq!(updated, 0);
+
+        // FTS5 search finds loose files.
+        let res = search_entries(
+            &db,
+            &SearchQuery {
+                text: "startup".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].archive_path, LOOSE_FILES_ARCHIVE);
+    }
 }

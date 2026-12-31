@@ -414,7 +414,7 @@ const mockArchives: ArchiveRow[] = [
     mtime_ns: 1,
     header_fingerprint: "a1b2c3d4",
     toc_encrypted: true,
-    entry_count: 4,
+    entry_count: 5,
     status: "ok",
     error_message: null,
   },
@@ -493,6 +493,19 @@ const mockArchives: ArchiveRow[] = [
     header_fingerprint: "ttpf0001",
     toc_encrypted: false,
     entry_count: 1,
+    status: "ok",
+    error_message: null,
+  },
+  {
+    id: 8,
+    virtual_path: "@loose",
+    disk_path: "@loose",
+    parent_archive_id: null,
+    file_size: 65_840,
+    mtime_ns: 1,
+    header_fingerprint: "loose001",
+    toc_encrypted: false,
+    entry_count: 3,
     status: "ok",
     error_message: null,
   },
@@ -879,6 +892,106 @@ const mockEntries: EntryRow[] = [
     is_nested_rpf: false,
     name_source: "dictionary",
   },
+  {
+    id: 205,
+    archive_id: 1,
+    archive_path: "common.rpf",
+    entry_index: 3,
+    virtual_path: "common.rpf/0xdeadbeef00000001.bin",
+    display_name: "0xdeadbeef00000001.bin",
+    extension: "bin",
+    name64_hex: "0xdeadbeef00000001",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "unknown",
+    spec_coverage: "unverified_raw",
+    storage_form: "raw_file",
+    stored_size: 2_048,
+    decoded_size: 2_048,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "hash_only",
+  },
+  {
+    id: 206,
+    archive_id: 1,
+    archive_path: "common.rpf",
+    entry_index: 4,
+    virtual_path: "common.rpf/0xdeadbeef00000002.bin",
+    display_name: "0xdeadbeef00000002.bin",
+    extension: "bin",
+    name64_hex: "0xdeadbeef00000002",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "unknown",
+    spec_coverage: "unverified_raw",
+    storage_form: "raw_file",
+    stored_size: 4_096,
+    decoded_size: 4_096,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "hash_only",
+  },
+  {
+    id: 601,
+    archive_id: 8,
+    archive_path: "@loose",
+    entry_index: 0,
+    virtual_path: "@loose/config/startup.xml",
+    display_name: "config/startup.xml",
+    extension: "xml",
+    name64_hex: "0x7100000000000001",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "loose_file",
+    stored_size: 214,
+    decoded_size: 214,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "disk",
+  },
+  {
+    id: 602,
+    archive_id: 8,
+    archive_path: "@loose",
+    entry_index: 1,
+    virtual_path: "@loose/config/graphics.json",
+    display_name: "config/graphics.json",
+    extension: "json",
+    name64_hex: "0x7100000000000002",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "xml_text",
+    spec_coverage: "verified",
+    storage_form: "loose_file",
+    stored_size: 98,
+    decoded_size: 98,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "disk",
+  },
+  {
+    id: 603,
+    archive_id: 8,
+    archive_path: "@loose",
+    entry_index: 2,
+    virtual_path: "@loose/videos/intro_demo.bk2",
+    display_name: "videos/intro_demo.bk2",
+    extension: "bk2",
+    name64_hex: "0x7100000000000003",
+    joaat_hex: null,
+    type_id: 255,
+    asset_kind: "video_bk2",
+    spec_coverage: "unverified_raw",
+    storage_form: "loose_file",
+    stored_size: 65_528,
+    decoded_size: 65_528,
+    is_encrypted: false,
+    is_nested_rpf: false,
+    name_source: "disk",
+  },
 ];
 
 const sampleHandlingXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -936,6 +1049,8 @@ class BrowserPreviewState {
     ["0xb25191f9e85dfda4", "vicevi-demo-1.0.0\n"],
     ["0xd44019a210f4c011", "<GameConfig><MaxVehicles value=\"128\" /></GameConfig>"],
     ["0x55aa100199ef0234", "<PatchNotes><Build>synthetic-rpf9</Build></PatchNotes>"],
+    ["0x7100000000000001", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Startup>\n  <Windowed>false</Windowed>\n  <Language>en-US</Language>\n  <FastBoot>true</FastBoot>\n</Startup>\n"],
+    ["0x7100000000000002", "{\n  \"preset\": \"quality\",\n  \"hdr\": true,\n  \"targetFps\": 60,\n  \"motionBlur\": false\n}\n"],
   ]);
 
   editState: ChangeSetState = {
@@ -2740,6 +2855,63 @@ export const previewMock = {
     };
     state.mods.push(mod);
     return structuredClone(mod);
+  },
+
+  getEntryThumbnail: async (
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number
+  ): Promise<import("../types/vicevi").EntryThumbnail> => {
+    const fallbackPng =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const isTtpf = archiveVirtualPath.toLowerCase().endsWith(".ttpf");
+    if (isTtpf) {
+      const match = mockEntries.find(
+        (e) => e.archive_path === archiveVirtualPath && e.name64_hex === entryName64Hex
+      );
+      if (match && match.decoded_size > 32 * 1024 * 1024) {
+        return {
+          png_base64: null,
+          texture_count: 0,
+          mosaic: false,
+          width: 128,
+          height: 128,
+          cached: false,
+          skipped_reason: "large_ttpf",
+        };
+      }
+      const tex = state.getTextures();
+      return {
+        png_base64: tex.albedo ?? fallbackPng,
+        texture_count: 3,
+        mosaic: true,
+        width: 128,
+        height: 128,
+        cached: false,
+        skipped_reason: null,
+      };
+    }
+    if (archiveVirtualPath === "@loose" || typeId !== 5) {
+      return {
+        png_base64: null,
+        texture_count: 0,
+        mosaic: false,
+        width: 128,
+        height: 128,
+        cached: false,
+        skipped_reason: "not_texture_container",
+      };
+    }
+    const tex = state.getTextures();
+    return {
+      png_base64: tex.normal ?? tex.albedo ?? fallbackPng,
+      texture_count: 3,
+      mosaic: true,
+      width: 128,
+      height: 128,
+      cached: false,
+      skipped_reason: null,
+    };
   },
 };
 

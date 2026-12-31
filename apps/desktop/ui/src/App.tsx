@@ -23,6 +23,7 @@ import type {
   ArchiveRow,
   AssetPreview,
   BatchExtractProgress,
+  BreadcrumbSegment,
   ChangeSetState,
   DeployPreflight,
   DeployReceipt,
@@ -30,6 +31,7 @@ import type {
   DetectedInstallation,
   EntryRow,
   EntrySortField,
+  ExplorerLocation,
   GameProfile,
   HarvestProgress,
   IndexProgress,
@@ -42,6 +44,11 @@ import type {
   SortDir,
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
+import {
+  LOOSE_FILES_ARCHIVE,
+  parentFolderPath,
+  UNRESOLVED_FOLDER_SEGMENT,
+} from "./utils/virtualTree";
 import viceviLogo from "./assets/vicevi-logo.png";
 
 const LazyVehicleStudioModal = React.lazy(() =>
@@ -54,7 +61,7 @@ interface ToastMessage {
   text: string;
 }
 
-const PAGE_SIZE = 500;
+const PAGE_SIZE = 2000;
 const SEARCH_PAGE_SIZE = 250;
 const AUTO_UPDATE_STORAGE_KEY = "vicevi.autoUpdate";
 const RESEARCH_MODE_STORAGE_KEY = "vicevi.researchMode";
@@ -73,7 +80,8 @@ export function App() {
 
   const [archives, setArchives] = useState<ArchiveRow[]>([]);
   const [selectedArchivePath, setSelectedArchivePath] = useState<string | null>(null);
-  const [archiveHistory, setArchiveHistory] = useState<string[]>([]);
+  const [currentFolderPath, setCurrentFolderPath] = useState("");
+  const [navHistory, setNavHistory] = useState<ExplorerLocation[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
 
   const [entries, setEntries] = useState<EntryRow[]>([]);
@@ -294,11 +302,12 @@ export function App() {
           archList[0]?.virtual_path ??
           null;
         setSelectedArchivePath(defaultArch);
+        setCurrentFolderPath("");
         if (defaultArch) {
-          setArchiveHistory([defaultArch]);
+          setNavHistory([{ archivePath: defaultArch, folderPath: "" }]);
           setHistoryIndex(0);
         } else {
-          setArchiveHistory([]);
+          setNavHistory([]);
           setHistoryIndex(-1);
         }
       } catch (err) {
@@ -517,29 +526,94 @@ export function App() {
     void loadPreview(selectedEntry, 0, undefined, 0);
   }, [selectedEntry, loadPreview]);
 
-  const navigateArchive = useCallback(
-    (virtualPath: string) => {
+  const navigateLocation = useCallback(
+    (archivePath: string, folderPath: string) => {
+      const cleanFolder = folderPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       setSearchResult(null);
       setSearchHasMore(false);
-      setSelectedArchivePath(virtualPath);
-      const label = virtualPath.split("/").pop() || virtualPath;
-      recordRecent({
-        key: archiveBookmarkKey(virtualPath),
-        kind: "archive",
-        label,
-        archivePath: virtualPath,
-      });
-      setArchiveHistory((prevHist) => {
+      setSelectedArchivePath(archivePath);
+      setCurrentFolderPath(cleanFolder);
+      if (archivePath !== selectedArchivePath) {
+        const label =
+          archivePath === LOOSE_FILES_ARCHIVE
+            ? t("explorer.looseFilesLabel")
+            : archivePath.split("/").pop() || archivePath;
+        recordRecent({
+          key: archiveBookmarkKey(archivePath),
+          kind: "archive",
+          label,
+          archivePath,
+        });
+      }
+      setNavHistory((prevHist) => {
         const nextHist = prevHist.slice(0, historyIndex + 1);
-        if (nextHist[nextHist.length - 1] !== virtualPath) {
-          nextHist.push(virtualPath);
+        const top = nextHist[nextHist.length - 1];
+        if (!top || top.archivePath !== archivePath || top.folderPath !== cleanFolder) {
+          nextHist.push({ archivePath, folderPath: cleanFolder });
           setHistoryIndex(nextHist.length - 1);
         }
         return nextHist;
       });
     },
-    [historyIndex, recordRecent]
+    [historyIndex, recordRecent, selectedArchivePath, t]
   );
+
+  const navigateArchive = useCallback(
+    (virtualPath: string) => {
+      navigateLocation(virtualPath, "");
+    },
+    [navigateLocation]
+  );
+
+  const handleNavigateFolder = useCallback(
+    (folderPath: string) => {
+      if (!selectedArchivePath) return;
+      navigateLocation(selectedArchivePath, folderPath);
+    },
+    [navigateLocation, selectedArchivePath]
+  );
+
+  const handleBack = useCallback(() => {
+    if (historyIndex > 0) {
+      const ni = historyIndex - 1;
+      const loc = navHistory[ni];
+      setHistoryIndex(ni);
+      setSearchResult(null);
+      setSearchHasMore(false);
+      setSelectedArchivePath(loc.archivePath);
+      setCurrentFolderPath(loc.folderPath);
+    }
+  }, [historyIndex, navHistory]);
+
+  const handleForward = useCallback(() => {
+    if (historyIndex >= 0 && historyIndex < navHistory.length - 1) {
+      const ni = historyIndex + 1;
+      const loc = navHistory[ni];
+      setHistoryIndex(ni);
+      setSearchResult(null);
+      setSearchHasMore(false);
+      setSelectedArchivePath(loc.archivePath);
+      setCurrentFolderPath(loc.folderPath);
+    }
+  }, [historyIndex, navHistory]);
+
+  const handleUp = useCallback(() => {
+    if (!selectedArchivePath) return;
+    if (currentFolderPath !== "") {
+      handleNavigateFolder(parentFolderPath(currentFolderPath));
+      return;
+    }
+    if (selectedArchivePath === LOOSE_FILES_ARCHIVE) return;
+    const parts = selectedArchivePath.split("/");
+    for (let i = parts.length - 1; i >= 1; i -= 1) {
+      const parent = parts.slice(0, i).join("/");
+      const match = archives.find((a) => a.virtual_path === parent);
+      if (match) {
+        navigateArchive(match.virtual_path);
+        return;
+      }
+    }
+  }, [selectedArchivePath, currentFolderPath, handleNavigateFolder, archives, navigateArchive]);
 
   useEffect(() => {
     const targetHash = pendingBookmarkEntryRef.current;
@@ -1143,8 +1217,23 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
-        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
       const ctrl = e.ctrlKey || e.metaKey;
+      const modalOpen =
+        shortcutsOpen ||
+        aboutOpen ||
+        expandedModelOpen ||
+        settingsOpen ||
+        !!diffTarget ||
+        !!inspectTarget ||
+        harvestOpen ||
+        retailDiagOpen ||
+        nativeImportOpen ||
+        !!externalStudioTarget;
 
       if (e.key === "Escape") {
         if (shortcutsOpen) {
@@ -1158,6 +1247,24 @@ export function App() {
           setExpandedModelOpen(false);
         }
         return;
+      }
+
+      if (!inInput && !modalOpen && view === "explorer" && activeProfile) {
+        if (e.altKey && e.key === "ArrowLeft") {
+          e.preventDefault();
+          handleBack();
+          return;
+        }
+        if (e.altKey && e.key === "ArrowRight") {
+          e.preventDefault();
+          handleForward();
+          return;
+        }
+        if ((e.altKey && e.key === "ArrowUp") || (e.key === "Backspace" && !ctrl && !e.shiftKey)) {
+          e.preventDefault();
+          handleUp();
+          return;
+        }
       }
 
       if (ctrl && e.key.toLowerCase() === "o") {
@@ -1200,6 +1307,16 @@ export function App() {
     shortcutsOpen,
     aboutOpen,
     expandedModelOpen,
+    settingsOpen,
+    diffTarget,
+    inspectTarget,
+    harvestOpen,
+    retailDiagOpen,
+    nativeImportOpen,
+    externalStudioTarget,
+    handleBack,
+    handleForward,
+    handleUp,
     handleSelectGameFolder,
     handleToggleEditMode,
     handleStartIndex,
@@ -1262,51 +1379,89 @@ export function App() {
     };
   }, [activeProfile, preview, handleReplaceTexture, handleReplaceAudioWav, pushToast, t]);
 
-  const breadcrumbs = useMemo(() => {
+  const breadcrumbs = useMemo<BreadcrumbSegment[]>(() => {
     if (!activeProfile) return [];
-    if (view === "mods") return ["mods", "load_order.json"];
+    if (view === "mods") {
+      return [
+        { label: "mods", kind: "folder", archivePath: "", folderPath: "" },
+        { label: "load_order.json", kind: "folder", archivePath: "", folderPath: "" },
+      ];
+    }
     if (!selectedArchivePath) return [];
-    return selectedArchivePath.split("/");
-  }, [activeProfile, view, selectedArchivePath]);
+    const segs: BreadcrumbSegment[] = [];
+    if (selectedArchivePath === LOOSE_FILES_ARCHIVE) {
+      segs.push({
+        label: t("explorer.looseFilesLabel"),
+        kind: "loose",
+        archivePath: LOOSE_FILES_ARCHIVE,
+        folderPath: "",
+      });
+    } else {
+      const archParts = selectedArchivePath.split("/");
+      archParts.forEach((part, idx) => {
+        const subArch = archParts.slice(0, idx + 1).join("/");
+        segs.push({
+          label: part,
+          kind: "archive",
+          archivePath: subArch,
+          folderPath: "",
+        });
+      });
+    }
+    if (currentFolderPath) {
+      const folderParts = currentFolderPath.split("/").filter(Boolean);
+      folderParts.forEach((part, idx) => {
+        const subFolder = folderParts.slice(0, idx + 1).join("/");
+        const isUnres = part === UNRESOLVED_FOLDER_SEGMENT;
+        segs.push({
+          label: isUnres ? t("explorer.unresolvedFolder") : part,
+          kind: isUnres ? "unresolved" : "folder",
+          archivePath: selectedArchivePath,
+          folderPath: subFolder,
+        });
+      });
+    }
+    return segs;
+  }, [activeProfile, view, selectedArchivePath, currentFolderPath, t]);
 
   const handleNavigateBreadcrumb = useCallback(
     (idx: number) => {
-      if (view !== "explorer" || !selectedArchivePath) return;
-      const segs = selectedArchivePath.split("/");
-      const targetPath = segs.slice(0, idx + 1).join("/");
-      const match = archives.find((a) => a.virtual_path === targetPath);
+      if (view !== "explorer") return;
+      const seg = breadcrumbs[idx];
+      if (!seg) return;
+      if (seg.kind === "loose") {
+        navigateLocation(LOOSE_FILES_ARCHIVE, "");
+        return;
+      }
+      if (seg.kind === "folder" || seg.kind === "unresolved") {
+        navigateLocation(seg.archivePath, seg.folderPath);
+        return;
+      }
+      const match = archives.find((a) => a.virtual_path === seg.archivePath);
       if (match) {
-        navigateArchive(match.virtual_path);
+        navigateLocation(match.virtual_path, "");
       } else {
         setSearchResult(null);
         setSearchHasMore(false);
+        setCurrentFolderPath("");
       }
     },
-    [view, selectedArchivePath, archives, navigateArchive]
+    [view, breadcrumbs, archives, navigateLocation]
   );
 
-  const handleUp = useCallback(() => {
-    if (!selectedArchivePath) return;
-    const parts = selectedArchivePath.split("/");
-    for (let i = parts.length - 1; i >= 1; i -= 1) {
-      const parent = parts.slice(0, i).join("/");
-      const match = archives.find((a) => a.virtual_path === parent);
-      if (match) {
-        navigateArchive(match.virtual_path);
-        return;
-      }
-    }
-  }, [selectedArchivePath, archives, navigateArchive]);
-
   const canUp = useMemo(() => {
-    if (!selectedArchivePath || !selectedArchivePath.includes("/")) return false;
+    if (!selectedArchivePath) return false;
+    if (currentFolderPath !== "") return true;
+    if (selectedArchivePath === LOOSE_FILES_ARCHIVE || !selectedArchivePath.includes("/")) return false;
     const parts = selectedArchivePath.split("/");
     for (let i = parts.length - 1; i >= 1; i -= 1) {
       if (archives.some((a) => a.virtual_path === parts.slice(0, i).join("/"))) return true;
     }
     return false;
-  }, [selectedArchivePath, archives]);
+  }, [selectedArchivePath, currentFolderPath, archives]);
 
+  const canBack = historyIndex > 0;
+  const canForward = historyIndex >= 0 && historyIndex < navHistory.length - 1;
   const enabledModsCount = useMemo(() => mods.filter((m) => m.enabled).length, [mods]);
 
   return (
@@ -1322,6 +1477,9 @@ export function App() {
         hasSelection={selectedEntryIds.size > 0}
         viewMode={viewMode}
         rightPaneOpen={rightPaneOpen}
+        canBack={canBack}
+        canForward={canForward}
+        canUp={canUp}
         pendingUpdate={pendingUpdate}
         applyingUpdate={applyingUpdate}
         onApplyPendingUpdate={() => void handleApplyPendingUpdate()}
@@ -1344,13 +1502,19 @@ export function App() {
         onChangeView={setView}
         onToggleViewMode={() => setViewMode((m) => (m === "list" ? "grid" : "list"))}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
+        onBack={handleBack}
+        onForward={handleForward}
+        onUp={handleUp}
         onRefreshIndex={() => void handleStartIndex(false)}
         onImportHashDict={() => openSettings("dict")}
         onOpenHarvester={() => setHarvestOpen(true)}
         onOpenRetailDiagnostic={() => setRetailDiagOpen(true)}
         onOpenNativeImport={() => setNativeImportOpen(true)}
         onVerifyArchiveIntegrity={() => {
-          const arch = selectedArchivePath ?? archives[0]?.virtual_path;
+          const arch =
+            selectedArchivePath && selectedArchivePath !== LOOSE_FILES_ARCHIVE
+              ? selectedArchivePath
+              : archives.find((a) => a.virtual_path !== LOOSE_FILES_ARCHIVE)?.virtual_path;
           if (arch) setInspectTarget({ archivePath: arch, tab: "integrity" });
         }}
         onVerifyPreFlight={() => {
@@ -1376,27 +1540,11 @@ export function App() {
         activeModsCount={enabledModsCount}
         breadcrumbs={breadcrumbs}
         onNavigateBreadcrumb={handleNavigateBreadcrumb}
-        canBack={historyIndex > 0}
-        canForward={historyIndex >= 0 && historyIndex < archiveHistory.length - 1}
+        canBack={canBack}
+        canForward={canForward}
         canUp={canUp}
-        onBack={() => {
-          if (historyIndex > 0) {
-            const ni = historyIndex - 1;
-            setHistoryIndex(ni);
-            setSearchResult(null);
-            setSearchHasMore(false);
-            setSelectedArchivePath(archiveHistory[ni]);
-          }
-        }}
-        onForward={() => {
-          if (historyIndex < archiveHistory.length - 1) {
-            const ni = historyIndex + 1;
-            setHistoryIndex(ni);
-            setSearchResult(null);
-            setSearchHasMore(false);
-            setSelectedArchivePath(archiveHistory[ni]);
-          }
-        }}
+        onBack={handleBack}
+        onForward={handleForward}
         onUp={handleUp}
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
@@ -1457,7 +1605,10 @@ export function App() {
           profile={activeProfile}
           archives={archives}
           selectedArchivePath={selectedArchivePath}
+          currentFolderPath={currentFolderPath}
           onSelectArchive={navigateArchive}
+          onNavigateFolder={handleNavigateFolder}
+          onUp={handleUp}
           entries={entries}
           totalInArchive={totalInArchive}
           hasMore={hasMore}
@@ -1778,6 +1929,9 @@ export function App() {
                 [t("shortcuts.switchViews"), "Ctrl+1 / Ctrl+2"],
                 [t("shortcuts.inspector"), "Ctrl+I"],
                 [t("shortcuts.selectAll"), "Ctrl+A"],
+                [t("shortcuts.navHistory"), "Alt+← / Alt+→"],
+                [t("shortcuts.navUp"), "Backspace / Alt+↑"],
+                [t("shortcuts.quickPreview"), "Space"],
               ].map(([label, key]) => (
                 <div key={label} className="kv-row" style={{ padding: "5px 2px" }}>
                   <span style={{ fontSize: 12.5 }}>{label}</span>

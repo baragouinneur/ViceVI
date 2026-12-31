@@ -29,6 +29,7 @@ use vicevi_index::{
     DetectedInstallation, EntryListPage, EntryRow, EntrySortField, HarvestConfig, HarvestHandle,
     HarvestProgress, HarvestProgressSink, IndexConfig, IndexDb, IndexHandle, IndexProgress,
     ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery, SearchResultPage, SortDir,
+    LOOSE_FILES_ARCHIVE,
 };
 use vicevi_mods::{
     apply_patch, parse_archive_chain, sha256_hex, ApplyPresetResult, ChangeSetState, DeployOptions,
@@ -49,6 +50,10 @@ const MAX_TEXTURE_REPLACE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_BINARY_REPLACE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPDATE_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_THUMB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const THUMB_CACHE_EVICT_TARGET: u64 = 48 * 1024 * 1024;
+const MAX_TTPF_AUTO_THUMB_BYTES: u64 = 32 * 1024 * 1024;
+const THUMB_DIM: u32 = 128;
 
 fn write_sandbox_marker(dir: &std::path::Path) -> Result<(), String> {
     std::fs::write(dir.join(SANDBOX_MARKER_FILE), b"vicevi-dev-sandbox\n")
@@ -583,6 +588,57 @@ fn resolve_outer_archive_rel_path(vpath: &str) -> String {
     }
 }
 
+fn resolve_loose_disk_path(
+    db_path: &std::path::Path,
+    game_dir: &std::path::Path,
+    entry_name64_hex: &str,
+    fallback_rel_path: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    let db_rel = IndexDb::open(db_path)
+        .ok()
+        .and_then(|db| {
+            db.find_entry_by_archive_and_hash(LOOSE_FILES_ARCHIVE, entry_name64_hex, None)
+                .ok()
+                .flatten()
+        })
+        .map(|row| row.display_name);
+    let rel_str = db_rel
+        .or_else(|| {
+            fallback_rel_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| format!("loose file {entry_name64_hex} not found in index"))?;
+    let segs = safe_virtual_rel_path(&rel_str)?;
+    let normalized = segs.join("/");
+    let mut disk_path = game_dir.to_path_buf();
+    for seg in segs {
+        disk_path.push(seg);
+    }
+    let contained = ensure_within_dir(game_dir, &disk_path)?;
+    Ok((normalized, contained))
+}
+
+fn read_bounded_slice_at(
+    path: &std::path::Path,
+    offset: u64,
+    max_len: usize,
+) -> Result<(Vec<u8>, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let total = f.metadata().map_err(|e| e.to_string())?.len();
+    if offset >= total {
+        return Ok((Vec::new(), total));
+    }
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let to_read = (total - offset).min(max_len as u64) as usize;
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    Ok((buf, total))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn preview_entry(
@@ -601,10 +657,192 @@ pub fn preview_entry(
     let tex_offset = texture_offset.unwrap_or(0);
     let tex_limit = texture_limit.unwrap_or(64).clamp(1, 256);
     let requested_lod = lod_index.unwrap_or(0);
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let names = state.names_for(&prof, &pdir.join("names.json"));
     let plat = PlatformProfile::for_kind(prof.platform);
+
+    // Handle loose non-archive files on disk (`@loose`).
+    if archive_virtual_path == LOOSE_FILES_ARCHIVE {
+        let (rel_path, disk_path) =
+            resolve_loose_disk_path(&db_path, &prof.game_dir, &entry_name64_hex, None)?;
+        let h64 = name64(&rel_path);
+        let ext = std::path::Path::new(&rel_path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let staged_opt = if !bypass_staged {
+            load_staged_payload(&pdir, LOOSE_FILES_ARCHIVE, h64, 0xFF)
+        } else {
+            None
+        };
+        let (head, total_size) = if let Some(ref sb) = staged_opt {
+            (sb[..sb.len().min(32)].to_vec(), sb.len() as u64)
+        } else {
+            read_bounded_slice_at(&disk_path, 0, 32)?
+        };
+        let (kind, coverage) = classify_asset(0xFF, ext.as_deref(), Some(&head));
+
+        let can_read_full = match kind {
+            AssetKind::XmlText
+            | AssetKind::MetadataRbf0
+            | AssetKind::TextTable
+            | AssetKind::MetadataPsin => total_size <= MAX_STAGED_TEXT_BYTES as u64,
+            AssetKind::AudioAwc => total_size <= MAX_BINARY_REPLACE_BYTES,
+            _ => false,
+        };
+        if !can_read_full {
+            let info = if let Some(ref sb) = staged_opt {
+                inspect_raw(
+                    sb,
+                    total_size,
+                    hex_offset,
+                    512,
+                    "Unverified or oversized loose file — read-only raw/hex inspector",
+                )
+            } else {
+                // O(1) RAM hex preview: read bounded entropy head + requested hex window only.
+                let (head_for_entropy, _) = read_bounded_slice_at(&disk_path, 0, 64 * 1024)?;
+                let mut info = inspect_raw(
+                    &head_for_entropy,
+                    total_size,
+                    0,
+                    512,
+                    "Unverified or oversized loose file — read-only raw/hex inspector",
+                );
+                if hex_offset > 0 {
+                    let (window, _) = read_bounded_slice_at(&disk_path, hex_offset, 512)?;
+                    info.page_offset = hex_offset;
+                    info.page_len = window.len();
+                    info.hex_lines = vicevi_assets::raw::format_hex_lines(&window, hex_offset);
+                }
+                info
+            };
+            return Ok(AssetPreview {
+                kind,
+                coverage: SpecCoverage::UnverifiedRaw,
+                editable: false,
+                summary: format!(
+                    "Loose binary ({total_size} bytes, entropy {:.2} bits/B)",
+                    info.entropy_bits_per_byte
+                ),
+                warnings: Some(vec![info.reason.clone()]),
+                payload: PreviewPayload::Raw { info },
+            });
+        }
+
+        let data = if let Some(sb) = staged_opt {
+            sb
+        } else {
+            std::fs::read(&disk_path).map_err(|e| e.to_string())?
+        };
+        return match kind {
+            AssetKind::XmlText => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                let lc = text.lines().count();
+                let lang = if ext.as_deref() == Some("json") || text.trim_start().starts_with('{') {
+                    "json"
+                } else if matches!(ext.as_deref(), Some("xml") | Some("meta"))
+                    || text.trim_start().starts_with('<')
+                {
+                    "xml"
+                } else {
+                    "text"
+                };
+                Ok(AssetPreview {
+                    kind,
+                    coverage,
+                    editable: true,
+                    summary: format!("Loose UTF-8 {lang} ({lc} lines)"),
+                    warnings: None,
+                    payload: PreviewPayload::Text {
+                        language: lang.into(),
+                        content: text,
+                        line_count: lc,
+                    },
+                })
+            }
+            AssetKind::MetadataRbf0 => match rbf0_to_xml(&data) {
+                Ok(xml) => {
+                    let lc = xml.lines().count();
+                    Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Verified,
+                        editable: true,
+                        summary: format!("Loose RBF0 binary XML ({lc} lines)"),
+                        warnings: None,
+                        payload: PreviewPayload::Text {
+                            language: "xml".into(),
+                            content: xml,
+                            line_count: lc,
+                        },
+                    })
+                }
+                Err(e) => Ok(raw_fallback(&data, total_size, hex_offset, e.to_string())),
+            },
+            AssetKind::TextTable => match TextTable::parse(&data) {
+                Ok(tbl) => Ok(AssetPreview {
+                    kind,
+                    coverage: SpecCoverage::Verified,
+                    editable: true,
+                    summary: format!("Loose 0DRP text table ({} entries)", tbl.entries.len()),
+                    warnings: None,
+                    payload: PreviewPayload::TextTable {
+                        entries: tbl.entries,
+                        groups: tbl.groups,
+                        string_pages: tbl.string_pages,
+                    },
+                }),
+                Err(e) => Ok(raw_fallback(&data, total_size, hex_offset, e.to_string())),
+            },
+            AssetKind::MetadataPsin if data.starts_with(b"PSIN") => {
+                match PsinContainer::parse(&data) {
+                    Ok(psin) => {
+                        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+                        let xml = psin.to_xml(Some(&guard));
+                        let lc = xml.lines().count();
+                        Ok(AssetPreview {
+                            kind,
+                            coverage: SpecCoverage::Partial,
+                            editable: false,
+                            summary: format!(
+                                "Loose PSIN PSO v122 ({} nodes, {} structs)",
+                                psin.nodes.len(),
+                                psin.structs.len()
+                            ),
+                            warnings: Some(vec!["PSIN is read-only.".into()]),
+                            payload: PreviewPayload::Text {
+                                language: "xml".into(),
+                                content: xml,
+                                line_count: lc,
+                            },
+                        })
+                    }
+                    Err(e) => Ok(raw_fallback(&data, total_size, hex_offset, e.to_string())),
+                }
+            }
+            AssetKind::AudioAwc => match AwcContainer::parse(data.clone()) {
+                Ok(awc) => {
+                    let streams = awc.summaries();
+                    Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Verified,
+                        editable: false,
+                        summary: format!("Loose ADAT AWC bank ({} stream(s))", streams.len()),
+                        warnings: None,
+                        payload: PreviewPayload::Audio { streams },
+                    })
+                }
+                Err(e) => Ok(raw_fallback(&data, total_size, hex_offset, e.to_string())),
+            },
+            _ => Ok(raw_fallback(
+                &data,
+                total_size,
+                hex_offset,
+                "Unverified loose file — read-only raw/hex inspector".into(),
+            )),
+        };
+    }
 
     // Handle loose `.ttpf` stores directly (preferring staged sandbox rebuild unless bypassed).
     if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
@@ -1247,7 +1485,36 @@ pub fn stage_text_edit(
             MAX_STAGED_TEXT_BYTES / (1024 * 1024)
         ));
     }
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    if archive_rel_path == LOOSE_FILES_ARCHIVE {
+        let (rel_path, disk_path) = resolve_loose_disk_path(
+            &db_path,
+            &prof.game_dir,
+            &entry_name64_hex,
+            Some(&entry_path),
+        )?;
+        let h64 = name64(&rel_path);
+        let orig = read_bounded_file(&disk_path, MAX_STAGED_TEXT_BYTES as u64)?;
+        let ext = std::path::Path::new(&rel_path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let (kind, _) = classify_asset(0xFF, ext.as_deref(), Some(&orig));
+        let (stage_kind, encoded_payload) = encode_staged_text_payload(kind, &orig, &new_text)?;
+        let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+        let _ = ensure_edit_mode_enabled(&mut ws)?;
+        return ws
+            .stage_replacement(
+                LOOSE_FILES_ARCHIVE,
+                &rel_path,
+                h64,
+                0xFF,
+                stage_kind,
+                &orig,
+                &encoded_payload,
+            )
+            .map_err(|e| e.to_string());
+    }
     let keys = state.keys_for(&prof);
     let plat = PlatformProfile::for_kind(prof.platform);
     let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
@@ -1818,7 +2085,27 @@ pub fn extract_entry_to_file(
     type_id: u8,
     dest_path: String,
 ) -> Result<ExtractResult, String> {
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    let out = PathBuf::from(&dest_path);
+    if archive_virtual_path == LOOSE_FILES_ARCHIVE {
+        let (rel_path, disk_path) =
+            resolve_loose_disk_path(&db_path, &prof.game_dir, &entry_name64_hex, None)?;
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let h64 = name64(&rel_path);
+        let bytes_written =
+            if let Some(staged) = load_staged_payload(&pdir, LOOSE_FILES_ARCHIVE, h64, 0xFF) {
+                std::fs::write(&out, &staged).map_err(|e| e.to_string())?;
+                staged.len() as u64
+            } else {
+                std::fs::copy(&disk_path, &out).map_err(|e| e.to_string())?
+            };
+        return Ok(ExtractResult {
+            path: out.display().to_string(),
+            bytes_written,
+        });
+    }
     let data = if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
         if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_virtual_path) {
             staged
@@ -1859,7 +2146,6 @@ pub fn extract_entry_to_file(
                 .map_err(|e| e.to_string())?
         }
     };
-    let out = PathBuf::from(&dest_path);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1931,7 +2217,7 @@ pub async fn batch_extract_entries(
             "Batch extract capped at {MAX_LIST_ENTRIES_LIMIT} entries per operation."
         ));
     }
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
     let root_dest = PathBuf::from(dest_dir.trim());
     std::fs::create_dir_all(&root_dest)
@@ -1960,6 +2246,21 @@ pub async fn batch_extract_entries(
                     if !parent_canon.starts_with(&root_canon) {
                         return Err("Refusing path escape outside destination folder".into());
                     }
+                }
+                if item.archive_virtual_path == LOOSE_FILES_ARCHIVE {
+                    let (rel_path, disk_path) = resolve_loose_disk_path(
+                        &db_path,
+                        &prof.game_dir,
+                        &item.entry_name64_hex,
+                        Some(&item.relative_path),
+                    )?;
+                    let h64 = name64(&rel_path);
+                    if let Some(staged) = load_staged_payload(&pdir, LOOSE_FILES_ARCHIVE, h64, 0xFF)
+                    {
+                        std::fs::write(&out_path, &staged).map_err(|e| e.to_string())?;
+                        return Ok(staged.len() as u64);
+                    }
+                    return std::fs::copy(&disk_path, &out_path).map_err(|e| e.to_string());
                 }
                 let data = if item
                     .archive_virtual_path
@@ -2203,7 +2504,7 @@ pub fn reveal_in_file_manager(
     entry_name64_hex: Option<String>,
     type_id: Option<u8>,
 ) -> Result<String, String> {
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
     let target_path: PathBuf = match target_kind.as_str() {
         "game_dir" => prof.game_dir.clone(),
         "mods_dir" => {
@@ -2218,13 +2519,25 @@ pub fn reveal_in_file_manager(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "archive_virtual_path is required".to_string())?;
-            let outer = resolve_outer_archive_rel_path(vpath);
-            let segs = safe_virtual_rel_path(&outer)?;
-            let mut candidate = prof.game_dir.clone();
-            for seg in segs {
-                candidate.push(seg);
+            if vpath == LOOSE_FILES_ARCHIVE {
+                if let Some(hex_opt) = entry_name64_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    resolve_loose_disk_path(&db_path, &prof.game_dir, hex_opt, None)?.1
+                } else {
+                    prof.game_dir.clone()
+                }
+            } else {
+                let outer = resolve_outer_archive_rel_path(vpath);
+                let segs = safe_virtual_rel_path(&outer)?;
+                let mut candidate = prof.game_dir.clone();
+                for seg in segs {
+                    candidate.push(seg);
+                }
+                ensure_within_dir(&prof.game_dir, &candidate)?
             }
-            ensure_within_dir(&prof.game_dir, &candidate)?
         }
         "staged" => {
             let vpath = archive_virtual_path
@@ -4471,7 +4784,13 @@ pub fn inspect_entry_research(
     type_id: u8,
     asset_kind: String,
 ) -> Result<ResearchReport, String> {
-    let (prof, _, _) = state.profile(&profile_id)?;
+    let (prof, _, db_path) = state.profile(&profile_id)?;
+    if archive_virtual_path == LOOSE_FILES_ARCHIVE {
+        let (_, disk_path) =
+            resolve_loose_disk_path(&db_path, &prof.game_dir, &entry_name64_hex, None)?;
+        let (head, _) = read_bounded_slice_at(&disk_path, 0, 4 * 1024 * 1024)?;
+        return Ok(inspect_research(&asset_kind, &head, 0));
+    }
     let keys = state.keys_for(&prof);
     let archive = open_archive_any_sep(
         &prof.game_dir,
@@ -4486,6 +4805,341 @@ pub fn inspect_entry_research(
         &asset_kind,
         keys.as_ref(),
     )
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EntryThumbnail {
+    pub png_base64: Option<String>,
+    pub texture_count: usize,
+    pub mosaic: bool,
+    pub width: u32,
+    pub height: u32,
+    pub cached: bool,
+    pub skipped_reason: Option<String>,
+}
+
+fn compose_thumbnail_png(
+    images: &[(Vec<u8>, u32, u32)],
+    thumb_dim: u32,
+) -> Result<(Vec<u8>, bool), String> {
+    if images.is_empty() {
+        return Err("no decodable textures for thumbnail".into());
+    }
+    let dim = thumb_dim.max(16);
+    if images.len() == 1 {
+        let (ref rgba, w, h) = images[0];
+        let resized = resize_rgba_bilinear(rgba, w, h, dim, dim);
+        let png = encode_png_rgba(&resized, dim, dim).map_err(|e| e.to_string())?;
+        return Ok((png, false));
+    }
+
+    // 2x2 mosaic with dark carbon background (#1A1A1C) and 1px hairline divider (#323236).
+    let half = dim / 2;
+    let mut canvas = vec![0u8; (dim as usize) * (dim as usize) * 4];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = [0x1A, 0x1A, 0x1C, 0xFF];
+    }
+    let positions = [(0u32, 0u32), (half, 0u32), (0u32, half), (half, half)];
+    for (idx, (ox, oy)) in positions.iter().enumerate() {
+        let Some((ref rgba, w, h)) = images.get(idx) else {
+            break;
+        };
+        let tile = resize_rgba_bilinear(rgba, *w, *h, half, half);
+        for y in 0..half {
+            let src_start = (y as usize) * (half as usize) * 4;
+            let dst_start = (((oy + y) as usize) * (dim as usize) + (*ox as usize)) * 4;
+            let row_len = (half as usize) * 4;
+            canvas[dst_start..dst_start + row_len]
+                .copy_from_slice(&tile[src_start..src_start + row_len]);
+        }
+    }
+    // 1px hairline cross separating mosaic quadrants.
+    let divider = [0x32u8, 0x32, 0x36, 0xFF];
+    for x in 0..dim as usize {
+        let off = ((half as usize) * (dim as usize) + x) * 4;
+        canvas[off..off + 4].copy_from_slice(&divider);
+    }
+    for y in 0..dim as usize {
+        let off = (y * (dim as usize) + (half as usize)) * 4;
+        canvas[off..off + 4].copy_from_slice(&divider);
+    }
+
+    let png = encode_png_rgba(&canvas, dim, dim).map_err(|e| e.to_string())?;
+    Ok((png, true))
+}
+
+fn thumbnail_cache_key(
+    archive_virtual_path: &str,
+    entry_name64_hex: &str,
+    type_id: u8,
+    version_tag: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(archive_virtual_path.as_bytes());
+    hasher.update([0]);
+    hasher.update(entry_name64_hex.to_ascii_lowercase().as_bytes());
+    hasher.update([type_id]);
+    hasher.update(version_tag.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    digest[..32].to_string()
+}
+
+fn read_cached_thumbnail(cache_dir: &std::path::Path, key: &str) -> Option<EntryThumbnail> {
+    let png_path = cache_dir.join(format!("{key}.png"));
+    let meta_path = cache_dir.join(format!("{key}.meta"));
+    let png = std::fs::read(&png_path).ok()?;
+    let meta = std::fs::read_to_string(&meta_path).ok()?;
+    let mut parts = meta.trim().split(':');
+    let texture_count: usize = parts.next()?.parse().ok()?;
+    let mosaic: bool = parts.next()? == "1";
+    Some(EntryThumbnail {
+        png_base64: Some(base64_encode(&png)),
+        texture_count,
+        mosaic,
+        width: THUMB_DIM,
+        height: THUMB_DIM,
+        cached: true,
+        skipped_reason: None,
+    })
+}
+
+fn write_cached_thumbnail(
+    cache_dir: &std::path::Path,
+    key: &str,
+    png: &[u8],
+    texture_count: usize,
+    mosaic: bool,
+) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let png_path = cache_dir.join(format!("{key}.png"));
+    let meta_path = cache_dir.join(format!("{key}.meta"));
+    let _ = std::fs::write(&png_path, png);
+    let _ = std::fs::write(
+        &meta_path,
+        format!("{texture_count}:{}", if mosaic { 1 } else { 0 }),
+    );
+    prune_thumbnail_cache(cache_dir, MAX_THUMB_CACHE_BYTES, THUMB_CACHE_EVICT_TARGET);
+}
+
+fn prune_thumbnail_cache(cache_dir: &std::path::Path, max_bytes: u64, target_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let sz = meta.len();
+        let mt = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total = total.saturating_add(sz);
+        files.push((p, sz, mt));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, mt)| *mt);
+    for (p, sz, _) in files {
+        if total <= target_bytes {
+            break;
+        }
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("meta"));
+        total = total.saturating_sub(sz);
+    }
+}
+
+fn file_version_tag(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{mtime}", m.len())
+        }
+        Err(_) => "0:0".into(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_entry_thumbnail(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+) -> Result<EntryThumbnail, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let bcpack = state.bcpack_tables_for(&prof);
+    let cache_dir = pdir.join("cache").join("thumbs");
+
+    tokio::task::spawn_blocking(move || {
+        let skipped = |reason: &str| EntryThumbnail {
+            png_base64: None,
+            texture_count: 0,
+            mosaic: false,
+            width: THUMB_DIM,
+            height: THUMB_DIM,
+            cached: false,
+            skipped_reason: Some(reason.into()),
+        };
+
+        let bcpack_ref = bcpack.as_ref().map(|(_, t)| t.as_ref());
+
+        // Case 1: Loose `.ttpf` texture store.
+        if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+            let staged_bytes = load_staged_ttpf_payload(&pdir, &archive_virtual_path);
+            let (version_tag, store_size) = if let Some(ref sb) = staged_bytes {
+                (format!("staged:{}", sha256_hex(sb)), sb.len() as u64)
+            } else {
+                let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+                let mut ttpf_path = prof.game_dir.clone();
+                for seg in segs {
+                    ttpf_path.push(seg);
+                }
+                let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                let sz = std::fs::metadata(&contained)
+                    .map_err(|e| e.to_string())?
+                    .len();
+                (file_version_tag(&contained), sz)
+            };
+            if store_size > MAX_TTPF_AUTO_THUMB_BYTES {
+                return Ok(skipped("large_ttpf"));
+            }
+            let key = thumbnail_cache_key(
+                &archive_virtual_path,
+                &entry_name64_hex,
+                type_id,
+                &version_tag,
+            );
+            if let Some(hit) = read_cached_thumbnail(&cache_dir, &key) {
+                return Ok(hit);
+            }
+            let store = if let Some(sb) = staged_bytes {
+                TtpfStore::from_bytes(sb).map_err(|e| e.to_string())?
+            } else {
+                let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+                let mut ttpf_path = prof.game_dir.clone();
+                for seg in segs {
+                    ttpf_path.push(seg);
+                }
+                let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                TtpfStore::open(&contained).map_err(|e| e.to_string())?
+            };
+            if store.has_bcpack_chunks() && bcpack_ref.is_none() {
+                return Ok(skipped("bcpack_tables_required"));
+            }
+            let texs = store.textures().map_err(|e| e.to_string())?;
+            let total_tex = texs.len();
+            let mut decoded = Vec::new();
+            for t in texs.iter().take(4) {
+                if let Ok(rgba) = store.decode_texture_rgba(t, bcpack_ref) {
+                    decoded.push((rgba, t.width, t.height));
+                }
+            }
+            if decoded.is_empty() {
+                return Ok(skipped("decode_unavailable"));
+            }
+            let (png, mosaic) = compose_thumbnail_png(&decoded, THUMB_DIM)?;
+            write_cached_thumbnail(&cache_dir, &key, &png, total_tex, mosaic);
+            return Ok(EntryThumbnail {
+                png_base64: Some(base64_encode(&png)),
+                texture_count: total_tex,
+                mosaic,
+                width: THUMB_DIM,
+                height: THUMB_DIM,
+                cached: false,
+                skipped_reason: None,
+            });
+        }
+
+        // Case 2: `.ztd` texture dictionary inside RPF9 archive (type 5).
+        if archive_virtual_path == LOOSE_FILES_ARCHIVE || type_id != 5 {
+            return Ok(skipped("not_texture_container"));
+        }
+        let h64 = u64::from_str_radix(
+            entry_name64_hex
+                .trim_start_matches("0x")
+                .trim_start_matches("0X"),
+            16,
+        )
+        .map_err(|e| format!("invalid hash64: {e}"))?;
+        let staged_opt = load_staged_payload(&pdir, &archive_virtual_path, h64, type_id);
+        let version_tag = if let Some(ref sb) = staged_opt {
+            format!("staged:{}", sha256_hex(sb))
+        } else {
+            let outer = resolve_outer_archive_rel_path(&archive_virtual_path);
+            let outer_path = prof.game_dir.join(outer);
+            file_version_tag(&outer_path)
+        };
+        let key = thumbnail_cache_key(
+            &archive_virtual_path,
+            &entry_name64_hex,
+            type_id,
+            &version_tag,
+        );
+        if let Some(hit) = read_cached_thumbnail(&cache_dir, &key) {
+            return Ok(hit);
+        }
+
+        let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+            .or_else(|| archive.find_entry_by_name64(h64))
+            .ok_or_else(|| format!("entry {entry_name64_hex} not found"))?;
+        let data = if let Some(sb) = staged_opt {
+            sb
+        } else {
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?
+        };
+        let v_sz = entry
+            .location
+            .virtual_word
+            .map(|w| (w & 0x7FFF_FFF0) as usize)
+            .unwrap_or(0);
+        let dict = match ZtdDictionary::parse(&data, v_sz) {
+            Ok(d) => d,
+            Err(_) => return Ok(skipped("invalid_ztd")),
+        };
+        let total_tex = dict.textures.len();
+        let mut decoded = Vec::new();
+        for (i, t) in dict.textures.iter().enumerate().take(4) {
+            if let Ok(rgba) = dict.decode_rgba(&data, i) {
+                decoded.push((rgba, t.width as u32, t.height as u32));
+            }
+        }
+        if decoded.is_empty() {
+            return Ok(skipped("decode_unavailable"));
+        }
+        let (png, mosaic) = compose_thumbnail_png(&decoded, THUMB_DIM)?;
+        write_cached_thumbnail(&cache_dir, &key, &png, total_tex, mosaic);
+        Ok(EntryThumbnail {
+            png_base64: Some(base64_encode(&png)),
+            texture_count: total_tex,
+            mosaic,
+            width: THUMB_DIM,
+            height: THUMB_DIM,
+            cached: false,
+            skipped_reason: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("thumbnail worker panicked: {e}"))?
 }
 
 #[cfg(test)]
@@ -5778,5 +6432,71 @@ mod vehicle_studio_tests {
         assert!(hi_glb.starts_with(b"glTF"));
         assert!(hi_payload.using_hi_variant);
         assert!(hi_payload.summary.triangle_count > base_payload.summary.triangle_count);
+    }
+
+    #[test]
+    fn compose_thumbnail_single_and_mosaic() {
+        let red = [255u8, 0, 0, 255].repeat(8 * 8);
+        let green = [0u8, 255, 0, 255].repeat(8 * 8);
+        let blue = [0u8, 0, 255, 255].repeat(8 * 8);
+
+        let (single_png, single_mosaic) =
+            compose_thumbnail_png(&[(red.clone(), 8, 8)], 128).unwrap();
+        assert!(!single_mosaic);
+        let (dec_s, sw, sh) = decode_png_rgba(&single_png).unwrap();
+        assert_eq!((sw, sh), (128, 128));
+        assert_eq!(&dec_s[0..4], &[255, 0, 0, 255]);
+
+        let (mosaic_png, is_mosaic) =
+            compose_thumbnail_png(&[(red, 8, 8), (green, 8, 8), (blue, 8, 8)], 128).unwrap();
+        assert!(is_mosaic);
+        let (dec_m, mw, mh) = decode_png_rgba(&mosaic_png).unwrap();
+        assert_eq!((mw, mh), (128, 128));
+        // Top-left quadrant is red, top-right is green, bottom-left is blue, bottom-right is carbon bg.
+        assert_eq!(
+            &dec_m[(10 * 128 + 10) * 4..(10 * 128 + 10) * 4 + 4],
+            &[255, 0, 0, 255]
+        );
+        assert_eq!(
+            &dec_m[(10 * 128 + 90) * 4..(10 * 128 + 90) * 4 + 4],
+            &[0, 255, 0, 255]
+        );
+        assert_eq!(
+            &dec_m[(90 * 128 + 10) * 4..(90 * 128 + 10) * 4 + 4],
+            &[0, 0, 255, 255]
+        );
+        assert_eq!(
+            &dec_m[(90 * 128 + 90) * 4..(90 * 128 + 90) * 4 + 4],
+            &[0x1A, 0x1A, 0x1C, 0xFF]
+        );
+    }
+
+    #[test]
+    fn thumbnail_cache_roundtrip_and_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("thumbs");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let payload_a = vec![1u8; 600];
+        let payload_b = vec![2u8; 600];
+        let payload_c = vec![3u8; 600];
+        std::fs::write(cache.join("a.png"), &payload_a).unwrap();
+        std::fs::write(cache.join("a.meta"), "1:0").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(cache.join("b.png"), &payload_b).unwrap();
+        std::fs::write(cache.join("b.meta"), "2:1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(cache.join("c.png"), &payload_c).unwrap();
+        std::fs::write(cache.join("c.meta"), "4:1").unwrap();
+
+        assert!(read_cached_thumbnail(&cache, "b")
+            .is_some_and(|t| t.cached && t.mosaic && t.texture_count == 2));
+
+        // Total is 1800 bytes > max 1500 -> evict oldest until <= 1200 (removes "a.png" + "a.meta").
+        prune_thumbnail_cache(&cache, 1500, 1200);
+        assert!(!cache.join("a.png").exists());
+        assert!(!cache.join("a.meta").exists());
+        assert!(cache.join("b.png").exists());
+        assert!(cache.join("c.png").exists());
     }
 }
