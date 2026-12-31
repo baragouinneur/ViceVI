@@ -110,6 +110,8 @@ export function storageFormLabel(form: string, locale: Locale = "en"): string {
       return fr ? "Brut stocké" : "Stored Raw";
     case "raw_deflate":
       return "Raw Deflate";
+    case "loose_file":
+      return fr ? "Fichier loose" : "Loose file";
     default:
       return form;
   }

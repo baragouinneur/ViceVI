@@ -21,6 +21,7 @@ pub use harvester::{
 };
 pub use indexer::{
     run_index, IndexConfig, IndexHandle, IndexProgress, IndexState, NoopProgressSink, ProgressSink,
+    LOOSE_FILES_ARCHIVE,
 };
 pub use profiles::{
     auto_detect_installations, discover_bcpack_tables, DetectedInstallation, GameProfile,

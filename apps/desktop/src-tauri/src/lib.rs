@@ -91,6 +91,7 @@ pub fn run() {
             external_mod::preview_external_native_studio,
             external_mod::apply_native_replace_pack,
             external_mod::create_native_addon_mod,
+            commands::get_entry_thumbnail,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

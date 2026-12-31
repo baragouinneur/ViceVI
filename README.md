@@ -28,6 +28,7 @@ Clean-room, open-source (**MIT**) OpenIV-style archive explorer, asset workbench
 - **Right-Click Context Menus:** OpenIV-style context actions on VFS archives and Explorer rows/cards — Extract / Batch Extract, Replace in Sandbox, Compare Original vs Staged, Copy Name / Virtual Path / Murmur3-64 / JOAAT-32 hashes, Rename Custom Label, Pin/Unpin Favorites, and Reveal in OS Explorer / Finder.
 - **VFS Favorites & Recents:** Per-profile pinned archives/entries and recent archive history directly in the sidebar.
 - **Advanced Explorer:** Whitelisted SQL sorting (`Name`, `Kind`, `Coverage`, `Storage`, `Size`), paged loading, `34px` fixed-row virtualizer, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Ctrl+A`, checkboxes), and async batch extraction preserving internal archive hierarchy.
+- **Windows / OpenIV-Style Explorer (`v0.6.0`):** Typed clickable archive/folder breadcrumbs with Back/Forward/Up history (`Alt+Left`, `Alt+Right`, `Backspace`), virtual subfolder Tree / Flat toggle with mixed-only `[Unresolved / Hashes]` grouping, pinned `@loose` browsing & sandbox editing for loose non-archive game files (read-only bounded hex preview for binaries), viewport-lazy 128×128 / 2×2 mosaic Grid thumbnails with a 64 MiB per-profile disk cache, and a `Space` Quick Preview lightbox.
 - **Bilingual Interface (`EN` / `FR`):** Automatic OS locale detection with instant **Auto / English / Français** switching inside *Settings & Profiles*.
 
 ### Asset Inspection & Non-Destructive Edit Mode

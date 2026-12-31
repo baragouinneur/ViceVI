@@ -213,7 +213,7 @@ async fn full_end_to_end_pipeline() {
     )
     .await
     .unwrap();
-    assert_eq!(prog2.archives_skipped_unchanged, fx.archives.len());
+    assert_eq!(prog2.archives_skipped_unchanged, fx.archives.len() + 1);
 
     let db = IndexDb::open(&db_path).unwrap();
     assert!(db.integrity_check().unwrap());
@@ -227,6 +227,33 @@ async fn full_end_to_end_pipeline() {
     .unwrap();
     assert_eq!(hits.items.len(), 1);
     assert_eq!(hits.items[0].display_name, "data/version.txt");
+
+    let loose_hits = search_entries(
+        &db,
+        &SearchQuery {
+            text: "startup".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(loose_hits.items.len(), 1);
+    assert_eq!(
+        loose_hits.items[0].archive_path,
+        vicevi_index::LOOSE_FILES_ARCHIVE
+    );
+    assert_eq!(loose_hits.items[0].display_name, "config/startup.xml");
+
+    let bk2_hits = search_entries(
+        &db,
+        &SearchQuery {
+            text: "intro_demo".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bk2_hits.items.len(), 1);
+    assert_eq!(bk2_hits.items[0].asset_kind, "video_bk2");
+    assert_eq!(bk2_hits.items[0].spec_coverage, "unverified_raw");
 
     // 5. Edit Mode workspace + multi-mod structural auto-merge + preflight + deploy + rollback.
     let profile_dir = store.profile_dir(&profile.id);

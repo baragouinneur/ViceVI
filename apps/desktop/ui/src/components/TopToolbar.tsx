@@ -6,8 +6,10 @@ import {
   ChevronRight,
   Download,
   FolderArchive,
+  FolderOpen,
   FolderPlus,
   Grid,
+  Hash,
   Layers,
   List,
   PackagePlus,
@@ -18,14 +20,14 @@ import {
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import viceviLogo from "../assets/vicevi-logo.png";
-import type { AppView, GameProfile } from "../types/vicevi";
+import type { AppView, BreadcrumbSegment, GameProfile } from "../types/vicevi";
 
 interface TopToolbarProps {
   view: AppView;
   onChangeView: (view: AppView) => void;
   activeProfile: GameProfile | null;
   activeModsCount?: number;
-  breadcrumbs: string[];
+  breadcrumbs: BreadcrumbSegment[];
   onNavigateBreadcrumb?: (index: number) => void;
   canBack?: boolean;
   canForward?: boolean;
@@ -166,6 +168,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 type="button"
                 className="btn-icon btn-icon-sm"
                 aria-label={t("toolbar.back")}
+                title={`${t("toolbar.back")} (Alt+←)`}
                 disabled={!hasProfile || !canBack}
                 onClick={onBack}
               >
@@ -175,6 +178,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 type="button"
                 className="btn-icon btn-icon-sm"
                 aria-label={t("toolbar.forward")}
+                title={`${t("toolbar.forward")} (Alt+→)`}
                 disabled={!hasProfile || !canForward}
                 onClick={onForward}
               >
@@ -184,6 +188,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 type="button"
                 className="btn-icon btn-icon-sm"
                 aria-label={t("toolbar.up")}
+                title={`${t("toolbar.up")} (Backspace)`}
                 disabled={!hasProfile || !canUp}
                 onClick={onUp}
               >
@@ -198,16 +203,25 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               </nav>
             ) : breadcrumbs.length > 0 ? (
               <nav className="breadcrumb-nav" aria-label="Archive path">
-                <FolderArchive size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
                 {breadcrumbs.map((seg, idx) => (
-                  <React.Fragment key={`${seg}-${idx}`}>
+                  <React.Fragment key={`${seg.archivePath}-${seg.folderPath}-${idx}`}>
                     {idx > 0 && <ChevronRight size={11} color="var(--subtle)" style={{ flexShrink: 0 }} />}
                     <button
                       type="button"
-                      className={`breadcrumb-seg ${idx === breadcrumbs.length - 1 ? "current" : ""}`}
+                      className={`breadcrumb-seg ${idx === breadcrumbs.length - 1 ? "current" : ""} ${seg.kind === "unresolved" ? "unresolved" : ""}`}
                       onClick={() => onNavigateBreadcrumb?.(idx)}
+                      title={seg.folderPath ? `${seg.archivePath} :: ${seg.folderPath}` : seg.archivePath}
                     >
-                      {seg}
+                      {seg.kind === "loose" && (
+                        <FolderOpen size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      )}
+                      {seg.kind === "archive" && idx === 0 && (
+                        <FolderArchive size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      )}
+                      {seg.kind === "unresolved" && (
+                        <Hash size={11} color="var(--amber)" style={{ flexShrink: 0 }} />
+                      )}
+                      <span className="truncate">{seg.label}</span>
                     </button>
                   </React.Fragment>
                 ))}

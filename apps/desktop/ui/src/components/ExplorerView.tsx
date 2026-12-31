@@ -13,13 +13,16 @@ import {
   Download,
   Edit2,
   ExternalLink,
+  Eye,
   FileQuestion,
   FileSearch,
+  Folder,
   FolderOpen,
   GitCompareArrows,
   Hash,
   Image as ImageIcon,
   Layers,
+  List,
   Lock,
   PackagePlus,
   RefreshCw,
@@ -32,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import { pickFileDialog, pickFolderDialog } from "../api/dialogs";
+import { viceviApi } from "../api/vicevi";
 import { archiveBookmarkKey, entryBookmarkKey, type BookmarkItem } from "../hooks/useBookmarks";
 import { useI18n } from "../i18n";
 import type {
@@ -41,6 +45,7 @@ import type {
   ChangeSetState,
   EntryRow,
   EntrySortField,
+  EntryThumbnail,
   ExportedAudioStream,
   GameProfile,
   SearchResultPage,
@@ -52,9 +57,19 @@ import {
   formatBytes,
   storageFormLabel,
 } from "../utils/format";
+import {
+  buildVirtualFolderView,
+  entryBaseName,
+  LOOSE_FILES_ARCHIVE,
+  parentFolderPath,
+  UNRESOLVED_FOLDER_SEGMENT,
+  type FolderViewMode,
+  type VirtualFolderItem,
+} from "../utils/virtualTree";
 import type { ArchiveInspectTab } from "./ArchiveInspectModal";
 import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import type { DiffTarget } from "./DiffCompareModal";
+import { GridEntryCard } from "./GridEntryCard";
 import { InspectorPane } from "./InspectorPane";
 
 export type CategoryFilter = "all" | "vehicles" | "textures" | "models" | "audio" | "metadata" | "raw";
@@ -62,6 +77,9 @@ export type CategoryFilter = "all" | "vehicles" | "textures" | "models" | "audio
 const ROW_HEIGHT = 34;
 const OVERSCAN = 12;
 const GRID_PAGE_SIZE = 120;
+const MAX_CONCURRENT_THUMBS = 3;
+const FOLDER_MODE_STORAGE_KEY = "vicevi.explorerFolderMode";
+const GROUP_UNRESOLVED_STORAGE_KEY = "vicevi.explorerGroupUnresolved";
 
 export interface SearchFilters {
   extension: string;
@@ -73,7 +91,10 @@ interface ExplorerViewProps {
   profile: GameProfile;
   archives: ArchiveRow[];
   selectedArchivePath: string | null;
+  currentFolderPath?: string;
   onSelectArchive: (virtualPath: string) => void;
+  onNavigateFolder?: (folderPath: string) => void;
+  onUp?: () => void;
   entries: EntryRow[];
   totalInArchive: number;
   hasMore: boolean;
@@ -253,7 +274,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   profile,
   archives,
   selectedArchivePath,
+  currentFolderPath = "",
   onSelectArchive,
+  onNavigateFolder = () => {},
+  onUp = () => {},
   entries,
   totalInArchive,
   hasMore,
@@ -330,18 +354,71 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [renameSignal, setRenameSignal] = useState(0);
   const [gridLimit, setGridLimit] = useState(GRID_PAGE_SIZE);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuEntry[] } | null>(null);
+  const [folderMode, setFolderMode] = useState<FolderViewMode>(() => {
+    try {
+      return window.localStorage.getItem(FOLDER_MODE_STORAGE_KEY) === "flat" ? "flat" : "tree";
+    } catch {
+      return "tree";
+    }
+  });
+  const [groupUnresolved, setGroupUnresolved] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(GROUP_UNRESOLVED_STORAGE_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [thumbCache, setThumbCache] = useState<Record<string, EntryThumbnail | null>>({});
+  const [quickPreviewOpen, setQuickPreviewOpen] = useState(false);
+  const [quickTexIdx, setQuickTexIdx] = useState(0);
+
+  const thumbQueueRef = useRef<Array<{ key: string; entry: EntryRow }>>([]);
+  const thumbRequestedRef = useRef<Set<string>>(new Set());
+  const thumbInFlightRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(640);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(FOLDER_MODE_STORAGE_KEY, folderMode);
+    } catch {
+      // ignore storage failure
+    }
+  }, [folderMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(GROUP_UNRESOLVED_STORAGE_KEY, groupUnresolved ? "true" : "false");
+    } catch {
+      // ignore storage failure
+    }
+  }, [groupUnresolved]);
+
+  useEffect(() => {
     setModOutDir(`${profile.game_dir}/mods/exported-mod`);
+    setThumbCache({});
+    thumbRequestedRef.current.clear();
+    thumbQueueRef.current = [];
   }, [profile.id, profile.game_dir]);
 
   useEffect(() => {
     setGridLimit(GRID_PAGE_SIZE);
-  }, [selectedArchivePath, searchResult, category]);
+  }, [selectedArchivePath, currentFolderPath, searchResult, category, folderMode]);
+
+  useEffect(() => {
+    setQuickTexIdx(0);
+  }, [selectedEntry?.id, quickPreviewOpen]);
 
   useEffect(() => {
     if (exportSignal > 0 && editState.changes.length > 0) {
@@ -360,6 +437,19 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [exportOpen]);
+
+  useEffect(() => {
+    if (!quickPreviewOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickPreviewOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [quickPreviewOpen]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -384,11 +474,83 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     return s;
   }, [editState.changes]);
 
+  const stagedSigByKey = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const ch of editState.changes) {
+      m.set(`${ch.archive_rel_path}::${ch.entry_name64_hex}`, `${ch.updated_at}:${ch.new_size}`);
+    }
+    return m;
+  }, [editState.changes]);
+
+  const thumbKeyFor = React.useCallback(
+    (entry: EntryRow) => {
+      const sig = stagedSigByKey.get(`${entry.archive_path}::${entry.name64_hex}`) ?? "orig";
+      return `${entry.archive_path}::${entry.name64_hex}::${entry.type_id}::${sig}`;
+    },
+    [stagedSigByKey]
+  );
+
+  const pumpThumbQueue = React.useCallback(() => {
+    while (thumbInFlightRef.current < MAX_CONCURRENT_THUMBS && thumbQueueRef.current.length > 0) {
+      const next = thumbQueueRef.current.shift()!;
+      thumbInFlightRef.current += 1;
+      void viceviApi
+        .getEntryThumbnail(
+          profile.id,
+          next.entry.archive_path,
+          next.entry.name64_hex,
+          next.entry.type_id
+        )
+        .then((res) => {
+          if (mountedRef.current) {
+            setThumbCache((prev) => ({ ...prev, [next.key]: res }));
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current) {
+            setThumbCache((prev) => ({ ...prev, [next.key]: null }));
+          }
+        })
+        .finally(() => {
+          thumbInFlightRef.current -= 1;
+          pumpThumbQueue();
+        });
+    }
+  }, [profile.id]);
+
+  const requestThumbnail = React.useCallback(
+    (entry: EntryRow) => {
+      const key = thumbKeyFor(entry);
+      if (thumbRequestedRef.current.has(key)) return;
+      thumbRequestedRef.current.add(key);
+      thumbQueueRef.current.push({ key, entry });
+      pumpThumbQueue();
+    },
+    [thumbKeyFor, pumpThumbQueue]
+  );
+
   const baseEntries = searchResult ? searchResult.items : entries;
-  const visibleEntries = useMemo(
+  const filteredEntries = useMemo(
     () => baseEntries.filter((e) => matchesCategory(e, category)),
     [baseEntries, category]
   );
+
+  const effectiveFolderMode: FolderViewMode = searchResult || !selectedArchivePath ? "flat" : folderMode;
+  const virtualView = useMemo(
+    () =>
+      buildVirtualFolderView(
+        filteredEntries,
+        searchResult ? "" : currentFolderPath,
+        effectiveFolderMode,
+        groupUnresolved,
+        stagedKeys
+      ),
+    [filteredEntries, searchResult, currentFolderPath, effectiveFolderMode, groupUnresolved, stagedKeys]
+  );
+
+  const visibleEntries = effectiveFolderMode === "tree" ? virtualView.files : filteredEntries;
+  const visibleFolders = effectiveFolderMode === "tree" ? virtualView.folders : [];
+  const showParentRow = !searchResult && effectiveFolderMode === "tree" && currentFolderPath !== "";
 
   const counts = useMemo(
     () => ({
@@ -403,8 +565,17 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     [baseEntries]
   );
 
-  const tree = useMemo(() => buildArchiveTree(archives), [archives]);
+  const looseArchive = useMemo(
+    () => archives.find((a) => a.virtual_path === LOOSE_FILES_ARCHIVE) ?? null,
+    [archives]
+  );
+  const rpfArchives = useMemo(
+    () => archives.filter((a) => a.virtual_path !== LOOSE_FILES_ARCHIVE),
+    [archives]
+  );
+  const tree = useMemo(() => buildArchiveTree(rpfArchives), [rpfArchives]);
   const activeArchive = archives.find((a) => a.virtual_path === selectedArchivePath) ?? null;
+  const isLooseView = selectedArchivePath === LOOSE_FILES_ARCHIVE;
 
   const selectedVisibleEntries = useMemo(
     () => visibleEntries.filter((e) => selectedEntryIds.has(e.id)),
@@ -444,11 +615,21 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   };
 
   const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (visibleEntries.length === 0) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) {
       return;
     }
+    if (e.key === "Backspace" && !searchResult) {
+      e.preventDefault();
+      onUp();
+      return;
+    }
+    if (e.key === " " && selectedEntry) {
+      e.preventDefault();
+      setQuickPreviewOpen((open) => !open);
+      return;
+    }
+    if (visibleEntries.length === 0) return;
     const curIdx = selectedEntry ? visibleEntries.findIndex((x) => x.id === selectedEntry.id) : -1;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -690,10 +871,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           ]
         : []),
       {
+        id: "quick-preview",
+        label: t("explorer.quickPreview"),
+        icon: <Eye size={13} />,
+        shortcut: "Space",
+        onClick: () => {
+          onSelectEntry(entry, { visible: visibleEntries });
+          setQuickPreviewOpen(true);
+        },
+      },
+      {
         id: "reveal-archive",
         label: t("ctx.revealArchive"),
         icon: <ExternalLink size={13} />,
-        onClick: () => onRevealInOs("archive", entry.archive_path),
+        onClick: () =>
+          entry.archive_path === LOOSE_FILES_ARCHIVE
+            ? onRevealInOs("archive", entry.archive_path, entry.name64_hex, entry.type_id)
+            : onRevealInOs("archive", entry.archive_path),
       },
     ];
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
@@ -950,15 +1144,39 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             <section className="sidebar-section">
               <div className="sidebar-section-header">
                 <span>{t("explorer.vfsArchives")}</span>
-                <span className="mono tabular">{archives.length} RPF</span>
+                <span className="mono tabular">{rpfArchives.length} RPF</span>
               </div>
+              {looseArchive && (
+                <button
+                  type="button"
+                  className={`sidebar-item sidebar-loose-pin ${selectedArchivePath === LOOSE_FILES_ARCHIVE && !searchResult ? "active" : ""}`}
+                  onClick={() => onSelectArchive(LOOSE_FILES_ARCHIVE)}
+                  title={profile.game_dir}
+                >
+                  <span className="sidebar-item-main">
+                    <FolderOpen size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span className="truncate">{t("explorer.looseFilesLabel")}</span>
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {looseArchive.entry_count > 0 && (
+                      <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--subtle)" }}>
+                        {looseArchive.entry_count}
+                      </span>
+                    )}
+                    <span
+                      className={`status-dot ${stagedByArchive.has(LOOSE_FILES_ARCHIVE) ? "dot-accent" : "dot-green"}`}
+                      style={{ width: 6, height: 6 }}
+                    />
+                  </span>
+                </button>
+              )}
               {tree.length > 0 ? (
                 renderTree(tree)
-              ) : (
+              ) : !looseArchive ? (
                 <div style={{ padding: "8px", fontSize: 12, color: "var(--subtle)" }}>
                   {t("explorer.noIndexedArchives")}
                 </div>
-              )}
+              ) : null}
             </section>
           </div>
 
@@ -967,7 +1185,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{ color: "var(--muted)" }}>{t("explorer.archivesMounted")}</span>
                 <span className="mono tabular" style={{ color: "var(--text)", fontWeight: 600 }}>
-                  {archives.length}
+                  {rpfArchives.length}
                 </span>
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -990,16 +1208,26 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600, letterSpacing: "-0.01em" }} className="truncate">
                 {searchResult
                   ? t("explorer.globalSearchResults")
-                  : activeArchive
-                    ? activeArchive.virtual_path.split("/").pop()
-                    : t("explorer.selectArchive")}
+                  : isLooseView
+                    ? currentFolderPath
+                      ? currentFolderPath.split("/").pop()
+                      : t("explorer.looseFilesLabel")
+                    : activeArchive
+                      ? currentFolderPath === UNRESOLVED_FOLDER_SEGMENT
+                        ? t("explorer.unresolvedFolder")
+                        : currentFolderPath
+                          ? currentFolderPath.split("/").pop()
+                          : activeArchive.virtual_path.split("/").pop()
+                      : t("explorer.selectArchive")}
               </h1>
               <span className="pill pill-neutral pill-mono">
                 {searchResult
                   ? `${visibleEntries.length} ${t("explorer.searchResultsCount")}`
-                  : totalInArchive > entries.length
-                    ? `${visibleEntries.length} / ${totalInArchive}`
-                    : `${visibleEntries.length}`}
+                  : effectiveFolderMode === "tree" && visibleFolders.length > 0
+                    ? `${visibleFolders.length + visibleEntries.length} ${t("explorer.itemsCount")}`
+                    : totalInArchive > entries.length
+                      ? `${visibleEntries.length} / ${totalInArchive}`
+                      : `${visibleEntries.length}`}
               </span>
               {activeArchive && !searchResult && (
                 <span
@@ -1023,9 +1251,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   <span>
                     {activeArchive.status !== "ok"
                       ? activeArchive.status
-                      : editMode
-                        ? t("explorer.overlayMounted")
-                        : t("explorer.mounted")}
+                      : isLooseView
+                        ? t("explorer.looseMounted")
+                        : editMode
+                          ? t("explorer.overlayMounted")
+                          : t("explorer.mounted")}
                   </span>
                 </span>
               )}
@@ -1035,6 +1265,43 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              {!searchResult && activeArchive && (
+                <div className="explorer-view-controls">
+                  <div className="segmented" role="group" aria-label={t("explorer.treeView")}>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${folderMode === "tree" ? "active" : ""}`}
+                      aria-pressed={folderMode === "tree"}
+                      onClick={() => setFolderMode("tree")}
+                      style={{ height: 22, padding: "0 7px", fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <Folder size={11} />
+                      <span>{t("explorer.treeView")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${folderMode === "flat" ? "active" : ""}`}
+                      aria-pressed={folderMode === "flat"}
+                      onClick={() => setFolderMode("flat")}
+                      style={{ height: 22, padding: "0 7px", fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <List size={11} />
+                      <span>{t("explorer.flatView")}</span>
+                    </button>
+                  </div>
+                  {folderMode === "tree" && virtualView.hasMixedUnresolved && (
+                    <button
+                      type="button"
+                      className={`explorer-toggle-btn ${groupUnresolved ? "active" : ""}`}
+                      aria-pressed={groupUnresolved}
+                      onClick={() => setGroupUnresolved((v) => !v)}
+                    >
+                      <Hash size={11} />
+                      <span>{t("explorer.groupUnresolved")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               {selectedVisibleEntries.length > 1 && (
                 <button
                   type="button"
@@ -1047,7 +1314,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   </span>
                 </button>
               )}
-              {activeArchive && !searchResult && (
+              {activeArchive && !searchResult && !isLooseView && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -1149,7 +1416,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </div>
             )}
 
-            {visibleEntries.length === 0 ? (
+            {!showParentRow && visibleFolders.length === 0 && visibleEntries.length === 0 ? (
               <div className="empty-state" style={{ marginTop: 40 }}>
                 <Archive size={26} color="var(--subtle)" />
                 <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>{t("explorer.noEntriesMatch")}</span>
@@ -1178,6 +1445,90 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
+                    {showParentRow && (
+                      <tr
+                        key="__parent__"
+                        className="folder-row parent-row"
+                        style={{ height: ROW_HEIGHT, cursor: "pointer" }}
+                        tabIndex={0}
+                        title={t("explorer.parentFolder")}
+                        onClick={() => onNavigateFolder(parentFolderPath(currentFolderPath))}
+                        onDoubleClick={() => onNavigateFolder(parentFolderPath(currentFolderPath))}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            onNavigateFolder(parentFolderPath(currentFolderPath));
+                          }
+                        }}
+                      >
+                        <td style={{ width: 28, paddingRight: 0 }} />
+                        <td>
+                          <div className="entry-name-cell">
+                            <FolderOpen size={15} color="var(--muted)" className="row-icon" />
+                            <span className="mono">..</span>
+                          </div>
+                        </td>
+                        <td className="mono row-muted" style={{ fontSize: 11.5 }}>{t("explorer.folderKind")}</td>
+                        <td className="row-muted">—</td>
+                        <td className="row-muted">—</td>
+                        <td className="right row-muted">—</td>
+                        <td className="row-muted">—</td>
+                      </tr>
+                    )}
+                    {visibleFolders.map((folder: VirtualFolderItem) => {
+                      const folderLabel = folder.isUnresolvedBucket
+                        ? t("explorer.unresolvedFolder")
+                        : folder.name;
+                      return (
+                        <tr
+                          key={`folder-${folder.path}`}
+                          className={`folder-row ${folder.isUnresolvedBucket ? "unresolved-row" : ""}`}
+                          style={{ height: ROW_HEIGHT, cursor: "pointer" }}
+                          tabIndex={0}
+                          title={t("explorer.openFolderHint")}
+                          onDoubleClick={() => onNavigateFolder(folder.path)}
+                          onClick={(e) => {
+                            if (e.detail >= 2) onNavigateFolder(folder.path);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              onNavigateFolder(folder.path);
+                            }
+                          }}
+                        >
+                          <td style={{ width: 28, paddingRight: 0 }} />
+                          <td>
+                            <div className="entry-name-cell">
+                              {folder.isUnresolvedBucket ? (
+                                <Hash size={15} color="var(--amber)" className="row-icon" />
+                              ) : (
+                                <Folder size={15} color="var(--accent)" className="row-icon" />
+                              )}
+                              <span className="truncate">{folderLabel}</span>
+                              {folder.hasStaged && (
+                                <span className="pill pill-accent pill-mono pill-row-override" style={{ padding: "0 5px", fontSize: 10 }}>
+                                  M
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="mono row-muted" style={{ fontSize: 11.5 }}>
+                            {t("explorer.folderKind")}
+                          </td>
+                          <td className="row-muted" style={{ fontSize: 11 }}>
+                            {folder.entryCount} {t("explorer.itemsCount")}
+                          </td>
+                          <td className="row-muted">—</td>
+                          <td className="mono tabular right row-muted" style={{ fontSize: 11 }}>
+                            {formatBytes(folder.totalSize, locale)}
+                          </td>
+                          <td className="mono row-muted" style={{ fontSize: 11 }}>
+                            {folder.isUnresolvedBucket ? "hash" : "vfs"}
+                          </td>
+                        </tr>
+                      );
+                    })}
                     {topSpacerH > 0 && (
                       <tr aria-hidden="true">
                         <td colSpan={7} style={{ height: topSpacerH, padding: 0, border: 0 }} />
@@ -1187,6 +1538,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       const isPrimarySelected = selectedEntry?.id === entry.id;
                       const isMultiChecked = selectedEntryIds.has(entry.id);
                       const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
+                      const rowLabel = effectiveFolderMode === "tree" ? entryBaseName(entry) : entry.display_name;
                       const covClass =
                         entry.spec_coverage === "verified"
                           ? "pill-green"
@@ -1200,7 +1552,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           className={isPrimarySelected ? "selected" : isMultiChecked ? "multi-selected" : ""}
                           style={{ height: ROW_HEIGHT }}
                           aria-selected={isPrimarySelected || isMultiChecked}
-                          title={entry.is_nested_rpf ? t("explorer.openNestedHint") : undefined}
+                          title={entry.is_nested_rpf ? t("explorer.openNestedHint") : entry.display_name}
                           onClick={(e) =>
                             onSelectEntry(entry, {
                               ctrl: e.ctrlKey || e.metaKey,
@@ -1232,7 +1584,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                             <div className="entry-name-cell">
                               <EntryIcon kind={entry.asset_kind} className="row-icon" />
                               <span className="truncate" style={{ fontWeight: isPrimarySelected ? 600 : 400 }}>
-                                {entry.display_name}
+                                {rowLabel}
                               </span>
                               {isStaged && (
                                 <span className="pill pill-accent pill-mono pill-row-override" style={{ padding: "0 5px", fontSize: 10 }}>
@@ -1303,16 +1655,81 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             ) : (
               <>
                 <div className="entry-grid">
+                  {showParentRow && (
+                    <button
+                      key="__parent__"
+                      type="button"
+                      className="entry-card folder-card"
+                      title={t("explorer.parentFolder")}
+                      onClick={() => onNavigateFolder(parentFolderPath(currentFolderPath))}
+                    >
+                      <div className="entry-card-thumb">
+                        <div className="entry-card-thumb-fallback">
+                          <FolderOpen size={28} color="var(--muted)" />
+                        </div>
+                      </div>
+                      <span className="truncate entry-card-label mono">..</span>
+                      <div className="entry-card-meta mono row-muted">
+                        <span>{t("explorer.parentFolder")}</span>
+                      </div>
+                    </button>
+                  )}
+                  {visibleFolders.map((folder: VirtualFolderItem) => {
+                    const folderLabel = folder.isUnresolvedBucket
+                      ? t("explorer.unresolvedFolder")
+                      : folder.name;
+                    return (
+                      <button
+                        key={`folder-${folder.path}`}
+                        type="button"
+                        className={`entry-card folder-card ${folder.isUnresolvedBucket ? "unresolved-card" : ""}`}
+                        title={t("explorer.openFolderHint")}
+                        onClick={(e) => {
+                          if (e.detail >= 2) onNavigateFolder(folder.path);
+                        }}
+                        onDoubleClick={() => onNavigateFolder(folder.path)}
+                      >
+                        <div className="entry-card-thumb">
+                          <div className="entry-card-thumb-fallback">
+                            {folder.isUnresolvedBucket ? (
+                              <Hash size={28} color="var(--amber)" />
+                            ) : (
+                              <Folder size={28} color="var(--accent)" />
+                            )}
+                          </div>
+                          {folder.hasStaged && (
+                            <span className="entry-card-staged-badge pill pill-accent pill-mono">M</span>
+                          )}
+                          <span className="entry-card-ext-badge mono">
+                            {folder.entryCount}
+                          </span>
+                        </div>
+                        <span className="truncate entry-card-label">{folderLabel}</span>
+                        <div className="entry-card-meta mono tabular row-muted">
+                          <span>{t("explorer.folderKind")}</span>
+                          <span>{formatBytes(folder.totalSize, locale)}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
                   {gridRows.map((entry) => {
                     const isSelected = selectedEntry?.id === entry.id;
                     const isMultiChecked = selectedEntryIds.has(entry.id);
+                    const isStaged = stagedKeys.has(`${entry.archive_path}::${entry.name64_hex}`);
+                    const tKey = thumbKeyFor(entry);
+                    const cardLabel = effectiveFolderMode === "tree" ? entryBaseName(entry) : entry.display_name;
                     return (
-                      <button
+                      <GridEntryCard
                         key={`${entry.archive_path}-${entry.id}`}
-                        type="button"
-                        aria-selected={isSelected || isMultiChecked}
-                        className={`entry-card ${isSelected ? "selected" : isMultiChecked ? "multi-selected" : ""}`}
-                        onClick={(e) =>
+                        entry={entry}
+                        label={cardLabel}
+                        isSelected={isSelected}
+                        isMultiChecked={isMultiChecked}
+                        isStaged={isStaged}
+                        thumbnail={thumbCache[tKey]}
+                        renderFallbackIcon={(kind) => <EntryIcon kind={kind} />}
+                        onRequestThumbnail={requestThumbnail}
+                        onSelect={(e) =>
                           onSelectEntry(entry, {
                             ctrl: e.ctrlKey || e.metaKey,
                             shift: e.shiftKey,
@@ -1323,21 +1740,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                           if (entry.is_nested_rpf) openNestedFromEntry(entry);
                         }}
                         onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-                          <EntryIcon kind={entry.asset_kind} />
-                          <span className="mono" style={{ fontSize: 10.5 }}>
-                            {assetKindShort(entry.asset_kind, entry.extension)}
-                          </span>
-                        </div>
-                        <span className="truncate" style={{ fontSize: 12.5, fontWeight: 500, width: "100%" }}>
-                          {entry.display_name}
-                        </span>
-                        <div style={{ display: "flex", justifyContent: "space-between", width: "100%", fontSize: 11 }} className="mono tabular row-muted">
-                          <span>{coverageLabel(entry.spec_coverage, locale)}</span>
-                          <span>{formatBytes(entry.decoded_size, locale)}</span>
-                        </div>
-                      </button>
+                        onQuickPreview={() => setQuickPreviewOpen(true)}
+                      />
                     );
                   })}
                 </div>
@@ -1573,6 +1977,155 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {quickPreviewOpen && selectedEntry && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("explorer.quickPreview")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setQuickPreviewOpen(false);
+          }}
+        >
+          <div className="modal-card quick-preview-card">
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <EntryIcon kind={selectedEntry.asset_kind} />
+                <strong className="truncate">{selectedEntry.display_name}</strong>
+                <span className="pill pill-neutral pill-mono">
+                  {assetKindShort(selectedEntry.asset_kind, selectedEntry.extension)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-icon btn-icon-sm"
+                onClick={() => setQuickPreviewOpen(false)}
+                aria-label={t("common.close")}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body quick-preview-body">
+              {previewLoading ? (
+                <div className="quick-preview-stage">
+                  <span className="mono">{t("common.loading")}</span>
+                </div>
+              ) : preview?.payload.type === "textures" && preview.payload.textures.length > 0 ? (
+                <>
+                  <div className="quick-preview-stage">
+                    {(() => {
+                      const texList = preview.payload.textures;
+                      const safeIdx = Math.min(quickTexIdx, texList.length - 1);
+                      const item = texList[safeIdx];
+                      return item.png_base64 ? (
+                        <img
+                          src={`data:image/png;base64,${item.png_base64}`}
+                          alt={item.name}
+                          className="quick-preview-img"
+                        />
+                      ) : (
+                        <span className="mono row-muted">{item.note ?? item.format_name}</span>
+                      );
+                    })()}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span className="mono row-muted" style={{ fontSize: 11.5 }}>
+                      {preview.payload.textures[Math.min(quickTexIdx, preview.payload.textures.length - 1)].name} ·{" "}
+                      {preview.payload.textures[Math.min(quickTexIdx, preview.payload.textures.length - 1)].width}×
+                      {preview.payload.textures[Math.min(quickTexIdx, preview.payload.textures.length - 1)].height} ·{" "}
+                      {preview.payload.textures[Math.min(quickTexIdx, preview.payload.textures.length - 1)].format_name}
+                    </span>
+                    {preview.payload.textures.length > 1 && (
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={quickTexIdx <= 0}
+                          onClick={() => setQuickTexIdx((i) => Math.max(0, i - 1))}
+                        >
+                          {t("common.prev")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={quickTexIdx >= preview.payload.textures.length - 1}
+                          onClick={() =>
+                            setQuickTexIdx((i) =>
+                              Math.min(
+                                preview.payload.type === "textures" ? preview.payload.textures.length - 1 : 0,
+                                i + 1
+                              )
+                            )
+                          }
+                        >
+                          {t("common.next")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : preview?.payload.type === "model" ? (
+                <div className="quick-preview-stage" style={{ flexDirection: "column", gap: 10 }}>
+                  <Box size={40} color="var(--accent)" />
+                  <span className="mono" style={{ fontSize: 12 }}>
+                    {preview.summary}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setQuickPreviewOpen(false);
+                      onOpenExpandedModel();
+                    }}
+                  >
+                    <Box size={13} /> {t("explorer.openInStudio")}
+                  </button>
+                </div>
+              ) : preview?.payload.type === "text" ? (
+                <pre className="quick-preview-pre">
+                  {preview.payload.content.split(/\r?\n/).slice(0, 80).join("\n")}
+                </pre>
+              ) : preview?.payload.type === "text_table" ? (
+                <pre className="quick-preview-pre">
+                  {preview.payload.entries
+                    .slice(0, 40)
+                    .map((en) => `${en.hash_hex}  ${en.text}`)
+                    .join("\n")}
+                </pre>
+              ) : preview?.payload.type === "audio" ? (
+                <pre className="quick-preview-pre">
+                  {preview.payload.streams
+                    .map((st) => `#${st.index}  ${st.codec_name}  ${st.sample_rate} Hz  ${st.duration_secs.toFixed(2)}s`)
+                    .join("\n")}
+                </pre>
+              ) : preview?.payload.type === "raw" ? (
+                <pre className="quick-preview-pre">
+                  {preview.payload.info.hex_lines.slice(0, 24).join("\n")}
+                </pre>
+              ) : (
+                <div className="quick-preview-stage">
+                  <EntryIcon kind={selectedEntry.asset_kind} />
+                </div>
+              )}
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mono row-muted">
+                <span>
+                  {storageFormLabel(selectedEntry.storage_form, locale)} · {formatBytes(selectedEntry.decoded_size, locale)}
+                </span>
+                <span>{selectedEntry.name64_hex}</span>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-secondary" onClick={onExtract}>
+                <Download size={13} /> {t("toolbar.extract")}
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setQuickPreviewOpen(false)}>
+                {t("common.close")}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </>

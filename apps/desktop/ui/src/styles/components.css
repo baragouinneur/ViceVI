@@ -174,13 +174,16 @@
   background: var(--surface);
   border: 1px solid var(--border);
   min-width: 0;
-  max-width: 260px;
+  max-width: 420px;
   overflow: hidden;
   font-family: var(--font-mono);
   font-size: 11px;
 }
 
 .breadcrumb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 1;
@@ -197,7 +200,11 @@
   color: var(--text);
   font-weight: 500;
   flex-shrink: 0;
-  max-width: 148px;
+  max-width: 168px;
+}
+
+.breadcrumb-seg.unresolved {
+  color: var(--amber);
 }
 
 /* Spotlight Search Bar */
@@ -2154,4 +2161,285 @@
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* v0.6.0 Windows / OpenIV-Style Explorer: Virtual folders, lazy thumbnails & Quick Preview */
+.explorer-view-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.explorer-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.explorer-toggle-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.explorer-toggle-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.folder-row td {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.folder-row.parent-row td {
+  color: var(--muted);
+}
+
+.folder-row.unresolved-row .entry-name-cell {
+  color: var(--amber);
+}
+
+.folder-row:hover {
+  background: var(--hover);
+}
+
+.entry-card {
+  position: relative;
+  cursor: pointer;
+  padding: 8px;
+  gap: 6px;
+  outline: none;
+}
+
+.entry-card:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.entry-card.folder-card {
+  background: var(--surface);
+}
+
+.entry-card.folder-card.unresolved-card {
+  border-color: var(--amber-border);
+}
+
+.entry-card-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #1a1a1c;
+  background-image:
+    linear-gradient(45deg, #242428 25%, transparent 25%),
+    linear-gradient(-45deg, #242428 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #242428 75%),
+    linear-gradient(-45deg, transparent 75%, #242428 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  border: 1px solid var(--border-subtle);
+}
+
+.entry-card.selected .entry-card-thumb {
+  border-color: rgb(22 22 24 / 35%);
+}
+
+.entry-card-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.entry-card-thumb-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  height: 100%;
+  background: rgb(26 26 28 / 72%);
+}
+
+.entry-card-thumb-fallback svg {
+  width: 28px;
+  height: 28px;
+}
+
+.entry-card-thumb-hint {
+  font-size: 10px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--elevated);
+  border: 1px solid var(--border);
+}
+
+.entry-card-ext-badge {
+  position: absolute;
+  bottom: 5px;
+  left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text);
+  background: rgb(16 16 18 / 84%);
+  border: 1px solid rgb(255 255 255 / 12%);
+}
+
+.entry-card-count-badge {
+  position: absolute;
+  bottom: 5px;
+  right: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  color: var(--accent);
+  background: rgb(16 16 18 / 86%);
+  border: 1px solid var(--accent-border);
+}
+
+.entry-card-staged-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  padding: 0 5px;
+  font-size: 9.5px;
+}
+
+.entry-card-lock-badge {
+  position: absolute;
+  top: 5px;
+  left: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: rgb(16 16 18 / 82%);
+}
+
+.entry-card-eye-btn {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid rgb(255 255 255 / 18%);
+  background: rgb(16 16 18 / 86%);
+  color: var(--text);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms ease, background-color 110ms ease;
+}
+
+.entry-card:hover .entry-card-eye-btn,
+.entry-card:focus-within .entry-card-eye-btn,
+.entry-card.selected .entry-card-eye-btn {
+  opacity: 1;
+}
+
+.entry-card-eye-btn:hover {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+.entry-card-label {
+  font-size: 12px;
+  font-weight: 500;
+  width: 100%;
+}
+
+.entry-card-meta {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 10.5px;
+}
+
+.quick-preview-card {
+  width: min(760px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.quick-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+}
+
+.quick-preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+  max-height: 54vh;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #141416;
+  overflow: hidden;
+  padding: 12px;
+}
+
+.quick-preview-img {
+  max-width: 100%;
+  max-height: 50vh;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.quick-preview-pre {
+  margin: 0;
+  width: 100%;
+  max-height: 46vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+.sidebar-loose-pin {
+  margin-bottom: 4px;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.sidebar-loose-pin.active {
+  background: var(--elevated);
+  border-color: var(--accent);
+}
+
 

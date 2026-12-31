@@ -18,7 +18,7 @@ See [SPEC_COVERAGE.md](SPEC_COVERAGE.md) for the verified format matrix and [REA
 
 ---
 
-## Current Baseline — `v0.5.0` (Completed)
+## Current Baseline — `v0.6.0` (Completed)
 
 - [x] **Explorer & Workbench:** 3-pane desktop studio (`EN`/`FR`), virtualized list and grid views, SQL sorting/filtering (including **Vehicles** filter), FTS5/fuzzy global search, right-click context menus, favorites/recents, async batch extraction, and offline Dev Sandbox.
 - [x] **Retail `RPF9` Crypto & Repack:** Retail PE64 `.rdata` key scanner, external `tables.bin`/`keys.bin` + `enc_tables.bin`/`toc_ivs.json` loaders, zero-key-leak Retail Diagnostic modal, streaming AES-256-CTR pass-through, preserved `COL_GROUP_TAG`/inline/array columns and Section B chunks, nested `.rpf` repack (`a.rpf::b.rpf`), and `virtual_word`/`physical_word` updates.
@@ -29,14 +29,14 @@ See [SPEC_COVERAGE.md](SPEC_COVERAGE.md) for the verified format matrix and [REA
 
 ---
 
-## `v0.6.0` — Category 1: Windows / OpenIV-Style Explorer
+## `v0.6.0` — Category 1: Windows / OpenIV-Style Explorer (Completed)
 
 Finish navigation and visual browsing so exploring Xbox Series game files feels like Windows Explorer.
 
-- [ ] **Breadcrumb path bar & navigation history:** Clickable archive/folder path segments with Back, Forward, and Up-folder controls (`Alt+Left`, `Alt+Right`, `Backspace`).
-- [ ] **Virtual subfolders inside `.rpf` archives (Tree / Flat toggle):** Default **Virtual Folder Tree** in [ExplorerView.tsx](../apps/desktop/ui/src/components/ExplorerView.tsx) grouping entries whose resolved path contains `/` into navigable folders (with an option to group unresolved `0x...` hashes into a dedicated virtual folder), plus a quick **Tree / Flat View toggle**.
-- [ ] **Browse & edit loose non-archive files in `game_dir`:** Extend [indexer.rs](../crates/vicevi-index/src/indexer.rs) to discover loose non-`.rpf`/non-`.ttpf` files (`.xml`, `.meta`, `.cfg`, `.json`, `.bk2`, etc.) with preview and sandbox text/XML/JSON editing (hybrid/loose deploy with SHA-256 backup), keeping unverified binaries strictly read-only.
-- [ ] **On-demand lazy thumbnails in Grid View:** Render the 1st texture or a 2x2 mosaic only for visible viewport items inside a size-bounded per-profile disk cache; show a generic icon for large `.ttpf` stores until opened.
+- [x] **Breadcrumb path bar & navigation history:** Clickable archive/folder path segments with Back, Forward, and Up-folder controls (`Alt+Left`, `Alt+Right`, `Backspace`).
+- [x] **Virtual subfolders inside `.rpf` archives (Tree / Flat toggle):** Default **Virtual Folder Tree** in [ExplorerView.tsx](../apps/desktop/ui/src/components/ExplorerView.tsx) grouping entries whose resolved path contains `/` into navigable folders (with an option to group unresolved `0x...` hashes into a dedicated virtual folder), plus a quick **Tree / Flat View toggle**.
+- [x] **Browse & edit loose non-archive files in `game_dir`:** Extend [indexer.rs](../crates/vicevi-index/src/indexer.rs) to discover loose non-`.rpf`/non-`.ttpf` files (`.xml`, `.meta`, `.cfg`, `.json`, `.bk2`, etc.) with preview and sandbox text/XML/JSON editing (hybrid/loose deploy with SHA-256 backup), keeping unverified binaries strictly read-only.
+- [x] **On-demand lazy thumbnails in Grid View:** Render the 1st texture or a 2x2 mosaic only for visible viewport items inside a size-bounded per-profile disk cache; show a generic icon for large `.ttpf` stores until opened.
 
 ---
 
