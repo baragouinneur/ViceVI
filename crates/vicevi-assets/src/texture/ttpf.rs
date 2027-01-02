@@ -353,9 +353,21 @@ impl TtpfStore {
         tex: &TtpfTexture,
         bcpack_tables: Option<&BcPackTables>,
     ) -> AssetResult<Vec<u8>> {
+        let (rgba, _, _) = self.decode_texture_rgba_mip(tex, 0, bcpack_tables)?;
+        Ok(rgba)
+    }
+
+    /// Decode texture `tex` mip level `mip` into RGBA8 pixels plus `(mip_width, mip_height)`.
+    pub fn decode_texture_rgba_mip(
+        &self,
+        tex: &TtpfTexture,
+        mip: usize,
+        bcpack_tables: Option<&BcPackTables>,
+    ) -> AssetResult<(Vec<u8>, u32, u32)> {
         let _ = dxgi_block_info(tex.dxgi);
-        let (linear, lw, lh) = self.decode_texture_mip(tex, 0, bcpack_tables)?;
-        decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi)
+        let (linear, lw, lh) = self.decode_texture_mip(tex, mip, bcpack_tables)?;
+        let rgba = decode_blocks_to_rgba(&linear, lw, lh, tex.dxgi)?;
+        Ok((rgba, lw, lh))
     }
 
     pub fn file_len(&self) -> u64 {
@@ -607,5 +619,64 @@ mod tests {
         let texs2 = store2.textures().unwrap();
         let dec = store2.decode_texture_rgba(&texs2[0], None).unwrap();
         assert_eq!(&dec[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn ttpf_multi_mip_decode_and_bcpack_refusal() {
+        let w = 16u32;
+        let h = 16u32;
+        let dxgi = 28u32;
+        let rgba_mip0: Vec<u8> = (0..(w * h)).flat_map(|_| [200u8, 100, 50, 255]).collect();
+        let rgba_mip1: Vec<u8> = (0..((w / 2) * (h / 2)))
+            .flat_map(|_| [20u8, 180, 220, 255])
+            .collect();
+        let (places, total) = gfx10_mip_chain(dxgi, w, h, 2, false, 0).unwrap();
+        let mut tiled = vec![0u8; total as usize];
+        retile_level(
+            &rgba_mip0,
+            &mut tiled[places[0].off as usize..(places[0].off + places[0].len) as usize],
+            &places[0],
+            dxgi,
+            false,
+        )
+        .unwrap();
+        retile_level(
+            &rgba_mip1,
+            &mut tiled[places[1].off as usize..(places[1].off + places[1].len) as usize],
+            &places[1],
+            dxgi,
+            false,
+        )
+        .unwrap();
+
+        let store_bytes =
+            TtpfStore::build_stored_store(&[(0x5566_7788, w, h, 2, dxgi, tiled)]).unwrap();
+        let store = TtpfStore::from_bytes(store_bytes.clone()).unwrap();
+        let texs = store.textures().unwrap();
+        let (m0, m0w, m0h) = store.decode_texture_rgba_mip(&texs[0], 0, None).unwrap();
+        assert_eq!((m0w, m0h), (16, 16));
+        assert_eq!(&m0[0..4], &[200, 100, 50, 255]);
+        let (m1, m1w, m1h) = store.decode_texture_rgba_mip(&texs[0], 1, None).unwrap();
+        assert_eq!((m1w, m1h), (8, 8));
+        assert_eq!(&m1[0..4], &[20, 180, 220, 255]);
+
+        // Patch chunk 0 codec byte to 0x04 (BCPack BC1) and confirm rebuild is refused.
+        let mut bcpack_bytes = store_bytes;
+        let a = u32::from_le_bytes(bcpack_bytes[0x18..0x1C].try_into().unwrap());
+        let patched_a = (a & 0xC0FF_FFFF) | (0x04 << 24);
+        bcpack_bytes[0x18..0x1C].copy_from_slice(&patched_a.to_le_bytes());
+        let bcpack_store = TtpfStore::from_bytes(bcpack_bytes).unwrap();
+        assert!(bcpack_store.has_bcpack_chunks());
+        let err = bcpack_store
+            .rebuild_with_replaced_texture(
+                0,
+                TtpfTextureReplacement::Rgba {
+                    rgba: &rgba_mip0,
+                    w,
+                    h,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, AssetError::WriteRefused(_)));
     }
 }

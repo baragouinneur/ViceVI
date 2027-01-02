@@ -18,11 +18,11 @@ See [SPEC_COVERAGE.md](SPEC_COVERAGE.md) for the verified format matrix and [REA
 
 ---
 
-## Current Baseline — `v0.6.0` (Completed)
+## Current Baseline — `v0.7.0` (Completed)
 
 - [x] **Explorer & Workbench:** 3-pane desktop studio (`EN`/`FR`), virtualized list and grid views, SQL sorting/filtering (including **Vehicles** filter), FTS5/fuzzy global search, right-click context menus, favorites/recents, async batch extraction, and offline Dev Sandbox.
 - [x] **Retail `RPF9` Crypto & Repack:** Retail PE64 `.rdata` key scanner, external `tables.bin`/`keys.bin` + `enc_tables.bin`/`toc_ivs.json` loaders, zero-key-leak Retail Diagnostic modal, streaming AES-256-CTR pass-through, preserved `COL_GROUP_TAG`/inline/array columns and Section B chunks, nested `.rpf` repack (`a.rpf::b.rpf`), and `virtual_word`/`physical_word` updates.
-- [x] **Textures (Core):** `.ztd` dictionary and `.ttpf` (`RDS5`/`ETPF`) viewing, RGBA channel toggles, PNG & DX10 `.dds` export, `bcpack-tables.bin` integration for Xbox BCPack decoding, pure-Rust PNG encoders for BC1/BC3/BC4/BC5/BC7 + uncompressed formats with box-filtered mipmaps, and sandbox replacement with opt-in auto-resize.
+- [x] **Textures (Complete Pipeline — `v0.7.0`):** `.ztd` dictionary and `.ttpf` (`RDS5`/`ETPF`) viewing, RGBA channel toggles, pan/zoom viewport (`0.25x..8x`, pixelated zoom `>=2x`), mipmap selector (`Mip 0..N`), PNG/DX10 `.dds` export, 1-click **Export All (PNG / DDS)**, `bcpack-tables.bin` integration for Xbox BCPack decoding (BCPack `.ttpf` strictly read + export only), DXGI preview decoders for BC1–BC7 (incl. BC2 & BC6H_TYPELESS), RGBA8/BGRA8/R8/A8/R8G8/R16/R10G10B10A2, and tone-mapped HDR (`R16G16B16A16_FLOAT`, `R16G16F`, `R32F`), pure-Rust encoders (BC1/BC2/BC3/BC4/BC5/BC7 + uncompressed), full `.ztd` virtual+physical rebuild (resolution change, add/remove) with safe retail in-place fallback, and loose non-BCPack `.ttpf` (`<= 256 MiB`) ModManager deploy, SHA-256 backups & 1-click rollback.
 - [x] **3D & Vehicle Studio (Read / Export):** `.zdr`, `.zdd`, and `.zft` fragment/skeleton/shader/LOD0–3 parsing, automatic companion `.ztd` + `.ttpf` PBR texture resolution, and raw/assembled glTF 2.0 (`.glb`) export. [VehicleStudioModal.tsx](../apps/desktop/ui/src/components/VehicleStudioModal.tsx) already includes bone overlay (`showBones`), live bone posing, studio lighting presets, PBR/normals/wireframe render modes, rim swap, paint recipes, liveries, and the **Materials** tab.
 - [x] **External Native Import, 3D Diff & Hybrid Deploy:** Pre-import Studio 3D preview for external `.zft`/`.zdr`/`.zdd`/`.ztd`/`.rpf`/`.zip` packs (with `RSC8` auto-unwrap), 1-click **Replace Mode**, non-destructive `[[addon]]` packages in `mod.toml`, lazy synchronized side-by-side 3D Diff (`ModelDiffViewer.tsx`), and 4 deploy modes (`rpf9_rebuild`, `vise_loose`, `openrage_loose`, `hybrid`) with SHA-256 backups and 1-click rollback.
 - [x] **Audio, Metadata, Harvester & Research Mode:** `AWC` PCM16/Opus preview, export & WAV replacement (plus XMA2 extract), `RBF0`/`0DRP` GXT/XML/JSON edit + structural auto-diff, `PSIN` read-only XML view, local PE64 + archive string harvester, and opt-in read-only Research Mode.
@@ -40,14 +40,14 @@ Finish navigation and visual browsing so exploring Xbox Series game files feels 
 
 ---
 
-## `v0.7.0` — Category 2: Complete Textures Pipeline (100%)
+## `v0.7.0` — Category 2: Complete Textures Pipeline (100% — Completed)
 
 Finish texture reading, inspection UX, DDS/PNG exporting, and safe editing across `.ztd` and loose `.ttpf`.
 
-- [ ] **Remaining DXGI RGBA preview decoders:** Implement RGBA preview decoding for `BC2`, tone-mapped `R16G16B16A16_FLOAT`, `R10G10B10A2`, `R16G16F`, `R32F`, `R8G8`, and `R16` in [codec.rs](../crates/vicevi-assets/src/texture/codec.rs).
-- [ ] **Texture Inspector UX:** Add pan/zoom, a mipmap level selector (`Mip 0..N`), and a 1-click **Export All (PNG / DDS)** button in [TextureInspector.tsx](../apps/desktop/ui/src/components/inspector/TextureInspector.tsx).
-- [ ] **Advanced `.ztd` editing with safe fallback:** Support resolution-changing replacement (for example `512` to `2048`) plus adding/removing textures via full virtual + physical rebuild in [ztd.rs](../crates/vicevi-assets/src/texture/ztd.rs), falling back safely to in-place mode whenever a retail `.ztd` contains unknown fields or `tile_mode != 5`.
-- [ ] **`.ttpf` scope & loose deployment:** Keep **BCPack-compressed `.ttpf` stores strictly read + export (PNG / DDS / Export All) only**; add full [ModManager](../crates/vicevi-mods/src/manager.rs) deployment, SHA-256 backups, and rollback for non-BCPack loose `.ttpf` stores `<= 256 MiB`.
+- [x] **Remaining DXGI RGBA preview decoders:** Implement RGBA preview decoding for `BC2`, tone-mapped `R16G16B16A16_FLOAT`, `R10G10B10A2`, `R16G16F`, `R32F`, `R8G8`, and `R16` in [codec.rs](../crates/vicevi-assets/src/texture/codec.rs).
+- [x] **Texture Inspector UX:** Add pan/zoom, a mipmap level selector (`Mip 0..N`), and a 1-click **Export All (PNG / DDS)** button in [TextureInspector.tsx](../apps/desktop/ui/src/components/inspector/TextureInspector.tsx).
+- [x] **Advanced `.ztd` editing with safe fallback:** Support resolution-changing replacement (for example `512` to `2048`) plus adding/removing textures via full virtual + physical rebuild in [ztd.rs](../crates/vicevi-assets/src/texture/ztd.rs), falling back safely to in-place mode whenever a retail `.ztd` contains unknown fields or `tile_mode != 5`.
+- [x] **`.ttpf` scope & loose deployment:** Keep **BCPack-compressed `.ttpf` stores strictly read + export (PNG / DDS / Export All) only**; add full [ModManager](../crates/vicevi-mods/src/manager.rs) deployment, SHA-256 backups, and rollback for non-BCPack loose `.ttpf` stores `<= 256 MiB`.
 
 ---
 

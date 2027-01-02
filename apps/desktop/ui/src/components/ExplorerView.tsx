@@ -50,6 +50,7 @@ import type {
   GameProfile,
   SearchResultPage,
   SortDir,
+  TextureMipPreview,
 } from "../types/vicevi";
 import {
   assetKindShort,
@@ -141,11 +142,20 @@ interface ExplorerViewProps {
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
   onExportTextureDds: (textureIndex: number) => Promise<void>;
+  onExportAllTextures?: (format: "png" | "dds") => Promise<void>;
+  onLoadTextureMip?: (textureIndex: number, mipLevel: number) => Promise<TextureMipPreview>;
   onReplaceTexture: (
     textureIndex: number,
     sourceFilePath: string,
     allowAutoResize: boolean
   ) => Promise<void>;
+  onAddZtdTexture?: (
+    name: string,
+    sourceFilePath: string,
+    targetDxgi?: number,
+    generateMips?: boolean
+  ) => Promise<void>;
+  onRemoveZtdTexture?: (textureIndex: number) => Promise<void>;
   onPageTextures: (newOffset: number) => void;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
@@ -319,7 +329,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onRenameLabel,
   onStageTextEdit,
   onExportTextureDds,
+  onExportAllTextures,
+  onLoadTextureMip,
   onReplaceTexture,
+  onAddZtdTexture,
+  onRemoveZtdTexture,
   onPageTextures,
   onReplaceAudioWav,
   onReplaceRawBin,
@@ -1870,7 +1884,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             onRenameLabel={onRenameLabel}
             onStageTextEdit={onStageTextEdit}
             onExportTextureDds={onExportTextureDds}
+            onExportAllTextures={onExportAllTextures}
+            onLoadTextureMip={onLoadTextureMip}
             onReplaceTexture={onReplaceTexture}
+            onAddZtdTexture={onAddZtdTexture}
+            onRemoveZtdTexture={onRemoveZtdTexture}
             onPageTextures={onPageTextures}
             onReplaceAudioWav={onReplaceAudioWav}
             onReplaceRawBin={onReplaceRawBin}

@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use vicevi_assets::texture::TtpfStore;
 use vicevi_crypto::{KeyProvider, TOC_KEY_DEFAULT};
 use vicevi_rpf9::{
     check_edits, name64, patch_in_place, rebuild_archive, verify_archive, Archive, ArchiveEdit,
@@ -712,6 +713,27 @@ impl ModManager {
                 }
                 continue;
             }
+            if is_loose_ttpf_target(&outer_rel) {
+                match resolve_loose_ttpf_edit(game_dir, &outer_rel, &node) {
+                    Ok(_) => archives_plan.push(DeployArchivePlan {
+                        archive: outer_rel,
+                        mode: "loose_ttpf".into(),
+                        patch_count: total_patches,
+                        refusals: Vec::new(),
+                    }),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        errors.push(format!("{outer_rel}: {msg}"));
+                        archives_plan.push(DeployArchivePlan {
+                            archive: outer_rel,
+                            mode: "refused".into(),
+                            patch_count: total_patches,
+                            refusals: vec![msg],
+                        });
+                    }
+                }
+                continue;
+            }
             let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
             if !src_path.exists() {
@@ -888,6 +910,57 @@ impl ModManager {
                             }
                             continue;
                         }
+                        if is_loose_ttpf_target(&outer_rel) {
+                            let (safe_rel, new_bytes) =
+                                resolve_loose_ttpf_edit(game_dir, &outer_rel, &node)?;
+                            let src_path = game_dir.join(&safe_rel);
+                            let dst_path = target_dir.join(&safe_rel);
+                            if let Some(parent) = dst_path.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            if same_dir {
+                                fs::create_dir_all(&backup_root)?;
+                                let bkp_file = backup_root
+                                    .join(format!("ttpf_{}", outer_rel.replace(['/', '\\'], "_")));
+                                let orig_hash = sha256_file(&src_path)?;
+                                fs::copy(&src_path, &bkp_file)?;
+                                let bkp_hash = sha256_file(&bkp_file)?;
+                                if orig_hash != bkp_hash {
+                                    return Err(ModError::SafetyRefusal(
+                                        "backup SHA-256 verification failed".into(),
+                                    ));
+                                }
+                                backups.push((src_path.clone(), bkp_file, orig_hash));
+                                let stage_dst = dst_path.with_file_name(format!(
+                                    ".{}.vicevi-stage",
+                                    dst_path.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                                fs::write(&stage_dst, &new_bytes)?;
+                                if let Err(e) = fs::rename(&stage_dst, &dst_path) {
+                                    let _ = fs::remove_file(&stage_dst);
+                                    return Err(e.into());
+                                }
+                            } else {
+                                fs::write(&dst_path, &new_bytes)?;
+                            }
+                            written_files.push(dst_path.clone());
+                            let verified = TtpfStore::open(&dst_path).map_err(|e| {
+                                ModError::SafetyRefusal(format!(
+                                    "post-deploy .ttpf verification failed for {outer_rel}: {e}"
+                                ))
+                            })?;
+                            if verified.has_bcpack_chunks() {
+                                return Err(ModError::SafetyRefusal(format!(
+                                    "post-deploy .ttpf verification failed for {outer_rel}: unexpected BCPack chunks"
+                                )));
+                            }
+                            verified.textures().map_err(|e| {
+                                ModError::SafetyRefusal(format!(
+                                    "post-deploy .ttpf texture table invalid for {outer_rel}: {e}"
+                                ))
+                            })?;
+                            continue;
+                        }
                         let safe_rel = safe_relative_path(&outer_rel)?;
                         let src_path = game_dir.join(&safe_rel);
                         let dst_path = target_dir.join(&safe_rel);
@@ -991,6 +1064,21 @@ impl ModManager {
                                 fs::write(&dst_path, &new_bytes)?;
                                 written_files.push(dst_path);
                             }
+                            continue;
+                        }
+                        if is_loose_ttpf_target(&outer_rel) {
+                            let (safe_rel, new_bytes) =
+                                resolve_loose_ttpf_edit(game_dir, &outer_rel, &node)?;
+                            let dst_path = target_dir
+                                .join("mods")
+                                .join("stream")
+                                .join("loose")
+                                .join(&safe_rel);
+                            if let Some(parent) = dst_path.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::write(&dst_path, &new_bytes)?;
+                            written_files.push(dst_path);
                             continue;
                         }
                         let safe_rel = safe_relative_path(&outer_rel)?;
@@ -1827,6 +1915,18 @@ fn write_openrage_mod_dir(
                 }
                 continue;
             }
+            if is_loose_ttpf_target(&outer_rel) {
+                let (safe_rel, new_bytes) = resolve_loose_ttpf_edit(game_dir, &outer_rel, &node)?;
+                let rel_out = PathBuf::from("loose").join(&safe_rel);
+                let dst_path = mod_root.join(&rel_out);
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dst_path, &new_bytes)?;
+                deployed_files.push(rel_out.to_string_lossy().replace('\\', "/"));
+                written_files.push(dst_path);
+                continue;
+            }
             let safe_rel = safe_relative_path(&outer_rel)?;
             let src_path = game_dir.join(&safe_rel);
             let archive = Archive::open_file(&src_path, keys)?;
@@ -1986,6 +2086,90 @@ fn resolve_loose_file_edits(
             (p, k, b)
         })
         .collect())
+}
+
+fn is_loose_ttpf_target(outer_rel: &str) -> bool {
+    outer_rel.to_ascii_lowercase().ends_with(".ttpf")
+}
+
+fn resolve_loose_ttpf_edit(
+    game_dir: &Path,
+    outer_rel: &str,
+    node: &ArchiveNode,
+) -> ModResult<(PathBuf, Vec<u8>)> {
+    if !node.children.is_empty() {
+        return Err(ModError::Precondition(
+            "loose .ttpf target cannot contain nested archive segments".into(),
+        ));
+    }
+    let safe_rel = safe_relative_path(outer_rel)?;
+    let src_path = game_dir.join(&safe_rel);
+    if !src_path.is_file() {
+        return Err(ModError::Precondition(format!(
+            "target loose .ttpf store not found: {outer_rel}"
+        )));
+    }
+    if let (Ok(root_c), Ok(src_c)) = (game_dir.canonicalize(), src_path.canonicalize()) {
+        if !src_c.starts_with(&root_c) {
+            return Err(ModError::SafetyRefusal(format!(
+                "loose .ttpf store '{outer_rel}' escapes game directory"
+            )));
+        }
+    }
+    let file_len = fs::metadata(&src_path)?.len();
+    if file_len > TtpfStore::MAX_EDITABLE_TTPF_BYTES {
+        return Err(ModError::SafetyRefusal(format!(
+            "Refusing loose .ttpf deploy for '{outer_rel}': store size ({:.1} MiB) exceeds the 256 MiB safety cap.",
+            file_len as f64 / (1024.0 * 1024.0)
+        )));
+    }
+    let orig_store = TtpfStore::open(&src_path)
+        .map_err(|e| ModError::Precondition(format!("invalid loose .ttpf '{outer_rel}': {e}")))?;
+    if orig_store.has_bcpack_chunks() {
+        return Err(ModError::SafetyRefusal(format!(
+            "Refusing loose .ttpf deploy for '{outer_rel}': store contains Xbox BCPack-compressed chunks (strictly read + export only)"
+        )));
+    }
+    drop(orig_store);
+
+    let orig_bytes = fs::read(&src_path)?;
+    let mut rebuilt: Option<Vec<u8>> = None;
+    for (mod_name, pkg_dir, patch) in &node.patches {
+        if patch.file.is_none() {
+            return Err(ModError::Precondition(format!(
+                "mod '{mod_name}': loose .ttpf patch for '{outer_rel}' must supply a replacement .ttpf file"
+            )));
+        }
+        let next = apply_patch(&orig_bytes, patch, Some(pkg_dir))?;
+        rebuilt = Some(next);
+    }
+    let new_bytes = rebuilt.ok_or_else(|| {
+        ModError::Precondition(format!(
+            "no patch payload found for loose .ttpf '{outer_rel}'"
+        ))
+    })?;
+    if new_bytes.len() as u64 > TtpfStore::MAX_EDITABLE_TTPF_BYTES {
+        return Err(ModError::SafetyRefusal(format!(
+            "Refusing loose .ttpf deploy for '{outer_rel}': replacement store exceeds the 256 MiB safety cap"
+        )));
+    }
+    let check = TtpfStore::from_bytes(new_bytes.clone()).map_err(|e| {
+        ModError::Precondition(format!(
+            "replacement loose .ttpf payload invalid for '{outer_rel}': {e}"
+        ))
+    })?;
+    if check.has_bcpack_chunks() {
+        return Err(ModError::SafetyRefusal(format!(
+            "Refusing loose .ttpf deploy for '{outer_rel}': replacement contains BCPack-compressed chunks (read + export only)"
+        )));
+    }
+    check.textures().map_err(|e| {
+        ModError::Precondition(format!(
+            "replacement loose .ttpf texture table invalid for '{outer_rel}': {e}"
+        ))
+    })?;
+
+    Ok((safe_rel, new_bytes))
 }
 
 fn rollback_files(
@@ -3050,5 +3234,183 @@ mod security_tests {
         );
         assert!(mgr.rollback(&r_hyb.id).unwrap());
         assert_eq!(fs::read_to_string(&xml_path).unwrap(), orig_xml);
+    }
+
+    #[test]
+    fn loose_ttpf_deploy_rollback_bcpack_and_size_cap_guards() {
+        use vicevi_assets::texture::codec::{gfx10_mip_chain, retile_level};
+
+        let make_ttpf = |rgba: &[u8]| -> Vec<u8> {
+            let (w, h, dxgi) = (8u32, 8u32, 28u32);
+            let (places, total) = gfx10_mip_chain(dxgi, w, h, 1, false, 0).unwrap();
+            let mut tiled = vec![0u8; total as usize];
+            retile_level(rgba, &mut tiled, &places[0], dxgi, false).unwrap();
+            TtpfStore::build_stored_store(&[(0x1234_5678, w, h, 1, dxgi, tiled)]).unwrap()
+        };
+
+        let game = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let pkg_dir = tempfile::tempdir().unwrap();
+        let ttpf_rel = "textures/car_pack.ttpf";
+        let ttpf_path = game.path().join(ttpf_rel);
+        fs::create_dir_all(ttpf_path.parent().unwrap()).unwrap();
+
+        let red: Vec<u8> = (0..(8 * 8)).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        let green: Vec<u8> = (0..(8 * 8)).flat_map(|_| [0u8, 255, 0, 255]).collect();
+        let orig_ttpf = make_ttpf(&red);
+        let mod_ttpf = make_ttpf(&green);
+        fs::write(&ttpf_path, &orig_ttpf).unwrap();
+
+        let pkg = pkg_dir.path().join("ttpf_mod");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("replacement.ttpf"), &mod_ttpf).unwrap();
+        let manifest = ModManifest {
+            meta: ModMeta {
+                name: "TtpfMod".into(),
+                version: "1.0.0".into(),
+                description: "loose ttpf test".into(),
+                author: String::new(),
+                target_archive: ttpf_rel.into(),
+                mode: Some("replace".into()),
+            },
+            patch: vec![ModPatch {
+                path: format!("0x{:016x}", name64(ttpf_rel)),
+                display_path: Some(ttpf_rel.into()),
+                archive: Some(ttpf_rel.into()),
+                type_id: Some(0xFF),
+                virtual_size: None,
+                base_sha256: Some(sha256_hex(&orig_ttpf)),
+                file: Some("replacement.ttpf".into()),
+                op: Vec::new(),
+            }],
+            addon: Vec::new(),
+        };
+        manifest.save(&pkg.join("mod.toml")).unwrap();
+
+        let mut mgr = ModManager::open(profile.path()).unwrap();
+        mgr.install_folder(&pkg).unwrap();
+
+        // Preflight reports loose_ttpf.
+        let pf = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::Hybrid)
+            .unwrap();
+        assert!(pf.ok, "loose_ttpf preflight failed: {:?}", pf.errors);
+        assert_eq!(pf.archives[0].mode, "loose_ttpf");
+
+        // Same-dir deploy refused without confirmation.
+        let refused = mgr.deploy_with_options(
+            game.path(),
+            game.path(),
+            &NoKeyProvider,
+            &DeployOptions {
+                confirm_original_mutation: false,
+                deploy_mode: DeployTargetMode::Rpf9Rebuild,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(refused, Err(ModError::SafetyRefusal(_))));
+
+        // Mirror Rpf9Rebuild deploy.
+        let r_mirror = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: false,
+                    deploy_mode: DeployTargetMode::Rpf9Rebuild,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fs::read(out_dir.path().join(ttpf_rel)).unwrap(), mod_ttpf);
+        assert!(mgr.rollback(&r_mirror.id).unwrap());
+
+        // ViseLoose deploy.
+        let r_vise = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: false,
+                    deploy_mode: DeployTargetMode::ViseLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let vise_out = out_dir.path().join("mods/stream/loose").join(ttpf_rel);
+        assert_eq!(fs::read(&vise_out).unwrap(), mod_ttpf);
+        assert!(mgr.rollback(&r_vise.id).unwrap());
+        assert!(!vise_out.exists());
+
+        // OpenRageLoose deploy.
+        let r_or = mgr
+            .deploy_with_options(
+                game.path(),
+                out_dir.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: false,
+                    deploy_mode: DeployTargetMode::OpenRageLoose,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let or_out = out_dir.path().join("mods/ttpfmod/loose").join(ttpf_rel);
+        assert_eq!(fs::read(&or_out).unwrap(), mod_ttpf);
+        let mod_json = fs::read_to_string(out_dir.path().join("mods/ttpfmod/mod.json")).unwrap();
+        assert!(mod_json.contains("loose/textures/car_pack.ttpf"));
+        assert!(mgr.rollback(&r_or.id).unwrap());
+
+        // Hybrid same_dir deploy creates SHA-256 backup and rolls back cleanly.
+        let r_hyb = mgr
+            .deploy_with_options(
+                game.path(),
+                game.path(),
+                &NoKeyProvider,
+                &DeployOptions {
+                    confirm_original_mutation: true,
+                    deploy_mode: DeployTargetMode::Hybrid,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fs::read(&ttpf_path).unwrap(), mod_ttpf);
+        assert!(mgr.rollback(&r_hyb.id).unwrap());
+        assert_eq!(fs::read(&ttpf_path).unwrap(), orig_ttpf);
+
+        // Patch source .ttpf chunk codec to BCPack (0x04) -> strictly refused.
+        let mut bcpack_ttpf = orig_ttpf.clone();
+        let a = u32::from_le_bytes(bcpack_ttpf[0x18..0x1C].try_into().unwrap());
+        bcpack_ttpf[0x18..0x1C].copy_from_slice(&((a & 0xC0FF_FFFF) | (0x04 << 24)).to_le_bytes());
+        fs::write(&ttpf_path, &bcpack_ttpf).unwrap();
+        let pf_bc = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::Hybrid)
+            .unwrap();
+        assert!(!pf_bc.ok);
+        assert_eq!(pf_bc.archives[0].mode, "refused");
+        let deploy_bc = mgr.deploy_with_options(
+            game.path(),
+            out_dir.path(),
+            &NoKeyProvider,
+            &DeployOptions {
+                confirm_original_mutation: false,
+                deploy_mode: DeployTargetMode::ViseLoose,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(deploy_bc, Err(ModError::SafetyRefusal(_))));
+
+        // Sparse file > 256 MiB -> strictly refused.
+        let big = File::create(&ttpf_path).unwrap();
+        big.set_len(TtpfStore::MAX_EDITABLE_TTPF_BYTES + 1).unwrap();
+        drop(big);
+        let pf_big = mgr
+            .check_deploy_with_options(game.path(), &NoKeyProvider, 8, DeployTargetMode::Hybrid)
+            .unwrap();
+        assert!(!pf_big.ok);
+        assert_eq!(pf_big.archives[0].mode, "refused");
     }
 }

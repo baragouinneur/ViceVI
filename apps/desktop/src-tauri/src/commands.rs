@@ -17,7 +17,7 @@ use vicevi_assets::texture::codec::{
     decode_png_rgba, dxgi_format_name, encode_png_rgba, resize_rgba_bilinear,
 };
 use vicevi_assets::texture::ttpf::{BcPackTables, TtpfStore, TtpfTextureReplacement};
-use vicevi_assets::texture::ztd::ZtdDictionary;
+use vicevi_assets::texture::ztd::{ZtdDictionary, ZtdTextureReplacement};
 use vicevi_assets::{
     base64_encode, classify_asset, AssetKind, AssetPreview, PreviewPayload, SpecCoverage,
     TexturePreviewItem,
@@ -1680,65 +1680,289 @@ pub fn stage_texture_replace(
     let orig = archive
         .read_entry(entry, keys.as_ref())
         .map_err(|e| e.to_string())?;
-    let mut working = load_staged_payload(&pdir, &archive_rel_path, h64, entry.location.type_id)
-        .unwrap_or_else(|| orig.clone());
-
-    let v_sz = entry
+    let (working, staged_v_sz) =
+        load_staged_payload_with_meta(&pdir, &archive_rel_path, h64, entry.location.type_id)
+            .unwrap_or_else(|| (orig.clone(), None));
+    let orig_v_sz = entry
         .location
         .virtual_word
         .map(|w| (w & 0x7FFF_FFF0) as usize)
         .unwrap_or(0);
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or(orig_v_sz);
     let dict = ZtdDictionary::parse(&working, v_sz).map_err(|e| e.to_string())?;
     let tex = dict
         .textures
         .get(texture_index)
         .ok_or_else(|| "texture index out of range".to_string())?;
 
-    if is_dds {
-        dict.replace_from_dds(&mut working, texture_index, &src_bytes)
-            .map_err(|e| e.to_string())?;
+    let res = if is_dds {
+        dict.rebuild_replace_texture(
+            &working,
+            texture_index,
+            ZtdTextureReplacement::Dds(&src_bytes),
+        )
+        .map_err(|e| e.to_string())?
     } else {
         let (mut rgba, mut w, mut h) = decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
-        if w != tex.width as u32 || h != tex.height as u32 {
-            if allow_auto_resize {
-                warning = Some(format!(
-                    "PNG auto-resized from {w}x{h} to {}x{} (bilinear resampling may soften fine details).",
-                    tex.width, tex.height
-                ));
-                rgba = resize_rgba_bilinear(&rgba, w, h, tex.width as u32, tex.height as u32);
-                w = tex.width as u32;
-                h = tex.height as u32;
-            } else {
-                return Err(format!(
-                    "PNG dimensions ({w}x{h}) do not match target texture ({}x{}, DXGI {} / {}). Resize your PNG or enable Auto-resize.",
-                    tex.width,
-                    tex.height,
-                    tex.dxgi,
-                    dxgi_format_name(tex.dxgi as u32)
-                ));
-            }
+        let dims_differ = w != tex.width as u32 || h != tex.height as u32;
+        if dims_differ && allow_auto_resize {
+            warning = Some(format!(
+                "PNG auto-resized from {w}x{h} to {}x{} (bilinear resampling may soften fine details).",
+                tex.width, tex.height
+            ));
+            rgba = resize_rgba_bilinear(&rgba, w, h, tex.width as u32, tex.height as u32);
+            w = tex.width as u32;
+            h = tex.height as u32;
         }
-        dict.replace_from_rgba(&mut working, texture_index, &rgba, w, h)
+        let gen_mips = dims_differ && !allow_auto_resize && tex.levels > 1;
+        let out = dict
+            .rebuild_replace_texture(
+                &working,
+                texture_index,
+                ZtdTextureReplacement::Rgba {
+                    rgba: &rgba,
+                    w,
+                    h,
+                    target_dxgi: None,
+                    generate_mips: gen_mips,
+                },
+            )
             .map_err(|e| e.to_string())?;
+        if dims_differ && !allow_auto_resize && !out.used_in_place_fallback {
+            warning = Some(format!(
+                "Full .ztd rebuild: resized texture from {}x{} to {w}x{h}.",
+                tex.width, tex.height
+            ));
+        }
+        out
+    };
+    if res.used_in_place_fallback && warning.is_none() {
+        warning = res
+            .fallback_reason
+            .map(|r| format!("Safe in-place fallback used ({r})."));
     }
+
+    let staged_v_opt = if res.data.len() != orig.len() || res.virtual_size as usize != orig_v_sz {
+        Some(res.virtual_size)
+    } else {
+        None
+    };
 
     let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
     let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
     let change = ws
-        .stage_replacement(
+        .stage_replacement_with_virtual_size(
             &archive_rel_path,
             &entry_path,
             h64,
             entry.location.type_id,
             "texture",
             &orig,
-            &working,
+            &res.data,
+            staged_v_opt,
         )
         .map_err(|e| e.to_string())?;
     Ok(StageReplaceResult {
         change,
         auto_enabled_edit_mode: auto_enabled,
         warning,
+    })
+}
+
+fn classify_texture_source(src_bytes: &[u8], src_path: &std::path::Path) -> Result<bool, String> {
+    let is_dds = src_bytes.starts_with(b"DDS ")
+        || src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dds"));
+    let is_png = src_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_dds && !is_png {
+        return Err("Unsupported texture file. Please choose a .dds (DX10) or .png image.".into());
+    }
+    Ok(is_dds)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_ztd_add_texture(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    texture_name: String,
+    source_file_path: String,
+    target_dxgi: Option<u8>,
+    generate_mips: Option<bool>,
+) -> Result<StageReplaceResult, String> {
+    if archive_rel_path.to_ascii_lowercase().ends_with(".ttpf") {
+        return Err("Adding textures is supported for .ztd dictionaries only.".into());
+    }
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let src_path = PathBuf::from(source_file_path.trim());
+    let src_bytes = read_bounded_file(&src_path, MAX_TEXTURE_REPLACE_BYTES)?;
+    let is_dds = classify_texture_source(&src_bytes, &src_path)?;
+
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
+    let (working, staged_v_sz) =
+        load_staged_payload_with_meta(&pdir, &archive_rel_path, h64, entry.location.type_id)
+            .unwrap_or_else(|| (orig.clone(), None));
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
+    let dict = ZtdDictionary::parse(&working, v_sz).map_err(|e| e.to_string())?;
+    let res = if is_dds {
+        dict.rebuild_add_texture(
+            &working,
+            &texture_name,
+            ZtdTextureReplacement::Dds(&src_bytes),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        let (rgba, w, h) = decode_png_rgba(&src_bytes).map_err(|e| e.to_string())?;
+        dict.rebuild_add_texture(
+            &working,
+            &texture_name,
+            ZtdTextureReplacement::Rgba {
+                rgba: &rgba,
+                w,
+                h,
+                target_dxgi,
+                generate_mips: generate_mips.unwrap_or(false),
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+    let change = ws
+        .stage_replacement_with_virtual_size(
+            &archive_rel_path,
+            &entry_path,
+            h64,
+            entry.location.type_id,
+            "texture",
+            &orig,
+            &res.data,
+            Some(res.virtual_size),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(StageReplaceResult {
+        change,
+        auto_enabled_edit_mode: auto_enabled,
+        warning: Some(format!(
+            "Added texture '{}' via full .ztd rebuild.",
+            texture_name.trim()
+        )),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_ztd_remove_texture(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_rel_path: String,
+    entry_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    texture_index: usize,
+) -> Result<StageReplaceResult, String> {
+    if archive_rel_path.to_ascii_lowercase().ends_with(".ttpf") {
+        return Err("Removing textures is supported for .ztd dictionaries only.".into());
+    }
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let archive = open_nested_chain(&prof.game_dir, &archive_rel_path, keys.as_ref())?;
+    let h64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == h64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(h64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_rel_path}"))?;
+    let orig = archive
+        .read_entry(entry, keys.as_ref())
+        .map_err(|e| e.to_string())?;
+    let (working, staged_v_sz) =
+        load_staged_payload_with_meta(&pdir, &archive_rel_path, h64, entry.location.type_id)
+            .unwrap_or_else(|| (orig.clone(), None));
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
+    let dict = ZtdDictionary::parse(&working, v_sz).map_err(|e| e.to_string())?;
+    let removed_name = dict
+        .textures
+        .get(texture_index)
+        .map(|t| t.name.clone())
+        .ok_or_else(|| "texture index out of range".to_string())?;
+    let res = dict
+        .rebuild_remove_texture(&working, texture_index)
+        .map_err(|e| e.to_string())?;
+
+    let mut ws = EditWorkspace::open(&pdir).map_err(|e| e.to_string())?;
+    let auto_enabled = ensure_edit_mode_enabled(&mut ws)?;
+    let change = ws
+        .stage_replacement_with_virtual_size(
+            &archive_rel_path,
+            &entry_path,
+            h64,
+            entry.location.type_id,
+            "texture",
+            &orig,
+            &res.data,
+            Some(res.virtual_size),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(StageReplaceResult {
+        change,
+        auto_enabled_edit_mode: auto_enabled,
+        warning: Some(format!(
+            "Removed texture '{removed_name}' via full .ztd rebuild."
+        )),
     })
 }
 
@@ -2412,20 +2636,30 @@ pub fn export_texture_dds(
         .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
         .or_else(|| archive.find_entry_by_name64(hash64))
         .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
-    let data = if let Some(staged) =
-        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-    {
-        staged
-    } else {
+    let (data, staged_v_sz) =
+        load_staged_payload_with_meta(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
+            .unwrap_or_else(|| {
+                (
+                    archive.read_entry(entry, keys.as_ref()).unwrap_or_default(),
+                    None,
+                )
+            });
+    let data = if data.is_empty() {
         archive
             .read_entry(entry, keys.as_ref())
             .map_err(|e| e.to_string())?
+    } else {
+        data
     };
-    let v_sz = entry
-        .location
-        .virtual_word
-        .map(|w| (w & 0x7FFF_FFF0) as usize)
-        .unwrap_or(0);
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
     let dict = ZtdDictionary::parse(&data, v_sz).map_err(|e| e.to_string())?;
     let tex = dict
         .textures
@@ -2440,6 +2674,446 @@ pub fn export_texture_dds(
         mime: "image/vnd-ms.dds".into(),
         data_base64: base64_encode(&dds),
     })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TextureMipPreview {
+    pub texture_index: usize,
+    pub mip_level: usize,
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExportAllTexturesResult {
+    pub exported: usize,
+    pub failed: usize,
+    pub bytes_written: u64,
+    pub dest_dir: String,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn preview_texture_mip(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    texture_index: usize,
+    mip_level: usize,
+    bypass_staged: bool,
+) -> Result<TextureMipPreview, String> {
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+
+    if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+        let store = if !bypass_staged {
+            if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_virtual_path) {
+                TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
+            } else {
+                let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+                let mut ttpf_path = prof.game_dir.clone();
+                for seg in segs {
+                    ttpf_path.push(seg);
+                }
+                let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                TtpfStore::open(&contained).map_err(|e| e.to_string())?
+            }
+        } else {
+            let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+            let mut ttpf_path = prof.game_dir.clone();
+            for seg in segs {
+                ttpf_path.push(seg);
+            }
+            let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+            TtpfStore::open(&contained).map_err(|e| e.to_string())?
+        };
+        let texs = store.textures().map_err(|e| e.to_string())?;
+        let tex = texs
+            .get(texture_index)
+            .ok_or_else(|| "texture index out of range".to_string())?;
+        if mip_level >= tex.mips.max(1) as usize {
+            return Err("mip level out of range".into());
+        }
+        let exp_w = (tex.width >> mip_level).max(1);
+        let exp_h = (tex.height >> mip_level).max(1);
+        let bcpack = state.bcpack_tables_for(&prof);
+        return match store.decode_texture_rgba_mip(
+            tex,
+            mip_level,
+            bcpack.as_ref().map(|(_, t)| t.as_ref()),
+        ) {
+            Ok((rgba, w, h)) => {
+                let png = encode_png_rgba(&rgba, w, h).map_err(|e| e.to_string())?;
+                Ok(TextureMipPreview {
+                    texture_index,
+                    mip_level,
+                    width: w,
+                    height: h,
+                    png_base64: Some(base64_encode(&png)),
+                    note: None,
+                })
+            }
+            Err(e) => Ok(TextureMipPreview {
+                texture_index,
+                mip_level,
+                width: exp_w,
+                height: exp_h,
+                png_base64: None,
+                note: Some(e.to_string()),
+            }),
+        };
+    }
+
+    let keys = state.keys_for(&prof);
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+    let (data, staged_v_sz) = if !bypass_staged {
+        if let Some((staged, sv)) = load_staged_payload_with_meta(
+            &pdir,
+            &archive_virtual_path,
+            hash64,
+            entry.location.type_id,
+        ) {
+            (staged, sv)
+        } else {
+            (
+                archive
+                    .read_entry(entry, keys.as_ref())
+                    .map_err(|e| e.to_string())?,
+                None,
+            )
+        }
+    } else {
+        (
+            archive
+                .read_entry(entry, keys.as_ref())
+                .map_err(|e| e.to_string())?,
+            None,
+        )
+    };
+    let v_sz = staged_v_sz
+        .map(|v| (v & 0x7FFF_FFF0) as usize)
+        .unwrap_or_else(|| {
+            entry
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0)
+        });
+    let dict = ZtdDictionary::parse(&data, v_sz).map_err(|e| e.to_string())?;
+    let tex = dict
+        .textures
+        .get(texture_index)
+        .ok_or_else(|| "texture index out of range".to_string())?;
+    if mip_level >= tex.levels.max(1) as usize {
+        return Err("mip level out of range".into());
+    }
+    let exp_w = ((tex.width as u32) >> mip_level).max(1);
+    let exp_h = ((tex.height as u32) >> mip_level).max(1);
+    match dict.decode_rgba_mip(&data, texture_index, mip_level) {
+        Ok((rgba, w, h)) => {
+            let png = encode_png_rgba(&rgba, w, h).map_err(|e| e.to_string())?;
+            Ok(TextureMipPreview {
+                texture_index,
+                mip_level,
+                width: w,
+                height: h,
+                png_base64: Some(base64_encode(&png)),
+                note: None,
+            })
+        }
+        Err(e) => Ok(TextureMipPreview {
+            texture_index,
+            mip_level,
+            width: exp_w,
+            height: exp_h,
+            png_base64: None,
+            note: Some(e.to_string()),
+        }),
+    }
+}
+
+fn sanitize_texture_filename(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '_', ' ']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+fn unique_export_path(
+    dest_dir: &std::path::Path,
+    base: &str,
+    ext: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> Result<PathBuf, String> {
+    let dest_canon = dest_dir.canonicalize().map_err(|e| {
+        format!(
+            "failed to resolve export directory '{}': {e}",
+            dest_dir.display()
+        )
+    })?;
+    let mut candidate = format!("{base}.{ext}");
+    let mut suffix = 1usize;
+    while !used.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("{base}_{suffix}.{ext}");
+        suffix += 1;
+    }
+    let rel = std::path::Path::new(&candidate);
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err(format!("invalid export filename '{candidate}'")),
+    }
+    let joined = dest_canon.join(rel);
+    if joined.parent() != Some(dest_canon.as_path()) {
+        return Err(format!(
+            "export path escapes destination directory: '{candidate}'"
+        ));
+    }
+    Ok(joined)
+}
+
+fn push_capped_error(errors: &mut Vec<String>, msg: String) {
+    if errors.len() < 50 {
+        errors.push(msg);
+    }
+}
+
+fn export_all_ztd_textures_to_dir(
+    dict: &ZtdDictionary,
+    data: &[u8],
+    dest_dir: &std::path::Path,
+    ext: &str,
+) -> Result<ExportAllTexturesResult, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let mut used = std::collections::HashSet::new();
+    let mut exported = 0usize;
+    let mut failed = 0usize;
+    let mut bytes_written = 0u64;
+    let mut errors = Vec::new();
+
+    for (i, tex) in dict.textures.iter().enumerate() {
+        let base = sanitize_texture_filename(&tex.name, &format!("tex_{i}"));
+        let target = match unique_export_path(dest_dir, &base, ext, &mut used) {
+            Ok(p) => p,
+            Err(e) => {
+                failed += 1;
+                push_capped_error(&mut errors, format!("{base}: {e}"));
+                continue;
+            }
+        };
+        let encoded = if ext == "dds" {
+            dict.export_dds(data, i).map_err(|e| e.to_string())
+        } else {
+            dict.decode_rgba(data, i)
+                .and_then(|rgba| encode_png_rgba(&rgba, tex.width as u32, tex.height as u32))
+                .map_err(|e| e.to_string())
+        };
+        match encoded {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(&target, &bytes) {
+                    failed += 1;
+                    push_capped_error(&mut errors, format!("{base}: {e}"));
+                } else {
+                    exported += 1;
+                    bytes_written += bytes.len() as u64;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                push_capped_error(&mut errors, format!("{base}: {e}"));
+            }
+        }
+    }
+
+    Ok(ExportAllTexturesResult {
+        exported,
+        failed,
+        bytes_written,
+        dest_dir: dest_dir.to_string_lossy().to_string(),
+        errors,
+    })
+}
+
+fn export_all_ttpf_textures_to_dir(
+    store: &TtpfStore,
+    bcpack: Option<&BcPackTables>,
+    dest_dir: &std::path::Path,
+    ext: &str,
+) -> Result<ExportAllTexturesResult, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let texs = store.textures().map_err(|e| e.to_string())?;
+    let mut used = std::collections::HashSet::new();
+    let mut exported = 0usize;
+    let mut failed = 0usize;
+    let mut bytes_written = 0u64;
+    let mut errors = Vec::new();
+
+    for (i, tex) in texs.iter().enumerate() {
+        let base = sanitize_texture_filename(&format!("0x{:016x}", tex.hash), &format!("tex_{i}"));
+        let target = match unique_export_path(dest_dir, &base, ext, &mut used) {
+            Ok(p) => p,
+            Err(e) => {
+                failed += 1;
+                push_capped_error(&mut errors, format!("{base}: {e}"));
+                continue;
+            }
+        };
+        let encoded = if ext == "dds" {
+            store
+                .export_texture_dds(tex, bcpack)
+                .map_err(|e| e.to_string())
+        } else {
+            store
+                .decode_texture_rgba(tex, bcpack)
+                .and_then(|rgba| encode_png_rgba(&rgba, tex.width, tex.height))
+                .map_err(|e| e.to_string())
+        };
+        match encoded {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(&target, &bytes) {
+                    failed += 1;
+                    push_capped_error(&mut errors, format!("{base}: {e}"));
+                } else {
+                    exported += 1;
+                    bytes_written += bytes.len() as u64;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                push_capped_error(&mut errors, format!("{base}: {e}"));
+            }
+        }
+    }
+
+    Ok(ExportAllTexturesResult {
+        exported,
+        failed,
+        bytes_written,
+        dest_dir: dest_dir.to_string_lossy().to_string(),
+        errors,
+    })
+}
+
+#[tauri::command]
+pub async fn export_all_textures(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    format: String,
+    dest_dir: String,
+) -> Result<ExportAllTexturesResult, String> {
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "dds" => "dds",
+        other => {
+            return Err(format!(
+                "Unsupported export format '{other}' (use 'png' or 'dds')."
+            ))
+        }
+    };
+    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let bcpack = state.bcpack_tables_for(&prof);
+    let dest = PathBuf::from(dest_dir.trim());
+
+    tokio::task::spawn_blocking(move || {
+        if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+            let store = if let Some(staged) = load_staged_ttpf_payload(&pdir, &archive_virtual_path)
+            {
+                TtpfStore::from_bytes(staged).map_err(|e| e.to_string())?
+            } else {
+                let segs = safe_virtual_rel_path(&archive_virtual_path)?;
+                let mut ttpf_path = prof.game_dir.clone();
+                for seg in segs {
+                    ttpf_path.push(seg);
+                }
+                let contained = ensure_within_dir(&prof.game_dir, &ttpf_path)?;
+                TtpfStore::open(&contained).map_err(|e| e.to_string())?
+            };
+            return export_all_ttpf_textures_to_dir(
+                &store,
+                bcpack.as_ref().map(|(_, t)| t.as_ref()),
+                &dest,
+                ext,
+            );
+        }
+
+        let hash64 = u64::from_str_radix(
+            entry_name64_hex
+                .trim_start_matches("0x")
+                .trim_start_matches("0X"),
+            16,
+        )
+        .map_err(|e| format!("invalid hash64: {e}"))?;
+        let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+            .or_else(|| archive.find_entry_by_name64(hash64))
+            .ok_or_else(|| {
+                format!("entry {entry_name64_hex} not found in {archive_virtual_path}")
+            })?;
+        let (data, staged_v_sz) = if let Some((staged, sv)) = load_staged_payload_with_meta(
+            &pdir,
+            &archive_virtual_path,
+            hash64,
+            entry.location.type_id,
+        ) {
+            (staged, sv)
+        } else {
+            (
+                archive
+                    .read_entry(entry, keys.as_ref())
+                    .map_err(|e| e.to_string())?,
+                None,
+            )
+        };
+        let v_sz = staged_v_sz
+            .map(|v| (v & 0x7FFF_FFF0) as usize)
+            .unwrap_or_else(|| {
+                entry
+                    .location
+                    .virtual_word
+                    .map(|w| (w & 0x7FFF_FFF0) as usize)
+                    .unwrap_or(0)
+            });
+        let dict = ZtdDictionary::parse(&data, v_sz).map_err(|e| e.to_string())?;
+        export_all_ztd_textures_to_dir(&dict, &data, &dest, ext)
+    })
+    .await
+    .map_err(|e| format!("export worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -5075,9 +5749,9 @@ pub async fn get_entry_thumbnail(
             16,
         )
         .map_err(|e| format!("invalid hash64: {e}"))?;
-        let staged_opt = load_staged_payload(&pdir, &archive_virtual_path, h64, type_id);
-        let version_tag = if let Some(ref sb) = staged_opt {
-            format!("staged:{}", sha256_hex(sb))
+        let staged_opt = load_staged_payload_with_meta(&pdir, &archive_virtual_path, h64, type_id);
+        let version_tag = if let Some((ref sb, sv)) = staged_opt {
+            format!("staged:{}:{}", sha256_hex(sb), sv.unwrap_or(0))
         } else {
             let outer = resolve_outer_archive_rel_path(&archive_virtual_path);
             let outer_path = prof.game_dir.join(outer);
@@ -5100,18 +5774,25 @@ pub async fn get_entry_thumbnail(
             .find(|e| e.name64 == h64 && e.location.type_id == type_id)
             .or_else(|| archive.find_entry_by_name64(h64))
             .ok_or_else(|| format!("entry {entry_name64_hex} not found"))?;
-        let data = if let Some(sb) = staged_opt {
-            sb
+        let (data, staged_v_sz) = if let Some((sb, sv)) = staged_opt {
+            (sb, sv)
         } else {
-            archive
-                .read_entry(entry, keys.as_ref())
-                .map_err(|e| e.to_string())?
+            (
+                archive
+                    .read_entry(entry, keys.as_ref())
+                    .map_err(|e| e.to_string())?,
+                None,
+            )
         };
-        let v_sz = entry
-            .location
-            .virtual_word
-            .map(|w| (w & 0x7FFF_FFF0) as usize)
-            .unwrap_or(0);
+        let v_sz = staged_v_sz
+            .map(|v| (v & 0x7FFF_FFF0) as usize)
+            .unwrap_or_else(|| {
+                entry
+                    .location
+                    .virtual_word
+                    .map(|w| (w & 0x7FFF_FFF0) as usize)
+                    .unwrap_or(0)
+            });
         let dict = match ZtdDictionary::parse(&data, v_sz) {
             Ok(d) => d,
             Err(_) => return Ok(skipped("invalid_ztd")),
@@ -6498,5 +7179,120 @@ mod vehicle_studio_tests {
         assert!(!cache.join("a.meta").exists());
         assert!(cache.join("b.png").exists());
         assert!(cache.join("c.png").exists());
+    }
+
+    #[test]
+    fn texture_export_all_sanitizes_dedups_and_exports_png_dds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let red: Vec<u8> = (0..(8 * 8)).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        let blue: Vec<u8> = (0..(8 * 8)).flat_map(|_| [0u8, 0, 255, 255]).collect();
+        let (virt, phys) = ZtdDictionary::build_multi_synthetic(&[
+            ("bad/name:1", 8, 8, 28, &red),
+            ("bad_name_1", 8, 8, 28, &blue),
+        ])
+        .unwrap();
+        let mut data = Vec::with_capacity(virt.len() + phys.len());
+        data.extend_from_slice(&virt);
+        data.extend_from_slice(&phys);
+        let dict = ZtdDictionary::parse(&data, virt.len()).unwrap();
+
+        let png_dir = tmp.path().join("ztd_png");
+        let res_png = export_all_ztd_textures_to_dir(&dict, &data, &png_dir, "png").unwrap();
+        assert_eq!(res_png.exported, 2);
+        assert_eq!(res_png.failed, 0);
+        assert!(png_dir.join("bad_name_1.png").exists());
+        assert!(png_dir.join("bad_name_1_1.png").exists());
+
+        let dds_dir = tmp.path().join("ztd_dds");
+        let res_dds = export_all_ztd_textures_to_dir(&dict, &data, &dds_dir, "dds").unwrap();
+        assert_eq!(res_dds.exported, 2);
+        assert_eq!(res_dds.failed, 0);
+        let dds_bytes = std::fs::read(dds_dir.join("bad_name_1.dds")).unwrap();
+        assert_eq!(&dds_bytes[0..4], b"DDS ");
+
+        // Also test .ttpf export all (PNG + DDS).
+        let (places, total) =
+            vicevi_assets::texture::codec::gfx10_mip_chain(28, 8, 8, 1, false, 0).unwrap();
+        let mut tiled = vec![0u8; total as usize];
+        vicevi_assets::texture::codec::retile_level(&red, &mut tiled, &places[0], 28, false)
+            .unwrap();
+        let ttpf_bytes =
+            TtpfStore::build_stored_store(&[(0xAABB_CCDD, 8, 8, 1, 28, tiled)]).unwrap();
+        let store = TtpfStore::from_bytes(ttpf_bytes).unwrap();
+        let ttpf_dir = tmp.path().join("ttpf_out");
+        let res_ttpf = export_all_ttpf_textures_to_dir(&store, None, &ttpf_dir, "png").unwrap();
+        assert_eq!(res_ttpf.exported, 1);
+        assert_eq!(res_ttpf.failed, 0);
+        assert!(ttpf_dir.join("0x00000000aabbccdd.png").exists());
+    }
+
+    #[test]
+    fn ztd_staged_virtual_size_roundtrip_resize_add_remove_and_mips() {
+        let pdir = tempfile::tempdir().unwrap();
+        let red: Vec<u8> = (0..(8 * 8)).flat_map(|_| [220u8, 10, 10, 255]).collect();
+        let green16: Vec<u8> = (0..(16 * 16)).flat_map(|_| [10u8, 220, 10, 255]).collect();
+        let (virt, phys) = ZtdDictionary::build_synthetic("base", 8, 8, 28, &red).unwrap();
+        let mut orig = Vec::with_capacity(virt.len() + phys.len());
+        orig.extend_from_slice(&virt);
+        orig.extend_from_slice(&phys);
+        let dict = ZtdDictionary::parse(&orig, virt.len()).unwrap();
+
+        let resized = dict
+            .rebuild_replace_texture(
+                &orig,
+                0,
+                ZtdTextureReplacement::Rgba {
+                    rgba: &green16,
+                    w: 16,
+                    h: 16,
+                    target_dxgi: None,
+                    generate_mips: true,
+                },
+            )
+            .unwrap();
+
+        let mut ws = EditWorkspace::open(pdir.path()).unwrap();
+        ws.stage_replacement_with_virtual_size(
+            "x64a.rpf",
+            "test.ztd",
+            0x1234,
+            5,
+            "texture",
+            &orig,
+            &resized.data,
+            Some(resized.virtual_size),
+        )
+        .unwrap();
+
+        let (loaded, sv) =
+            load_staged_payload_with_meta(pdir.path(), "x64a.rpf", 0x1234, 5).unwrap();
+        assert_eq!(sv, Some(resized.virtual_size));
+        let dict_r = ZtdDictionary::parse(&loaded, sv.unwrap() as usize).unwrap();
+        assert_eq!(dict_r.textures[0].width, 16);
+        assert_eq!(dict_r.textures[0].levels, 5);
+        let (_, mw, mh) = dict_r.decode_rgba_mip(&loaded, 0, 1).unwrap();
+        assert_eq!((mw, mh), (8, 8));
+        assert_eq!(&dict_r.export_dds(&loaded, 0).unwrap()[0..4], b"DDS ");
+
+        // Add & remove chained on staged payload.
+        let added = dict_r
+            .rebuild_add_texture(
+                &loaded,
+                "second",
+                ZtdTextureReplacement::Rgba {
+                    rgba: &red,
+                    w: 8,
+                    h: 8,
+                    target_dxgi: Some(28),
+                    generate_mips: false,
+                },
+            )
+            .unwrap();
+        let dict_a = ZtdDictionary::parse(&added.data, added.virtual_size as usize).unwrap();
+        assert_eq!(dict_a.textures.len(), 2);
+        let removed = dict_a.rebuild_remove_texture(&added.data, 0).unwrap();
+        let dict_rm = ZtdDictionary::parse(&removed.data, removed.virtual_size as usize).unwrap();
+        assert_eq!(dict_rm.textures.len(), 1);
+        assert_eq!(dict_rm.textures[0].name, "second");
     }
 }

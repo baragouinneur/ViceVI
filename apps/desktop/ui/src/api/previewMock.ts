@@ -2228,6 +2228,23 @@ export const previewMock = {
     data_base64: "RERTIHwAAAA=",
   }),
 
+  previewTextureMip: async (textureIndex: number, mipLevel: number) => ({
+    texture_index: textureIndex,
+    mip_level: mipLevel,
+    width: Math.max(1, 512 >> mipLevel),
+    height: Math.max(1, 512 >> mipLevel),
+    png_base64: null,
+    note: "Mipmap preview unavailable in browser sandbox mock.",
+  }),
+
+  exportAllTextures: async (_format: "png" | "dds", destDir: string) => ({
+    exported: 1,
+    failed: 0,
+    bytes_written: 1024,
+    dest_dir: destDir,
+    errors: [],
+  }),
+
   stageAssetReplace: async (
     archiveRelPath: string,
     entryPath: string,

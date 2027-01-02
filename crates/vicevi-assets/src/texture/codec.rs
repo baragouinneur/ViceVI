@@ -1,5 +1,5 @@
 //! DXGI texture block decoding, Gfx10 4 KiB / 64 KiB tiling & retiling,
-//! DDS export/import, PNG export/channel extraction, and pure-Rust BC1/BC3/RGBA encoding.
+//! DDS export/import, PNG export/channel extraction, and pure-Rust BC1/BC2/BC3/BC4/BC5/BC7/uncompressed encoding.
 
 use crate::{AssetError, AssetResult};
 use flate2::read::ZlibDecoder;
@@ -48,8 +48,11 @@ pub fn dxgi_format_name(dxgi: u32) -> &'static str {
         34 => "R16G16_FLOAT",
         41 => "R32_FLOAT",
         49 => "R8G8_UNORM",
+        53 => "R16_TYPELESS",
         54 => "R16_FLOAT",
+        55 => "D16_UNORM",
         56 => "R16_UNORM",
+        57 => "R16_UINT",
         61 => "R8_UNORM",
         65 => "A8_UNORM",
         70 => "BC1_TYPELESS",
@@ -343,6 +346,7 @@ pub fn decode_blocks_to_rgba(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> AssetR
                 .map_err(|e| AssetError::Codec(format!("BC1 decode failed: {e}")))?;
             Ok(argb_u32_to_rgba(&argb_u32))
         }
+        73..=75 => decode_bc2(blocks, w as usize, h as usize),
         76..=78 => {
             texture2ddecoder::decode_bc3(blocks, w as usize, h as usize, &mut argb_u32)
                 .map_err(|e| AssetError::Codec(format!("BC3 decode failed: {e}")))?;
@@ -358,7 +362,7 @@ pub fn decode_blocks_to_rgba(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> AssetR
                 .map_err(|e| AssetError::Codec(format!("BC5 decode failed: {e}")))?;
             Ok(argb_u32_to_rgba(&argb_u32))
         }
-        95 | 96 => {
+        94..=96 => {
             let signed = dxgi == 96;
             texture2ddecoder::decode_bc6(blocks, w as usize, h as usize, &mut argb_u32, signed)
                 .map_err(|e| AssetError::Codec(format!("BC6H decode failed: {e}")))?;
@@ -369,11 +373,118 @@ pub fn decode_blocks_to_rgba(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> AssetR
                 .map_err(|e| AssetError::Codec(format!("BC7 decode failed: {e}")))?;
             Ok(argb_u32_to_rgba(&argb_u32))
         }
+        10 => {
+            let need = npx
+                .checked_mul(8)
+                .ok_or_else(|| AssetError::InvalidFormat("RGBA16F size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec(
+                    "R16G16B16A16_FLOAT buffer truncated".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in blocks[..need].as_chunks::<8>().0 {
+                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                let a = f16_to_f32(u16::from_le_bytes([px[6], px[7]]));
+                out.extend_from_slice(&[
+                    tonemap_hdr_to_u8(r),
+                    tonemap_hdr_to_u8(g),
+                    tonemap_hdr_to_u8(b),
+                    hdr_alpha_to_u8(a),
+                ]);
+            }
+            Ok(out)
+        }
+        24 => {
+            let need = npx
+                .checked_mul(4)
+                .ok_or_else(|| AssetError::InvalidFormat("R10G10B10A2 size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec(
+                    "R10G10B10A2_UNORM buffer truncated".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in blocks[..need].as_chunks::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                let r = (((v & 0x3FF) * 255 + 511) / 1023) as u8;
+                let g = ((((v >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                let b = ((((v >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                let a = (((v >> 30) & 0x3) * 85) as u8;
+                out.extend_from_slice(&[r, g, b, a]);
+            }
+            Ok(out)
+        }
         27..=32 => {
             if blocks.len() < npx * 4 {
                 return Err(AssetError::Codec("RGBA8 buffer truncated".into()));
             }
             Ok(blocks[..npx * 4].to_vec())
+        }
+        34 => {
+            let need = npx
+                .checked_mul(4)
+                .ok_or_else(|| AssetError::InvalidFormat("R16G16F size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec("R16G16_FLOAT buffer truncated".into()));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in blocks[..need].as_chunks::<4>().0 {
+                let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                out.extend_from_slice(&[tonemap_hdr_to_u8(r), tonemap_hdr_to_u8(g), 0, 255]);
+            }
+            Ok(out)
+        }
+        41 => {
+            let need = npx
+                .checked_mul(4)
+                .ok_or_else(|| AssetError::InvalidFormat("R32F size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec("R32_FLOAT buffer truncated".into()));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in blocks[..need].as_chunks::<4>().0 {
+                let v = tonemap_hdr_to_u8(f32::from_le_bytes(*px));
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+            Ok(out)
+        }
+        49 => {
+            let need = npx
+                .checked_mul(2)
+                .ok_or_else(|| AssetError::InvalidFormat("R8G8 size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec("R8G8_UNORM buffer truncated".into()));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in blocks[..need].as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[1], 0, 255]);
+            }
+            Ok(out)
+        }
+        53..=57 => {
+            let need = npx
+                .checked_mul(2)
+                .ok_or_else(|| AssetError::InvalidFormat("R16 size overflow".into()))?;
+            if blocks.len() < need {
+                return Err(AssetError::Codec("R16 buffer truncated".into()));
+            }
+            let mut out = Vec::with_capacity(npx * 4);
+            if dxgi == 54 {
+                for px in blocks[..need].as_chunks::<2>().0 {
+                    let v = tonemap_hdr_to_u8(f16_to_f32(u16::from_le_bytes(*px)));
+                    out.extend_from_slice(&[v, v, v, 255]);
+                }
+            } else {
+                for px in blocks[..need].as_chunks::<2>().0 {
+                    let v = ((u16::from_le_bytes(*px) as u32 * 255 + 32767) / 65535) as u8;
+                    out.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            Ok(out)
         }
         87..=93 => {
             if blocks.len() < npx * 4 {
@@ -412,6 +523,132 @@ pub fn decode_blocks_to_rgba(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> AssetR
             dxgi_format_name(other)
         ))),
     }
+}
+
+/// Convert IEEE-754 binary16 bits into `f32` without `unsafe`.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if (bits & 0x8000) != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
+    let exp = (bits >> 10) & 0x1F;
+    let mant = bits & 0x3FF;
+    match exp {
+        0 if mant == 0 => 0.0f32.copysign(sign),
+        0 => sign * (mant as f32) * 2.0f32.powi(-24),
+        31 if mant == 0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        _ => sign * (1.0 + (mant as f32) / 1024.0) * 2.0f32.powi((exp as i32) - 15),
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Monotonic Reinhard tone-mapping with sRGB encoding for HDR preview buffers.
+fn tonemap_hdr_to_u8(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0;
+    }
+    if v.is_infinite() {
+        return if v.is_sign_positive() { 255 } else { 0 };
+    }
+    let pos = v.max(0.0);
+    linear_to_srgb_u8(pos / (1.0 + pos))
+}
+
+fn hdr_alpha_to_u8(a: f32) -> u8 {
+    if a.is_nan() {
+        return 0;
+    }
+    if a.is_infinite() {
+        return if a.is_sign_positive() { 255 } else { 0 };
+    }
+    (a.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn expand_rgb565_u8(c: u16) -> [i32; 3] {
+    let r5 = ((c >> 11) & 0x1F) as i32;
+    let g6 = ((c >> 5) & 0x3F) as i32;
+    let b5 = (c & 0x1F) as i32;
+    [
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    ]
+}
+
+/// Pure-Rust BC2 (`DXT3`) decoder: 8-byte explicit 4-bit alpha + 8-byte always-4-color RGB565 block.
+fn decode_bc2(blocks: &[u8], w: usize, h: usize) -> AssetResult<Vec<u8>> {
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
+    let need = bw
+        .checked_mul(bh)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| AssetError::InvalidFormat("BC2 buffer size overflow".into()))?;
+    if blocks.len() < need {
+        return Err(AssetError::Codec("BC2 buffer truncated".into()));
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let boff = (by * bw + bx) * 16;
+            let blk = &blocks[boff..boff + 16];
+            let alpha_bits = u64::from_le_bytes(blk[0..8].try_into().unwrap());
+            let c0 = u16::from_le_bytes([blk[8], blk[9]]);
+            let c1 = u16::from_le_bytes([blk[10], blk[11]]);
+            let idx_bits = u32::from_le_bytes(blk[12..16].try_into().unwrap());
+
+            let p0 = expand_rgb565_u8(c0);
+            let p1 = expand_rgb565_u8(c1);
+            // BC2 always uses 4-color interpolation regardless of c0 <= c1.
+            let palette = [
+                p0,
+                p1,
+                [
+                    (2 * p0[0] + p1[0] + 1) / 3,
+                    (2 * p0[1] + p1[1] + 1) / 3,
+                    (2 * p0[2] + p1[2] + 1) / 3,
+                ],
+                [
+                    (p0[0] + 2 * p1[0] + 1) / 3,
+                    (p0[1] + 2 * p1[1] + 1) / 3,
+                    (p0[2] + 2 * p1[2] + 1) / 3,
+                ],
+            ];
+
+            for ty in 0..4 {
+                let y = by * 4 + ty;
+                if y >= h {
+                    continue;
+                }
+                for tx in 0..4 {
+                    let x = bx * 4 + tx;
+                    if x >= w {
+                        continue;
+                    }
+                    let pi = ty * 4 + tx;
+                    let ci = ((idx_bits >> (pi * 2)) & 0x3) as usize;
+                    let a4 = ((alpha_bits >> (pi * 4)) & 0xF) as u8;
+                    let col = palette[ci];
+                    let doff = (y * w + x) * 4;
+                    out[doff] = col[0] as u8;
+                    out[doff + 1] = col[1] as u8;
+                    out[doff + 2] = col[2] as u8;
+                    out[doff + 3] = a4 * 17;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn argb_u32_to_rgba(argb: &[u32]) -> Vec<u8> {
@@ -626,8 +863,8 @@ pub fn generate_rgba_mip_chain(
     chain
 }
 
-/// Pure-Rust PNG/RGBA -> DXGI encoder supporting uncompressed RGBA8/BGRA8/R8/A8 plus
-/// clean-room BC1, BC3, BC4, BC5, and BC7 block encoders (zero external C/ISPC binaries required).
+/// Pure-Rust PNG/RGBA -> DXGI encoder supporting uncompressed RGBA8/BGRA8/R8G8/R16/R10G10B10A2/R8/A8
+/// plus clean-room BC1, BC2, BC3, BC4, BC5, and BC7 block encoders (zero external C/ISPC binaries required).
 pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<Vec<u8>> {
     let npx = (w as usize) * (h as usize);
     if rgba.len() != npx * 4 {
@@ -636,7 +873,33 @@ pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<
         ));
     }
     match dxgi {
+        24 => {
+            let mut out = Vec::with_capacity(npx * 4);
+            for px in rgba.as_chunks::<4>().0 {
+                let r10 = (px[0] as u32 * 1023 + 127) / 255;
+                let g10 = (px[1] as u32 * 1023 + 127) / 255;
+                let b10 = (px[2] as u32 * 1023 + 127) / 255;
+                let a2 = (px[3] as u32 * 3 + 127) / 255;
+                let packed = r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
+                out.extend_from_slice(&packed.to_le_bytes());
+            }
+            Ok(out)
+        }
         27..=32 => Ok(rgba.to_vec()),
+        49 => {
+            let mut out = Vec::with_capacity(npx * 2);
+            for px in rgba.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[0], px[1]]);
+            }
+            Ok(out)
+        }
+        56 => {
+            let mut out = Vec::with_capacity(npx * 2);
+            for px in rgba.as_chunks::<4>().0 {
+                out.extend_from_slice(&((px[0] as u16) * 257).to_le_bytes());
+            }
+            Ok(out)
+        }
         87..=93 => {
             let mut out = Vec::with_capacity(npx * 4);
             for px in rgba.as_chunks::<4>().0 {
@@ -647,6 +910,7 @@ pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<
         61 => Ok(rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect()),
         65 => Ok(rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect()),
         70..=72 => Ok(encode_bc1(rgba, w as usize, h as usize)),
+        73..=75 => Ok(encode_bc2(rgba, w as usize, h as usize)),
         76..=78 => Ok(encode_bc3(rgba, w as usize, h as usize)),
         79..=80 => Ok(crate::texture::bcn::encode_bc4(
             rgba, w as usize, h as usize, false,
@@ -668,6 +932,76 @@ pub fn encode_rgba_to_bc(rgba: &[u8], w: u32, h: u32, dxgi: u32) -> AssetResult<
             dxgi_format_name(other)
         ))),
     }
+}
+
+fn encode_bc2(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
+    let mut out = Vec::with_capacity(bw * bh * 16);
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut block = [[0u8; 4]; 16];
+            let mut alpha_bits = 0u64;
+            let mut min_rgb = [255u8; 3];
+            let mut max_rgb = [0u8; 3];
+            for ty in 0..4 {
+                for tx in 0..4 {
+                    let x = (bx * 4 + tx).min(w - 1);
+                    let y = (by * 4 + ty).min(h - 1);
+                    let off = (y * w + x) * 4;
+                    let px: [u8; 4] = rgba[off..off + 4].try_into().unwrap();
+                    let pi = ty * 4 + tx;
+                    let a4 = ((px[3] as u64 * 15 + 127) / 255).min(15);
+                    alpha_bits |= a4 << (pi * 4);
+                    for c in 0..3 {
+                        min_rgb[c] = min_rgb[c].min(px[c]);
+                        max_rgb[c] = max_rgb[c].max(px[c]);
+                    }
+                    block[pi] = px;
+                }
+            }
+            // BC2 always decodes in 4-color RGB565 interpolation mode.
+            let c0 = pack_rgb565(max_rgb[0], max_rgb[1], max_rgb[2]);
+            let c1 = pack_rgb565(min_rgb[0], min_rgb[1], min_rgb[2]);
+            let p0 = expand_rgb565_u8(c0);
+            let p1 = expand_rgb565_u8(c1);
+            let palette = [
+                p0,
+                p1,
+                [
+                    (2 * p0[0] + p1[0] + 1) / 3,
+                    (2 * p0[1] + p1[1] + 1) / 3,
+                    (2 * p0[2] + p1[2] + 1) / 3,
+                ],
+                [
+                    (p0[0] + 2 * p1[0] + 1) / 3,
+                    (p0[1] + 2 * p1[1] + 1) / 3,
+                    (p0[2] + 2 * p1[2] + 1) / 3,
+                ],
+            ];
+            let mut idx_bits = 0u32;
+            for (i, px) in block.iter().enumerate() {
+                let mut best = 0u32;
+                let mut best_dist = i64::MAX;
+                for (k, pal) in palette.iter().enumerate() {
+                    let dr = px[0] as i64 - pal[0] as i64;
+                    let dg = px[1] as i64 - pal[1] as i64;
+                    let db = px[2] as i64 - pal[2] as i64;
+                    let d = dr * dr + dg * dg + db * db;
+                    if d < best_dist {
+                        best_dist = d;
+                        best = k as u32;
+                    }
+                }
+                idx_bits |= best << (i * 2);
+            }
+            out.extend_from_slice(&alpha_bits.to_le_bytes());
+            out.extend_from_slice(&c0.to_le_bytes());
+            out.extend_from_slice(&c1.to_le_bytes());
+            out.extend_from_slice(&idx_bits.to_le_bytes());
+        }
+    }
+    out
 }
 
 fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
@@ -874,7 +1208,7 @@ pub fn encode_dds_dx10(levels: &[Vec<u8>], w: u32, h: u32, dxgi: u32) -> AssetRe
     Ok(out)
 }
 
-/// Parse a DX10 DDS file (or legacy DXT1/DXT5 FourCC DDS) for lossless texture replacement.
+/// Parse a DX10 DDS file (or legacy DXT1/DXT3/DXT5 FourCC DDS) for lossless texture replacement.
 pub fn parse_dds(bytes: &[u8]) -> AssetResult<DdsImage> {
     if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
         return Err(AssetError::InvalidFormat("not a DDS file".into()));
@@ -903,6 +1237,8 @@ pub fn parse_dds(bytes: &[u8]) -> AssetResult<DdsImage> {
         (u32le(128), 148usize)
     } else if fourcc == b"DXT1" {
         (71, 128)
+    } else if fourcc == b"DXT3" {
+        (74, 128)
     } else if fourcc == b"DXT5" {
         (77, 128)
     } else {
@@ -994,5 +1330,167 @@ mod tests {
         assert!(decompress_zlib_exact(&compressed, 1024).is_err());
         assert!(decode_blocks_to_rgba(&[], 0, 16, 28).is_err());
         assert!(decode_blocks_to_rgba(&[], 32768, 32768, 28).is_err());
+    }
+
+    fn f32_to_f16_bits(val: f32) -> u16 {
+        if val.is_nan() {
+            return 0x7E00;
+        }
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x7FFFFF;
+        if exp == 255 {
+            return sign | 0x7C00;
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if new_exp <= 0 {
+            if new_exp < -10 {
+                return sign;
+            }
+            let m = (mant | 0x800000) >> (1 - new_exp + 13);
+            return sign | (m as u16);
+        }
+        sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    #[test]
+    fn bc2_roundtrip_and_c0_le_c1_four_color_mode() {
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for i in 0..16u8 {
+            rgba.extend_from_slice(&[240, i * 16, 255 - i * 16, i * 17]);
+        }
+        let enc = encode_rgba_to_bc(&rgba, 4, 4, 74).unwrap();
+        assert_eq!(enc.len(), 16);
+        let dec = decode_blocks_to_rgba(&enc, 4, 4, 74).unwrap();
+        assert_eq!(dec.len(), 4 * 4 * 4);
+        for i in 0..16 {
+            assert_eq!(dec[i * 4 + 3], i as u8 * 17);
+        }
+
+        // Verify c0 <= c1 still uses 4-color interpolation (not BC1 transparent mode).
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+        raw[8..10].copy_from_slice(&0x0000u16.to_le_bytes()); // c0 = black
+        raw[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes()); // c1 = white
+        raw[12..16].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // index 3 everywhere
+        let dec4 = decode_blocks_to_rgba(&raw, 4, 4, 74).unwrap();
+        assert_eq!(&dec4[0..4], &[170, 170, 170, 255]);
+    }
+
+    #[test]
+    fn bc6h_typeless_decodes_as_unsigned() {
+        let block = [0u8; 16];
+        let dec = decode_blocks_to_rgba(&block, 4, 4, 94).unwrap();
+        assert_eq!(dec.len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn hdr_float_formats_decode_safely_with_nan_inf_subnormal() {
+        // R16G16B16A16_FLOAT (DXGI 10): 4 pixels
+        let mut rgba16f = Vec::with_capacity(4 * 8);
+        let pixels: [(u16, u16, u16, u16); 4] = [
+            (
+                f32_to_f16_bits(4.0),
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.5),
+            ),
+            (0x0001, 0x7E00, 0x7C00, 0xFC00), // subnormal, NaN, +Inf, -Inf
+            (
+                f32_to_f16_bits(-2.0),
+                f32_to_f16_bits(0.25),
+                f32_to_f16_bits(2.0),
+                f32_to_f16_bits(1.0),
+            ),
+            (
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.0),
+            ),
+        ];
+        for (r, g, b, a) in pixels {
+            rgba16f.extend_from_slice(&r.to_le_bytes());
+            rgba16f.extend_from_slice(&g.to_le_bytes());
+            rgba16f.extend_from_slice(&b.to_le_bytes());
+            rgba16f.extend_from_slice(&a.to_le_bytes());
+        }
+        let dec10 = decode_blocks_to_rgba(&rgba16f, 2, 2, 10).unwrap();
+        assert_eq!(dec10.len(), 16);
+        assert!(dec10[0] > dec10[1]); // 4.0 > 1.0 monotonically after Reinhard
+        assert_eq!(dec10[2], 0);
+        assert_eq!(dec10[3], 128);
+        assert_eq!(dec10[5], 0); // NaN -> 0
+        assert_eq!(dec10[6], 255); // +Inf -> 255
+        assert_eq!(dec10[7], 0); // -Inf alpha -> 0
+        assert_eq!(dec10[8], 0); // negative -> 0
+
+        // R16G16_FLOAT (DXGI 34)
+        let mut rg16f = Vec::new();
+        rg16f.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+        rg16f.extend_from_slice(&f32_to_f16_bits(0.0).to_le_bytes());
+        let dec34 = decode_blocks_to_rgba(&rg16f, 1, 1, 34).unwrap();
+        assert!(dec34[0] > 180);
+        assert_eq!(dec34[1..4], [0, 0, 255]);
+
+        // R32_FLOAT (DXGI 41)
+        let mut r32f = Vec::new();
+        for v in [0.0f32, 1.0, f32::NAN, f32::INFINITY] {
+            r32f.extend_from_slice(&v.to_le_bytes());
+        }
+        let dec41 = decode_blocks_to_rgba(&r32f, 2, 2, 41).unwrap();
+        assert_eq!(dec41[0], 0);
+        assert!(dec41[4] > 180);
+        assert_eq!(dec41[8], 0);
+        assert_eq!(dec41[12], 255);
+    }
+
+    #[test]
+    fn r10g10b10a2_r8g8_and_r16_family_roundtrip() {
+        // R10G10B10A2_UNORM (DXGI 24)
+        let rgba24 = [255u8, 128, 0, 170];
+        let enc24 = encode_rgba_to_bc(&rgba24, 1, 1, 24).unwrap();
+        let dec24 = decode_blocks_to_rgba(&enc24, 1, 1, 24).unwrap();
+        assert_eq!(dec24, [255, 128, 0, 170]);
+
+        // R8G8_UNORM (DXGI 49)
+        let rgba49 = [42u8, 200, 99, 10];
+        let enc49 = encode_rgba_to_bc(&rgba49, 1, 1, 49).unwrap();
+        let dec49 = decode_blocks_to_rgba(&enc49, 1, 1, 49).unwrap();
+        assert_eq!(dec49, [42, 200, 0, 255]);
+
+        // R16_UNORM (DXGI 56) & siblings 53, 55, 57
+        let enc56 = encode_rgba_to_bc(&[128, 0, 0, 255], 1, 1, 56).unwrap();
+        for dxgi in [53u32, 55, 56, 57] {
+            let dec = decode_blocks_to_rgba(&enc56, 1, 1, dxgi).unwrap();
+            assert_eq!(dec, [128, 128, 128, 255]);
+        }
+
+        // R16_FLOAT (DXGI 54)
+        let enc54 = f32_to_f16_bits(1.0).to_le_bytes();
+        let dec54 = decode_blocks_to_rgba(&enc54, 1, 1, 54).unwrap();
+        assert!(dec54[0] > 180 && dec54[0] == dec54[1] && dec54[1] == dec54[2] && dec54[3] == 255);
+    }
+
+    #[test]
+    fn parse_dds_accepts_dxt3_and_decoders_reject_truncation() {
+        let mut dds = vec![0u8; 128 + 16];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&4u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&4u32.to_le_bytes());
+        dds[28..32].copy_from_slice(&1u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT3");
+        let parsed = parse_dds(&dds).unwrap();
+        assert_eq!(parsed.dxgi, 74);
+        assert_eq!(parsed.levels[0].len(), 16);
+
+        for dxgi in [10u32, 24, 34, 41, 49, 53, 54, 55, 56, 57, 74] {
+            assert!(decode_blocks_to_rgba(&[0u8; 1], 4, 4, dxgi).is_err());
+        }
     }
 }

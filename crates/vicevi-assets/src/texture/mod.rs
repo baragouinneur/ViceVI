@@ -12,4 +12,4 @@ pub use ttpf::{
     load_bcpack_tables, BcPackTables, TtpfChunk, TtpfStore, TtpfTexture, BCPACK_TABLES_SIZE,
     CODEC_BC1, CODEC_STORED, CODEC_ZLIB,
 };
-pub use ztd::{ZtdDictionary, ZtdTexture};
+pub use ztd::{ZtdDictionary, ZtdRebuildResult, ZtdTexture, ZtdTextureReplacement};

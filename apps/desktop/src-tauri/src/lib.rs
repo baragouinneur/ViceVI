@@ -92,6 +92,10 @@ pub fn run() {
             external_mod::apply_native_replace_pack,
             external_mod::create_native_addon_mod,
             commands::get_entry_thumbnail,
+            commands::preview_texture_mip,
+            commands::export_all_textures,
+            commands::stage_ztd_add_texture,
+            commands::stage_ztd_remove_texture,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

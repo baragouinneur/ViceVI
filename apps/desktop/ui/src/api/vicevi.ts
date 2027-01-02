@@ -19,6 +19,7 @@ import type {
   EntrySortField,
   ExportedAudioStream,
   ExportedBinary,
+  ExportAllTexturesResult,
   ExportModResult,
   ExtractResult,
   GameProfile,
@@ -42,6 +43,7 @@ import type {
   SortDir,
   StagedChange,
   StageReplaceResult,
+  TextureMipPreview,
   UpdateCheckResult,
   VehicleExportOptions,
   VehicleStudioPayload,
@@ -545,6 +547,90 @@ export const viceviApi = {
           textureIndex,
           sourceFilePath,
           allowAutoResize,
+        })
+      : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "texture"),
+
+  previewTextureMip: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    textureIndex: number,
+    mipLevel: number,
+    bypassStaged = false
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<TextureMipPreview>("preview_texture_mip", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          textureIndex,
+          mipLevel,
+          bypassStaged,
+        })
+      : previewMock.previewTextureMip(textureIndex, mipLevel),
+
+  exportAllTextures: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    format: "png" | "dds",
+    destDir: string
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ExportAllTexturesResult>("export_all_textures", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          format,
+          destDir,
+        })
+      : previewMock.exportAllTextures(format, destDir),
+
+  stageZtdAddTexture: (
+    profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    textureName: string,
+    sourceFilePath: string,
+    targetDxgi?: number,
+    generateMips = false
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<StageReplaceResult>("stage_ztd_add_texture", {
+          profileId,
+          archiveRelPath,
+          entryPath,
+          entryName64Hex,
+          typeId,
+          textureName,
+          sourceFilePath,
+          targetDxgi: targetDxgi ?? null,
+          generateMips,
+        })
+      : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "texture"),
+
+  stageZtdRemoveTexture: (
+    profileId: string,
+    archiveRelPath: string,
+    entryPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    textureIndex: number
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<StageReplaceResult>("stage_ztd_remove_texture", {
+          profileId,
+          archiveRelPath,
+          entryPath,
+          entryName64Hex,
+          typeId,
+          textureIndex,
         })
       : previewMock.stageAssetReplace(archiveRelPath, entryPath, entryName64Hex, typeId, "texture"),
 
