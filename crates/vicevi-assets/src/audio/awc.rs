@@ -517,6 +517,106 @@ impl AwcContainer {
         out[fmt_off..fmt_off + fmt.len()].copy_from_slice(&fmt);
         Ok(out)
     }
+
+    /// Build a valid multi-stream synthetic `ADAT` `.awc` bank mixing PCM16 and Opus streams.
+    pub fn build_synthetic_bank(streams: &[(u32, u8, u16, &[i16])]) -> AssetResult<Vec<u8>> {
+        if streams.is_empty() {
+            return Err(AssetError::InvalidFormat(
+                "AWC bank requires at least one stream".into(),
+            ));
+        }
+        let header_end = 16 + streams.len() * 4 + streams.len() * 2 * 8;
+        let mut out = vec![0u8; header_end.next_multiple_of(16)];
+        let mut stream_words = Vec::with_capacity(streams.len());
+        let mut tag_words = Vec::with_capacity(streams.len() * 2);
+
+        for &(stream_id, codec, sample_rate, samples) in streams {
+            let (data_payload, effective_rate) = match codec {
+                CODEC_PCM16 => {
+                    let mut pcm = Vec::with_capacity(samples.len() * 2);
+                    for s in samples {
+                        pcm.extend_from_slice(&s.to_le_bytes());
+                    }
+                    (pcm, sample_rate)
+                }
+                CODEC_OPUS => {
+                    let mut encoder =
+                        opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Audio)
+                            .map_err(|e| AssetError::Codec(format!("Opus init error: {e}")))?;
+                    let frame_size = 960usize;
+                    let mut pages = Vec::new();
+                    let mut page = Vec::with_capacity(OPUS_PAGE_SIZE);
+                    let mut pkt_buf = vec![0u8; 1024];
+                    let mut pos = 0usize;
+                    while pos < samples.len() {
+                        let mut frame = vec![0i16; frame_size];
+                        let take = (samples.len() - pos).min(frame_size);
+                        frame[..take].copy_from_slice(&samples[pos..pos + take]);
+                        pos += take;
+                        let n = encoder
+                            .encode(&frame, &mut pkt_buf)
+                            .map_err(|e| AssetError::Codec(format!("Opus encode error: {e}")))?;
+                        if page.len() + 2 + n + 2 > OPUS_PAGE_SIZE {
+                            page.resize(OPUS_PAGE_SIZE, 0);
+                            pages.extend_from_slice(&page);
+                            page.clear();
+                        }
+                        page.extend_from_slice(&(n as u16).to_le_bytes());
+                        page.extend_from_slice(&pkt_buf[..n]);
+                    }
+                    if !page.is_empty() {
+                        page.resize(OPUS_PAGE_SIZE, 0);
+                        pages.extend_from_slice(&page);
+                    }
+                    (pages, 48000)
+                }
+                other => {
+                    return Err(AssetError::Unverified(format!(
+                        "unsupported synthetic AWC codec 0x{other:02X}"
+                    )));
+                }
+            };
+
+            let mut fmt = [0u8; 32];
+            fmt[0..4].copy_from_slice(&(samples.len() as u32).to_le_bytes());
+            fmt[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            fmt[8..10].copy_from_slice(&effective_rate.to_le_bytes());
+            fmt[12..16].copy_from_slice(&(samples.len() as u32).to_le_bytes());
+            fmt[0x16..0x18].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            fmt[0x1C] = codec;
+            fmt[0x1D] = 1;
+
+            let data_off = out.len().next_multiple_of(16);
+            out.resize(data_off, 0);
+            out.extend_from_slice(&data_payload);
+
+            let fmt_off = out.len().next_multiple_of(16);
+            out.resize(fmt_off, 0);
+            out.extend_from_slice(&fmt);
+
+            stream_words.push((stream_id & 0x1FFF_FFFF) | (2u32 << 29));
+            tag_words.push(
+                ((TAG_DATA as u64) << 56) | ((data_payload.len() as u64) << 28) | (data_off as u64),
+            );
+            tag_words
+                .push(((TAG_FORMAT as u64) << 56) | ((fmt.len() as u64) << 28) | (fmt_off as u64));
+        }
+
+        out[0..4].copy_from_slice(b"ADAT");
+        out[4..8].copy_from_slice(&0xFF00_0001u32.to_le_bytes());
+        out[8..12].copy_from_slice(&(streams.len() as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(header_end as u32).to_le_bytes());
+        let mut cur = 16usize;
+        for w in stream_words {
+            out[cur..cur + 4].copy_from_slice(&w.to_le_bytes());
+            cur += 4;
+        }
+        for tw in tag_words {
+            out[cur..cur + 8].copy_from_slice(&tw.to_le_bytes());
+            cur += 8;
+        }
+        Ok(out)
+    }
 }
 
 fn build_single_or_multi_awc(

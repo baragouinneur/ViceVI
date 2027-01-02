@@ -96,6 +96,8 @@ pub fn run() {
             commands::export_all_textures,
             commands::stage_ztd_add_texture,
             commands::stage_ztd_remove_texture,
+            commands::find_entry,
+            commands::export_all_audio_streams,
             commands::exit_app,
         ])
         .run(tauri::generate_context!())

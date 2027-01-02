@@ -30,6 +30,10 @@ pub struct ModelSummary {
     pub has_hi_variant: bool,
     #[serde(default)]
     pub bcpack_missing: bool,
+    #[serde(default)]
+    pub is_collision: bool,
+    #[serde(default)]
+    pub collision_shape_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -420,6 +424,8 @@ pub fn encode_scene_glb(input: &GlbSceneInput) -> AssetResult<(Vec<u8>, ModelSum
         is_vehicle: input.is_vehicle,
         has_hi_variant: input.has_hi_variant,
         bcpack_missing: input.bcpack_missing,
+        is_collision: false,
+        collision_shape_count: 0,
     };
     Ok((glb, summary))
 }

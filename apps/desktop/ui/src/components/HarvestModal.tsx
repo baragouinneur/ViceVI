@@ -165,6 +165,12 @@ export const HarvestModal: React.FC<HarvestModalProps> = ({
                   <span className="muted">{t("harvest.updated")}: </span>
                   <strong className="mono">{progress.entries_updated}</strong>
                 </div>
+                {progress.psin_hashes_resolved !== undefined && (
+                  <div style={{ gridColumn: "1 / -1" }}>
+                    <span className="muted">{t("harvest.psinResolved")}: </span>
+                    <strong className="mono">{progress.psin_hashes_resolved}</strong>
+                  </div>
+                )}
               </div>
               {progress.error && (
                 <div style={{ color: "var(--red)", fontSize: 11 }}>{progress.error}</div>

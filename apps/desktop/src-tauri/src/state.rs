@@ -1,6 +1,6 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
 }
 
 type BcpackCacheEntry = Option<(PathBuf, Arc<BcPackTables>)>;
+type PsinAttemptedSet = (HashSet<u64>, HashSet<u32>);
 
 pub struct AppState {
     pub profiles: Mutex<ProfileStore>,
@@ -45,6 +46,7 @@ pub struct AppState {
     pub key_cache: Mutex<HashMap<String, Arc<dyn KeyProvider>>>,
     pub names_cache: Mutex<HashMap<String, Arc<Mutex<NameRegistry>>>>,
     pub bcpack_cache: Mutex<HashMap<String, BcpackCacheEntry>>,
+    pub psin_auto_harvested: Mutex<HashMap<String, PsinAttemptedSet>>,
 }
 
 impl AppState {
@@ -57,6 +59,7 @@ impl AppState {
             key_cache: Mutex::new(HashMap::new()),
             names_cache: Mutex::new(HashMap::new()),
             bcpack_cache: Mutex::new(HashMap::new()),
+            psin_auto_harvested: Mutex::new(HashMap::new()),
         }
     }
 

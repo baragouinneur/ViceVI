@@ -687,6 +687,7 @@ async fn main() -> Result<()> {
                         available_rims: Vec::new(),
                         rim_override: None,
                         export_options: None,
+                        collision: None,
                     })?
                     .0
                 }

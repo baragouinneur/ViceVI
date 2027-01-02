@@ -6,6 +6,7 @@
 //! 3. `.ttpf` stores (`data/ttdb/*.ttpf`) using optional `bcpack-tables.bin`
 //! 4. Clean neutral gray fallback (never crashes; reports `bcpack_missing` when blocked)
 
+use crate::model::collision::CollisionOverlayData;
 use crate::model::drawable::{
     DecodedBone, DecodedDrawable, DecodedGeometry, DecodedJointLimit, EmbeddedTexture, ShaderRole,
 };
@@ -93,6 +94,20 @@ pub struct StudioPartInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioTextureLink {
+    pub slot: String, // "diffuse" | "normal" | "roughness"
+    pub source: TextureSourceKind,
+    pub texture_name: String,
+    pub archive_path: Option<String>,
+    pub entry_name64_hex: Option<String>,
+    pub entry_type_id: Option<u8>,
+    pub entry_display_name: Option<String>,
+    pub texture_index: Option<usize>,
+    pub bcpack_blocked: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioMaterialInfo {
     pub index: usize,
     pub name: String,
@@ -102,6 +117,12 @@ pub struct StudioMaterialInfo {
     pub roughness_source: TextureSourceKind,
     pub diffuse_name: Option<String>,
     pub bcpack_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse_link: Option<StudioTextureLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_link: Option<StudioTextureLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_link: Option<StudioTextureLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +227,8 @@ pub struct VehicleStudioPayload {
     pub bcpack_missing: bool,
     pub bcpack_missing_count: usize,
     pub texture_sources: TextureResolutionReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision: Option<CollisionOverlayData>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,12 +239,28 @@ pub struct ResolvedTexture {
     pub source: TextureSourceKind,
     pub label: String,
     pub bcpack_blocked: bool,
+    pub archive_path: Option<String>,
+    pub entry_name64_hex: Option<String>,
+    pub entry_type_id: Option<u8>,
+    pub entry_display_name: Option<String>,
+    pub texture_index: Option<usize>,
+    pub editable: bool,
 }
 
 pub struct CompanionZtd {
     pub name: String,
     pub dict: ZtdDictionary,
     pub data: Vec<u8>,
+    pub archive_path: Option<String>,
+    pub entry_name64_hex: Option<String>,
+    pub entry_type_id: Option<u8>,
+}
+
+pub struct TtpfCatalogSource {
+    pub disk_path: PathBuf,
+    pub archive_path: String,
+    pub entry_name64_hex: String,
+    pub staged_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -229,6 +268,7 @@ pub struct TextureCatalog {
     pub embedded: Vec<EmbeddedTexture>,
     pub companions: Vec<CompanionZtd>,
     pub ttpf_paths: Vec<PathBuf>,
+    pub ttpf_sources: Vec<TtpfCatalogSource>,
 }
 
 impl TextureCatalog {
@@ -246,11 +286,37 @@ impl TextureCatalog {
             name: name.into(),
             dict,
             data,
+            archive_path: None,
+            entry_name64_hex: None,
+            entry_type_id: Some(5),
+        });
+    }
+
+    pub fn add_companion_ztd_with_source(
+        &mut self,
+        name: impl Into<String>,
+        dict: ZtdDictionary,
+        data: Vec<u8>,
+        archive_path: String,
+        entry_name64_hex: String,
+        entry_type_id: u8,
+    ) {
+        self.companions.push(CompanionZtd {
+            name: name.into(),
+            dict,
+            data,
+            archive_path: Some(archive_path),
+            entry_name64_hex: Some(entry_name64_hex),
+            entry_type_id: Some(entry_type_id),
         });
     }
 
     pub fn add_ttpf_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         self.ttpf_paths.extend(paths);
+    }
+
+    pub fn add_ttpf_source(&mut self, source: TtpfCatalogSource) {
+        self.ttpf_sources.push(source);
     }
 
     fn name_matches(tex_name: &str, hash64: u64, hint: Option<&str>) -> bool {
@@ -277,7 +343,7 @@ impl TextureCatalog {
         bcpack_tables: Option<&BcPackTables>,
     ) -> ResolvedTexture {
         // 1. Embedded texture dictionary inside .zdr/.zft
-        for tex in &self.embedded {
+        for (idx, tex) in self.embedded.iter().enumerate() {
             if Self::name_matches(&tex.name, hash64, name_hint)
                 || name_hint.is_some_and(|h| joaat(h.to_ascii_lowercase().as_bytes()) == tex.hash)
             {
@@ -288,6 +354,12 @@ impl TextureCatalog {
                     source: TextureSourceKind::Embedded,
                     label: tex.name.clone(),
                     bcpack_blocked: false,
+                    archive_path: None,
+                    entry_name64_hex: None,
+                    entry_type_id: None,
+                    entry_display_name: None,
+                    texture_index: Some(idx),
+                    editable: false,
                 };
             }
         }
@@ -307,22 +379,45 @@ impl TextureCatalog {
                             source: TextureSourceKind::CompanionZtd,
                             label: tex.name.clone(),
                             bcpack_blocked: false,
+                            archive_path: comp.archive_path.clone(),
+                            entry_name64_hex: comp.entry_name64_hex.clone(),
+                            entry_type_id: comp.entry_type_id,
+                            entry_display_name: Some(comp.name.clone()),
+                            texture_index: Some(tex.index),
+                            editable: true,
                         };
                     }
                 }
             }
         }
 
-        // 3. `.ttpf` texture stores (with optional BCPack tables)
+        // 3. `.ttpf` texture stores (with optional BCPack tables and staged overrides)
         let mut bcpack_blocked = false;
-        for path in &self.ttpf_paths {
-            let Ok(store) = TtpfStore::open(path) else {
-                continue;
+        let mut blocked_link: Option<(String, String, String, usize)> = None;
+        for src in &self.ttpf_sources {
+            let store = if let Some(ref staged) = src.staged_bytes {
+                let Ok(s) = TtpfStore::from_bytes(staged.clone()) else {
+                    continue;
+                };
+                s
+            } else {
+                let Ok(s) = TtpfStore::open(&src.disk_path) else {
+                    continue;
+                };
+                s
             };
             let Ok(texs) = store.textures() else {
                 continue;
             };
-            if let Some(tex) = texs.iter().find(|t| t.hash == hash64) {
+            if let Some((tidx, tex)) = texs.iter().enumerate().find(|(_, t)| t.hash == hash64) {
+                let is_editable = !store.has_bcpack_chunks()
+                    && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
+                let disp = src
+                    .archive_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&src.archive_path)
+                    .to_string();
                 match store.decode_texture_rgba(tex, bcpack_tables) {
                     Ok(rgba) => {
                         return ResolvedTexture {
@@ -334,25 +429,88 @@ impl TextureCatalog {
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("0x{hash64:016x}")),
                             bcpack_blocked: false,
+                            archive_path: Some(src.archive_path.clone()),
+                            entry_name64_hex: Some(src.entry_name64_hex.clone()),
+                            entry_type_id: Some(0xFF),
+                            entry_display_name: Some(disp),
+                            texture_index: Some(tidx),
+                            editable: is_editable,
                         };
                     }
                     Err(e) => {
                         let msg = e.to_string().to_ascii_lowercase();
                         if msg.contains("bcpack") {
                             bcpack_blocked = true;
+                            blocked_link = Some((
+                                src.archive_path.clone(),
+                                src.entry_name64_hex.clone(),
+                                disp,
+                                tidx,
+                            ));
                             break;
                         }
                     }
                 }
             }
         }
+        if !bcpack_blocked {
+            for path in &self.ttpf_paths {
+                let Ok(store) = TtpfStore::open(path) else {
+                    continue;
+                };
+                let Ok(texs) = store.textures() else {
+                    continue;
+                };
+                if let Some((tidx, tex)) = texs.iter().find(|t| t.hash == hash64).map(|t| {
+                    let i = texs.iter().position(|x| x.hash == t.hash).unwrap_or(0);
+                    (i, t)
+                }) {
+                    let is_editable = !store.has_bcpack_chunks()
+                        && store.file_len() <= TtpfStore::MAX_EDITABLE_TTPF_BYTES;
+                    match store.decode_texture_rgba(tex, bcpack_tables) {
+                        Ok(rgba) => {
+                            return ResolvedTexture {
+                                rgba,
+                                width: tex.width,
+                                height: tex.height,
+                                source: TextureSourceKind::Ttpf,
+                                label: name_hint
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("0x{hash64:016x}")),
+                                bcpack_blocked: false,
+                                archive_path: None,
+                                entry_name64_hex: None,
+                                entry_type_id: Some(0xFF),
+                                entry_display_name: path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string),
+                                texture_index: Some(tidx),
+                                editable: is_editable,
+                            };
+                        }
+                        Err(e) => {
+                            let msg = e.to_string().to_ascii_lowercase();
+                            if msg.contains("bcpack") {
+                                bcpack_blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        // 4. Clean neutral gray fallback
+        // 4. Clean neutral gray fallback (still exposes linked BCPack .ttpf for inspection if known)
         let (w, h) = (8u32, 8u32);
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for _ in 0..(w * h) {
             rgba.extend_from_slice(&[168, 172, 180, 255]);
         }
+        let (ap, hx, disp, tidx) = match blocked_link {
+            Some((a, h, d, i)) => (Some(a), Some(h), Some(d), Some(i)),
+            None => (None, None, None, None),
+        };
         ResolvedTexture {
             rgba,
             width: w,
@@ -362,6 +520,12 @@ impl TextureCatalog {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("0x{hash64:016x}")),
             bcpack_blocked,
+            archive_path: ap,
+            entry_name64_hex: hx,
+            entry_type_id: tidx.map(|_| 0xFF),
+            entry_display_name: disp,
+            texture_index: tidx,
+            editable: false,
         }
     }
 
@@ -734,6 +898,22 @@ pub struct StudioBuildParams<'a> {
     pub available_rims: Vec<StudioRimInfo>,
     pub rim_override: Option<(&'a StudioRimInfo, &'a DecodedDrawable)>,
     pub export_options: Option<&'a VehicleExportOptions>,
+    pub collision: Option<CollisionOverlayData>,
+}
+
+fn make_texture_link(slot: &str, res: &ResolvedTexture) -> StudioTextureLink {
+    StudioTextureLink {
+        slot: slot.to_string(),
+        source: res.source,
+        texture_name: res.label.clone(),
+        archive_path: res.archive_path.clone(),
+        entry_name64_hex: res.entry_name64_hex.clone(),
+        entry_type_id: res.entry_type_id,
+        entry_display_name: res.entry_display_name.clone(),
+        texture_index: res.texture_index,
+        bcpack_blocked: res.bcpack_blocked,
+        editable: res.editable,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,6 +937,9 @@ fn push_shader_materials(
         let mut diff_src = TextureSourceKind::Fallback;
         let mut norm_src = TextureSourceKind::Fallback;
         let mut rough_src = TextureSourceKind::Fallback;
+        let mut diffuse_link: Option<StudioTextureLink> = None;
+        let mut normal_link: Option<StudioTextureLink> = None;
+        let mut roughness_link: Option<StudioTextureLink> = None;
         let mut blocked = false;
         let mut base_color_image = None;
         let mut normal_image = None;
@@ -855,6 +1038,7 @@ fn push_shader_materials(
         if let Some(dh) = sh.diffuse_hash {
             let res = catalog.resolve(dh, sh.diffuse_name.as_deref(), bcpack_tables);
             diff_src = res.source;
+            diffuse_link = Some(make_texture_link("diffuse", &res));
             blocked |= res.bcpack_blocked;
             tex_report.record(res.source, res.bcpack_blocked);
             if res.source != TextureSourceKind::Fallback {
@@ -912,6 +1096,7 @@ fn push_shader_materials(
         if let Some(bh) = sh.bump_hash {
             let res = catalog.resolve(bh, sh.bump_name.as_deref(), bcpack_tables);
             norm_src = res.source;
+            normal_link = Some(make_texture_link("normal", &res));
             blocked |= res.bcpack_blocked;
             tex_report.record(res.source, res.bcpack_blocked);
             if res.source != TextureSourceKind::Fallback {
@@ -929,6 +1114,7 @@ fn push_shader_materials(
         if let Some(rh) = sh.spec_hash {
             let res = catalog.resolve(rh, sh.spec_name.as_deref(), bcpack_tables);
             rough_src = res.source;
+            roughness_link = Some(make_texture_link("roughness", &res));
             blocked |= res.bcpack_blocked;
             tex_report.record(res.source, res.bcpack_blocked);
             if res.source != TextureSourceKind::Fallback {
@@ -977,6 +1163,9 @@ fn push_shader_materials(
             roughness_source: rough_src,
             diffuse_name: sh.diffuse_name.clone(),
             bcpack_blocked: blocked,
+            diffuse_link,
+            normal_link,
+            roughness_link,
         });
     }
 
@@ -1319,6 +1508,7 @@ pub fn build_vehicle_studio_glb(
         bcpack_missing,
         bcpack_missing_count: tex_report.bcpack_blocked,
         texture_sources: tex_report,
+        collision: params.collision,
     };
 
     Ok((glb, payload))
@@ -1359,13 +1549,24 @@ mod tests {
         let mut zbuf = zv.clone();
         zbuf.extend_from_slice(&zp);
         let zdict = ZtdDictionary::parse(&zbuf, zv.len()).unwrap();
-        catalog.add_companion_ztd("vice_gt.ztd", zdict, zbuf);
+        catalog.add_companion_ztd_with_source(
+            "vehicles/vice_gt.ztd",
+            zdict,
+            zbuf,
+            "vehicles.rpf".into(),
+            "0x0011223344556677".into(),
+            5,
+        );
 
         let r1 = catalog.resolve(name64("vice_gt_body"), Some("vice_gt_body"), None);
         assert_eq!(r1.source, TextureSourceKind::Embedded);
+        assert!(!r1.editable);
 
         let r2 = catalog.resolve(name64("vice_gt_normal"), Some("vice_gt_normal"), None);
         assert_eq!(r2.source, TextureSourceKind::CompanionZtd);
+        assert_eq!(r2.archive_path.as_deref(), Some("vehicles.rpf"));
+        assert_eq!(r2.texture_index, Some(1));
+        assert!(r2.editable);
 
         let r3 = catalog.resolve(name64("does_not_exist"), Some("does_not_exist"), None);
         assert_eq!(r3.source, TextureSourceKind::Fallback);
@@ -1424,11 +1625,13 @@ mod tests {
             available_rims: vec![rim_info.clone()],
             rim_override: None,
             export_options: None,
+            collision: None,
         })
         .unwrap();
         assert!(raw_payload.is_vehicle);
         assert_eq!(raw_payload.bones.len(), 11);
         assert_eq!(raw_payload.liveries.len(), 1);
+        assert!(raw_payload.materials[0].diffuse_link.is_some());
         let raw_json = parse_glb_json(&raw_glb);
         assert!(raw_json["materials"].as_array().unwrap().len() >= 5);
         assert!(!raw_json["images"].as_array().unwrap().is_empty());
@@ -1459,6 +1662,7 @@ mod tests {
             available_rims: vec![rim_info.clone()],
             rim_override: Some((&rim_info, &wheel_mesh.drawables[0])),
             export_options: Some(&opts),
+            collision: None,
         })
         .unwrap();
         let asm_json = parse_glb_json(&asm_glb);

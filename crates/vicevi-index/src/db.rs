@@ -627,7 +627,7 @@ impl IndexDb {
         max_decoded_size: u64,
     ) -> IndexResult<Vec<HarvestableEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.virtual_path, a.disk_path, e.name64_hex, e.type_id, e.asset_kind, e.decoded_size
+            "SELECT a.virtual_path, a.disk_path, e.display_name, e.name64_hex, e.type_id, e.asset_kind, e.decoded_size
              FROM entries e
              JOIN archives a ON a.id = e.archive_id
              WHERE a.status = 'ok'
@@ -640,13 +640,15 @@ impl IndexDb {
         let mapped = stmt.query_map(params![max_i64], |r| {
             let arch_vpath: String = r.get(0)?;
             let disk_path: String = r.get(1)?;
-            let n64_hex: String = r.get(2)?;
-            let type_id: i64 = r.get(3)?;
-            let asset_kind: String = r.get(4)?;
-            let decoded_size: i64 = r.get(5)?;
+            let display_name: String = r.get(2)?;
+            let n64_hex: String = r.get(3)?;
+            let type_id: i64 = r.get(4)?;
+            let asset_kind: String = r.get(5)?;
+            let decoded_size: i64 = r.get(6)?;
             Ok((
                 arch_vpath,
                 disk_path,
+                display_name,
                 n64_hex,
                 type_id,
                 asset_kind,
@@ -655,7 +657,8 @@ impl IndexDb {
         })?;
         let mut out = Vec::new();
         for row in mapped {
-            let (arch_vpath, disk_path, n64_hex, type_id, asset_kind, decoded_size) = row?;
+            let (arch_vpath, disk_path, display_name, n64_hex, type_id, asset_kind, decoded_size) =
+                row?;
             let Ok(h64) = u64::from_str_radix(
                 n64_hex.trim_start_matches("0x").trim_start_matches("0X"),
                 16,
@@ -665,6 +668,7 @@ impl IndexDb {
             out.push(HarvestableEntry {
                 archive_virtual_path: arch_vpath,
                 disk_path,
+                display_name,
                 name64: h64,
                 type_id: type_id.clamp(0, 255) as u8,
                 asset_kind,
@@ -679,6 +683,7 @@ impl IndexDb {
 pub struct HarvestableEntry {
     pub archive_virtual_path: String,
     pub disk_path: String,
+    pub display_name: String,
     pub name64: u64,
     pub type_id: u8,
     pub asset_kind: String,

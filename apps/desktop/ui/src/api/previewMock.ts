@@ -2196,6 +2196,30 @@ export const previewMock = {
     data_base64: state.getWav(),
   }),
 
+  exportAllAudioStreams: async (destDir: string) => ({
+    exported: 2,
+    failed: 0,
+    skipped: 0,
+    dest_dir: destDir,
+    warnings: [],
+  }),
+
+  findEntry: async (
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number | null
+  ): Promise<EntryRow | null> => {
+    const lower = entryName64Hex.toLowerCase();
+    return (
+      mockEntries.find(
+        (e) =>
+          e.archive_path === archiveVirtualPath &&
+          e.name64_hex.toLowerCase() === lower &&
+          (typeId === null || e.type_id === typeId)
+      ) ?? null
+    );
+  },
+
   listArchiveEntriesPaged: async (
     _profileId: string,
     archiveVirtualPath: string,
@@ -2648,7 +2672,41 @@ export const previewMock = {
         { id: "part_extra_1", name: "extra_1", bone_name: "extra_1", category: "extra", default_visible: true, triangle_count: 12 },
       ],
       materials: [
-        { index: 0, name: "d0_shader0_paint", role: "paint", diffuse_source: "companion_ztd", normal_source: "companion_ztd", roughness_source: "companion_ztd", diffuse_name: "vice_gt_body", bcpack_blocked: false },
+        {
+          index: 0,
+          name: "d0_shader0_paint",
+          role: "paint",
+          diffuse_source: "companion_ztd",
+          normal_source: "companion_ztd",
+          roughness_source: "companion_ztd",
+          diffuse_name: "vice_gt_body",
+          bcpack_blocked: false,
+          diffuse_link: {
+            slot: "diffuse",
+            source: "companion_ztd",
+            texture_name: "vice_gt_body",
+            archive_path: "x64/levels/leonida/vehicles.rpf",
+            entry_name64_hex: "0x7c10ab0022990005",
+            entry_type_id: 5,
+            entry_display_name: "vehicles/vice_gt.ztd",
+            texture_index: 0,
+            bcpack_blocked: false,
+            editable: true,
+          },
+          normal_link: {
+            slot: "normal",
+            source: "companion_ztd",
+            texture_name: "vice_gt_normal",
+            archive_path: "x64/levels/leonida/vehicles.rpf",
+            entry_name64_hex: "0x7c10ab0022990005",
+            entry_type_id: 5,
+            entry_display_name: "vehicles/vice_gt.ztd",
+            texture_index: 1,
+            bcpack_blocked: false,
+            editable: true,
+          },
+          roughness_link: null,
+        },
         { index: 1, name: "d0_shader1_glass", role: "glass", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
         { index: 2, name: "d0_shader2_trim", role: "trim", diffuse_source: "fallback", normal_source: "fallback", roughness_source: "fallback", diffuse_name: null, bcpack_blocked: false },
         { index: 3, name: "d0_shader3_wheel", role: "wheel", diffuse_source: "companion_ztd", normal_source: "fallback", roughness_source: "fallback", diffuse_name: "vehshare_tire", bcpack_blocked: false },
@@ -2666,6 +2724,50 @@ export const previewMock = {
       bcpack_missing: false,
       bcpack_missing_count: 0,
       texture_sources: { embedded: 0, companion_ztd: 4, ttpf: 0, fallback: 0, bcpack_blocked: 0 },
+      collision: {
+        source_name: "vehicles/vice_gt.zbn",
+        bound_count: 1,
+        shape_count: 2,
+        vertex_count: 16,
+        edge_count: 24,
+        aabb_min: [-1.05, 0.05, -2.2],
+        aabb_max: [1.05, 1.25, 2.2],
+        is_z_up: false,
+        shapes: [
+          {
+            index: 0,
+            kind: "Box",
+            raw_type: 3,
+            aabb_min: [-1.05, 0.12, -2.2],
+            aabb_max: [1.05, 0.72, 2.2],
+            radius: 2.5,
+            vertex_count: 8,
+            edge_count: 12,
+            child_count: 0,
+            is_aabb_fallback: false,
+          },
+          {
+            index: 1,
+            kind: "Box",
+            raw_type: 3,
+            aabb_min: [-0.82, 0.72, -1.05],
+            aabb_max: [0.82, 1.25, 0.65],
+            radius: 1.3,
+            vertex_count: 8,
+            edge_count: 12,
+            child_count: 0,
+            is_aabb_fallback: false,
+          },
+        ],
+        wireframe_segments: [
+          -1.05, 0.12, -2.2, 1.05, 0.12, -2.2, 1.05, 0.12, -2.2, 1.05, 0.12, 2.2,
+          1.05, 0.12, 2.2, -1.05, 0.12, 2.2, -1.05, 0.12, 2.2, -1.05, 0.12, -2.2,
+          -1.05, 0.72, -2.2, 1.05, 0.72, -2.2, 1.05, 0.72, -2.2, 1.05, 0.72, 2.2,
+          1.05, 0.72, 2.2, -1.05, 0.72, 2.2, -1.05, 0.72, 2.2, -1.05, 0.72, -2.2,
+          -1.05, 0.12, -2.2, -1.05, 0.72, -2.2, 1.05, 0.12, -2.2, 1.05, 0.72, -2.2,
+          1.05, 0.12, 2.2, 1.05, 0.72, 2.2, -1.05, 0.12, 2.2, -1.05, 0.72, 2.2,
+        ],
+      },
     };
   },
 

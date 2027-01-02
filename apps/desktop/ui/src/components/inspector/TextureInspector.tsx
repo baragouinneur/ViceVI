@@ -61,6 +61,8 @@ interface TextureInspectorProps {
   onPageTextures?: (newOffset: number) => void;
   onActiveIndexChange?: (idx: number) => void;
   onAutoResizeChange?: (enabled: boolean) => void;
+  requestedTextureIndex?: number | null;
+  requestedTextureNonce?: number;
 }
 
 export const TextureInspector: React.FC<TextureInspectorProps> = ({
@@ -82,6 +84,8 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
   onPageTextures,
   onActiveIndexChange,
   onAutoResizeChange,
+  requestedTextureIndex = null,
+  requestedTextureNonce = 0,
 }) => {
   const { t } = useI18n();
   const [activeIdx, setActiveIdx] = useState(0);
@@ -121,15 +125,21 @@ export const TextureInspector: React.FC<TextureInspectorProps> = ({
     activeMip === 0 ? tex?.note ?? null : cachedMip?.note ?? null;
 
   useEffect(() => {
-    setActiveIdx(0);
+    const requestedLocal =
+      requestedTextureIndex != null &&
+      requestedTextureIndex >= offset &&
+      requestedTextureIndex < offset + textures.length
+        ? requestedTextureIndex - offset
+        : 0;
+    setActiveIdx(requestedLocal);
     setChannel("RGBA");
     setActiveMip(0);
     setMipCache({});
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setConfirmRemove(false);
-    onActiveIndexChange?.(offset);
-  }, [textures, offset, onActiveIndexChange]);
+    onActiveIndexChange?.(offset + requestedLocal);
+  }, [textures, offset, onActiveIndexChange, requestedTextureIndex, requestedTextureNonce]);
 
   useEffect(() => {
     setActiveMip(0);

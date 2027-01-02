@@ -190,7 +190,7 @@ describe("Inspectors and ArchiveInspectModal", () => {
       />
     );
 
-    const slider = screen.getByRole("slider");
+    const slider = screen.getByRole("slider", { name: "Waveform scrubber" });
     expect(slider).toHaveAttribute("aria-valuenow", "0");
 
     fireEvent.keyDown(slider, { key: "ArrowRight" });

@@ -157,6 +157,8 @@ interface ExplorerViewProps {
   ) => Promise<void>;
   onRemoveZtdTexture?: (textureIndex: number) => Promise<void>;
   onPageTextures: (newOffset: number) => void;
+  requestedTextureIndex?: number | null;
+  requestedTextureNonce?: number;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
   onActiveTextureIndexChange?: (idx: number) => void;
@@ -175,10 +177,12 @@ interface ExplorerViewProps {
   researchMode?: boolean;
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+  onExportAllAudioStreams?: () => Promise<void>;
   onOpenExpandedModel: () => void;
   activeLod?: number;
   onSelectLod?: (lod: number) => void;
   onOpenModManager: () => void;
+  onOpenHarvester?: () => void;
   onReindex: () => void;
   onLoadBcpackTables?: () => Promise<void>;
 }
@@ -193,6 +197,7 @@ function EntryIcon({ kind, className }: { kind: AssetKind; className?: string })
     case "drawable":
     case "drawable_dict":
     case "fragment":
+    case "collision":
       return <Box size={15} className={className} color="var(--accent)" />;
     case "audio_awc":
       return <Volume2 size={15} className={className} color="var(--green)" />;
@@ -234,7 +239,12 @@ function matchesCategory(entry: EntryRow, cat: CategoryFilter): boolean {
     case "textures":
       return entry.asset_kind === "texture_dict" || entry.asset_kind === "texture_store";
     case "models":
-      return entry.asset_kind === "drawable" || entry.asset_kind === "drawable_dict" || entry.asset_kind === "fragment";
+      return (
+        entry.asset_kind === "drawable" ||
+        entry.asset_kind === "drawable_dict" ||
+        entry.asset_kind === "fragment" ||
+        entry.asset_kind === "collision"
+      );
     case "audio":
       return entry.asset_kind === "audio_awc";
     case "metadata":
@@ -352,6 +362,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   onOpenModManager,
   onReindex,
   onLoadBcpackTables,
+  requestedTextureIndex,
+  requestedTextureNonce,
+  onExportAllAudioStreams,
+  onOpenHarvester,
 }) => {
   const { t, locale } = useI18n();
   const [category, setCategory] = useState<CategoryFilter>("all");
@@ -1902,6 +1916,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             onSelectLod={onSelectLod}
             onOpenModManager={onOpenModManager}
             onLoadBcpackTables={onLoadBcpackTables}
+            requestedTextureIndex={requestedTextureIndex}
+            requestedTextureNonce={requestedTextureNonce}
+            onExportAllAudioStreams={onExportAllAudioStreams}
+            onOpenHarvester={onOpenHarvester}
           />
         )}
       </div>

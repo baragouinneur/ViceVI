@@ -1,14 +1,28 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Download, Pause, Play, Repeat, Upload } from "lucide-react";
+import { Download, FolderDown, Pause, Play, Repeat, Upload, Volume1, Volume2, VolumeX } from "lucide-react";
 import { pickFileDialog } from "../../api/dialogs";
 import { useI18n } from "../../i18n";
 import type { AwcStreamSummary, ExportedAudioStream } from "../../types/vicevi";
 import { base64ToBytes, formatDuration, triggerDownloadBytes } from "../../utils/format";
 
+const VOLUME_STORAGE_KEY = "vicevi.audio.volume";
+
+function readInitialVolume(): number {
+  try {
+    const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw === null) return 0.85;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0.85;
+  } catch {
+    return 0.85;
+  }
+}
+
 interface AudioInspectorProps {
   streams: AwcStreamSummary[];
   dragActive?: boolean;
   onExportStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+  onExportAllStreams?: () => Promise<void>;
   onReplaceStreamWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onActiveStreamChange?: (streamIndex: number) => void;
 }
@@ -17,6 +31,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
   streams,
   dragActive = false,
   onExportStream,
+  onExportAllStreams,
   onReplaceStreamWav,
   onActiveStreamChange,
 }) => {
@@ -24,8 +39,11 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
   const [activeIdx, setActiveIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(false);
+  const [volume, setVolume] = useState<number>(readInitialVolume);
+  const [muted, setMuted] = useState(false);
   const [progress, setProgress] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [exportingAll, setExportingAll] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const urlRef = useRef<string | null>(null);
@@ -35,6 +53,18 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
   useEffect(() => {
     if (stream) onActiveStreamChange?.(stream.index);
   }, [stream, onActiveStreamChange]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VOLUME_STORAGE_KEY, String(volume));
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+    if (audioRef.current) {
+      audioRef.current.volume = volume;
+      audioRef.current.muted = muted;
+    }
+  }, [volume, muted]);
 
   const stopAndCleanup = () => {
     if (audioRef.current) {
@@ -70,7 +100,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
       return;
     }
     if (audioRef.current) {
-      await audioRef.current.play().catch(() => {});
+      await audioRef.current.play()?.catch(() => {});
       setPlaying(true);
       return;
     }
@@ -85,6 +115,8 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
       urlRef.current = url;
       const el = new Audio(url);
       el.loop = loop;
+      el.volume = volume;
+      el.muted = muted;
       el.ontimeupdate = () => {
         if (el.duration > 0) setProgress(el.currentTime / el.duration);
       };
@@ -93,7 +125,7 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
         setProgress(0);
       };
       audioRef.current = el;
-      await el.play().catch(() => {});
+      await el.play()?.catch(() => {});
       setPlaying(true);
     } finally {
       setLoading(false);
@@ -258,9 +290,58 @@ export const AudioInspector: React.FC<AudioInspectorProps> = ({
           </button>
         </div>
 
-        <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload}>
-          <Download size={12} /> .{stream.export_ext}
+        <div style={{ display: "inline-flex", gap: 6 }}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownload}>
+            <Download size={12} /> .{stream.export_ext}
+          </button>
+          {onExportAllStreams && streams.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={exportingAll}
+              onClick={() => {
+                setExportingAll(true);
+                void onExportAllStreams().finally(() => setExportingAll(false));
+              }}
+            >
+              <FolderDown size={12} /> {t("audio.exportAll")}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="audio-volume-row">
+        <button
+          type="button"
+          className="btn-icon btn-icon-sm"
+          title={muted ? t("audio.unmute") : t("audio.mute")}
+          aria-label={muted ? t("audio.unmute") : t("audio.mute")}
+          onClick={() => setMuted((m) => !m)}
+        >
+          {muted || volume === 0 ? (
+            <VolumeX size={13} />
+          ) : volume < 0.5 ? (
+            <Volume1 size={13} />
+          ) : (
+            <Volume2 size={13} />
+          )}
         </button>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          aria-label={t("audio.volume")}
+          value={muted ? 0 : volume}
+          onChange={(e) => {
+            const next = Number(e.target.value);
+            setVolume(next);
+            if (next > 0 && muted) setMuted(false);
+          }}
+        />
+        <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--muted)", width: 34, textAlign: "right" }}>
+          {Math.round((muted ? 0 : volume) * 100)}%
+        </span>
       </div>
 
       <div className={`dropzone-hint ${dragActive ? "drag-active" : ""}`}>

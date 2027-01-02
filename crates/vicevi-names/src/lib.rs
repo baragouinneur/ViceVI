@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use thiserror::Error;
 use vicevi_crypto::PlatformProfile;
-use vicevi_rpf9::{joaat, name64};
+use vicevi_rpf9::{joaat, joaat_raw, name64};
 
 #[derive(Debug, Error)]
 pub enum NameError {
@@ -81,14 +81,32 @@ impl NameRegistry {
     /// Also hashes the extension-stripped stem when the input ends with a known extension
     /// so typed RPF9 entries (which store hashes without extensions) resolve cleanly.
     pub fn insert_dictionary_name(&mut self, name: &str) {
-        let stem = normalize_stem(name);
+        let raw = name.trim();
+        let stem = normalize_stem(raw);
         if stem.is_empty() {
             return;
         }
         let h64 = name64(&stem);
         let j = joaat(stem.as_bytes());
+        let is_ident = !raw.contains('/') && !raw.contains('\\');
+        let display_j = if is_ident { raw } else { stem.as_str() };
         self.dict_name64.entry(h64).or_insert_with(|| stem.clone());
-        self.dict_joaat.entry(j).or_insert_with(|| stem.clone());
+        match self.dict_joaat.entry(j) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(display_j.to_string());
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if is_ident && raw != stem && e.get() == &stem {
+                    *e.get_mut() = raw.to_string();
+                }
+            }
+        }
+        if is_ident && raw != stem {
+            let j_raw = joaat_raw(raw.as_bytes());
+            self.dict_joaat
+                .entry(j_raw)
+                .or_insert_with(|| raw.to_string());
+        }
         if let Some((no_ext, ext)) = stem.rsplit_once('.') {
             if !no_ext.is_empty() && !ext.contains('/') {
                 let s_h64 = name64(no_ext);
@@ -105,16 +123,34 @@ impl NameRegistry {
 
     /// Insert a locally harvested name (derived strictly from user's own game files).
     pub fn insert_harvested_name(&mut self, name: &str) {
-        let stem = normalize_stem(name);
+        let raw = name.trim();
+        let stem = normalize_stem(raw);
         if stem.is_empty() {
             return;
         }
         let h64 = name64(&stem);
         let j = joaat(stem.as_bytes());
+        let is_ident = !raw.contains('/') && !raw.contains('\\');
+        let display_j = if is_ident { raw } else { stem.as_str() };
         self.harvested_name64
             .entry(h64)
             .or_insert_with(|| stem.clone());
-        self.harvested_joaat.entry(j).or_insert(stem);
+        match self.harvested_joaat.entry(j) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(display_j.to_string());
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if is_ident && raw != stem && e.get() == &stem {
+                    *e.get_mut() = raw.to_string();
+                }
+            }
+        }
+        if is_ident && raw != stem {
+            let j_raw = joaat_raw(raw.as_bytes());
+            self.harvested_joaat
+                .entry(j_raw)
+                .or_insert_with(|| raw.to_string());
+        }
     }
 
     /// Set or clear a custom user label (highest precedence).
@@ -259,11 +295,52 @@ impl NameRegistry {
                         }
                         let h64 = name64(&stem);
                         let j = joaat(stem.as_bytes());
-                        if (target_name64.contains(&h64) || target_joaat.contains(&j))
-                            && !self.harvested_name64.contains_key(&h64)
-                        {
-                            self.harvested_name64.insert(h64, stem.clone());
-                            self.harvested_joaat.insert(j, stem);
+                        let is_ident = !candidate.contains('/') && !candidate.contains('\\');
+                        let display_j = if is_ident {
+                            candidate.as_str()
+                        } else {
+                            stem.as_str()
+                        };
+                        let hit64 = target_name64.contains(&h64);
+                        let hit_j = target_joaat.contains(&j);
+                        let mut matched_any = false;
+                        if hit64 || hit_j {
+                            let ins64 = if let std::collections::hash_map::Entry::Vacant(e) =
+                                self.harvested_name64.entry(h64)
+                            {
+                                e.insert(stem.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            let ins_j = match self.harvested_joaat.entry(j) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(display_j.to_string());
+                                    hit_j
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    if is_ident && candidate != stem && e.get() == &stem {
+                                        *e.get_mut() = candidate.clone();
+                                    }
+                                    false
+                                }
+                            };
+                            if ins64 || ins_j {
+                                matched_any = true;
+                            }
+                        }
+                        if is_ident && candidate != stem {
+                            let j_raw = joaat_raw(candidate.as_bytes());
+                            if target_joaat.contains(&j_raw) {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    self.harvested_joaat.entry(j_raw)
+                                {
+                                    e.insert(candidate.clone());
+                                    matched_any = true;
+                                }
+                            }
+                        }
+                        if matched_any {
                             added += 1;
                         }
                     }
@@ -349,6 +426,22 @@ impl NameRegistry {
             .or_else(|| self.harvested_joaat.get(&joaat_hash))
             .or_else(|| self.dict_joaat.get(&joaat_hash))
             .map(String::as_str)
+    }
+
+    pub fn resolve_hash64_only(&self, hash64: u64) -> Option<&str> {
+        self.custom_name64
+            .get(&hash64)
+            .or_else(|| self.harvested_name64.get(&hash64))
+            .or_else(|| self.dict_name64.get(&hash64))
+            .map(String::as_str)
+    }
+
+    pub fn has_resolved_joaat(&self, joaat_hash: u32) -> bool {
+        self.resolve_hash_only(joaat_hash).is_some()
+    }
+
+    pub fn has_resolved_name64(&self, hash64: u64) -> bool {
+        self.resolve_hash64_only(hash64).is_some()
     }
 
     /// Persist harvested names and custom labels (or full registry) as JSON.
@@ -566,6 +659,56 @@ mod tests {
             reg_tsv
                 .resolve(name64("audio/siren_loop"), None, 0xFF, &p)
                 .is_resolved
+        );
+    }
+
+    #[test]
+    fn mixed_case_joaat_and_independent_targets() {
+        let mut reg = NameRegistry::new();
+        let j_ci = joaat(b"DemoRoot");
+        let j_raw = joaat_raw(b"DemoRoot");
+        assert_ne!(j_ci, j_raw);
+        let h_shared = name64("demoroot");
+        let mut t64 = HashSet::new();
+        let mut tj = HashSet::new();
+        tj.insert(j_ci);
+        tj.insert(j_raw);
+        let added = reg.harvest_from_bytes(b"<node name=\"DemoRoot\" />", &t64, &tj);
+        assert!(added >= 1);
+        assert_eq!(reg.resolve_hash_only(j_ci), Some("DemoRoot"));
+        assert_eq!(reg.resolve_hash_only(j_raw), Some("DemoRoot"));
+        assert!(reg.has_resolved_joaat(j_ci));
+        assert!(reg.has_resolved_joaat(j_raw));
+        assert!(reg.has_resolved_name64(h_shared));
+
+        // Even if name64 already exists, an independent target_joaat still matches.
+        let mut reg2 = NameRegistry::new();
+        reg2.harvest_from_bytes(
+            b"target_only",
+            &HashSet::from([name64("target_only")]),
+            &HashSet::new(),
+        );
+        let j_only = joaat(b"target_only");
+        // Insert a second case-preserved variant sharing the same lowercase stem.
+        t64.clear();
+        let j_mixed = joaat_raw(b"Target_Only");
+        assert!(reg2.harvest_from_bytes(b"Target_Only", &t64, &HashSet::from([j_mixed])) >= 1);
+        assert_eq!(reg2.resolve_hash_only(j_mixed), Some("Target_Only"));
+        assert!(reg2.has_resolved_joaat(j_only));
+
+        let mut reg3 = NameRegistry::new();
+        reg3.insert_dictionary_name("CustomStruct");
+        assert_eq!(
+            reg3.resolve_hash_only(joaat(b"CustomStruct")),
+            Some("CustomStruct")
+        );
+        assert_eq!(
+            reg3.resolve_hash_only(joaat_raw(b"CustomStruct")),
+            Some("CustomStruct")
+        );
+        assert_eq!(
+            reg3.resolve_hash64_only(name64("customstruct")),
+            Some("customstruct")
         );
     }
 }

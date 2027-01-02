@@ -42,6 +42,7 @@ import type {
   ProfileValidation,
   SearchResultPage,
   SortDir,
+  StudioTextureLink,
   TextureMipPreview,
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
@@ -127,6 +128,10 @@ export function App() {
   const [droppedDictPath, setDroppedDictPath] = useState<string | null>(null);
 
   const pendingBookmarkEntryRef = useRef<string | null>(null);
+  const [requestedTextureIndex, setRequestedTextureIndex] = useState<number | null>(null);
+  const [requestedTextureNonce, setRequestedTextureNonce] = useState(0);
+  const pendingTextureJumpRef = useRef<{ key: string; offset: number; index: number } | null>(null);
+  const skipNextAutoSelectArchiveRef = useRef<string | null>(null);
   const {
     favorites,
     recents,
@@ -446,6 +451,10 @@ export function App() {
         setEntries(page.items);
         setTotalInArchive(page.total_in_archive);
         setHasMore(page.has_more);
+        if (skipNextAutoSelectArchiveRef.current === selectedArchivePath) {
+          skipNextAutoSelectArchiveRef.current = null;
+          return;
+        }
         const first = page.items[0] ?? null;
         setSelectedEntry(first);
         setSelectedEntryIds(first ? new Set([first.id]) : new Set());
@@ -523,7 +532,20 @@ export function App() {
   );
 
   useEffect(() => {
+    const key = selectedEntry
+      ? `${selectedEntry.archive_path}::${selectedEntry.name64_hex}::${selectedEntry.type_id}`
+      : null;
+    if (selectedEntry && pendingTextureJumpRef.current && pendingTextureJumpRef.current.key === key) {
+      const pending = pendingTextureJumpRef.current;
+      pendingTextureJumpRef.current = null;
+      setPreviewLod(0);
+      void loadPreview(selectedEntry, 0, pending.offset, 0);
+      setRequestedTextureIndex(pending.index);
+      setRequestedTextureNonce((n) => n + 1);
+      return;
+    }
     setPreviewLod(0);
+    setRequestedTextureIndex(null);
     void loadPreview(selectedEntry, 0, undefined, 0);
   }, [selectedEntry, loadPreview]);
 
@@ -1173,6 +1195,107 @@ export function App() {
     [activeProfile, selectedEntry, loadPreview, pushToast, t]
   );
 
+  const handleJumpToLinkedTexture = useCallback(
+    async (link: StudioTextureLink) => {
+      if (!activeProfile || !link.archive_path || !link.entry_name64_hex) return;
+      try {
+        const target = await viceviApi.findEntry(
+          activeProfile.id,
+          link.archive_path,
+          link.entry_name64_hex,
+          link.entry_type_id
+        );
+        if (!target) {
+          pushToast("warn", t("toast.textureLinkNotFound"));
+          return;
+        }
+        const texIdx = link.texture_index ?? 0;
+        const pageOffset = Math.floor(texIdx / 64) * 64;
+        const key = `${target.archive_path}::${target.name64_hex}::${target.type_id}`;
+        setExpandedModelOpen(false);
+        setView("explorer");
+        setRightPaneOpen(true);
+
+        const isAlreadySelected =
+          selectedEntry &&
+          selectedEntry.archive_path === target.archive_path &&
+          selectedEntry.name64_hex === target.name64_hex &&
+          selectedEntry.type_id === target.type_id;
+
+        if (isAlreadySelected) {
+          void loadPreview(target, 0, pageOffset, 0);
+          setRequestedTextureIndex(texIdx);
+          setRequestedTextureNonce((n) => n + 1);
+        } else {
+          pendingTextureJumpRef.current = { key, offset: pageOffset, index: texIdx };
+          if (selectedArchivePath !== target.archive_path) {
+            skipNextAutoSelectArchiveRef.current = target.archive_path;
+            navigateArchive(target.archive_path);
+          }
+          setSelectedEntry(target);
+          setSelectedEntryIds(new Set([target.id]));
+        }
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+    },
+    [activeProfile, selectedEntry, selectedArchivePath, loadPreview, navigateArchive, pushToast, t]
+  );
+
+  const handleReplaceLinkedTexture = useCallback(
+    async (link: StudioTextureLink): Promise<boolean> => {
+      if (!activeProfile || !link.archive_path || !link.entry_name64_hex) return false;
+      const sourceFile = await pickFileDialog(t("studio.replaceTexture"), [
+        { name: "Textures", extensions: ["png", "dds"] },
+      ]);
+      if (!sourceFile) return false;
+      try {
+        const res = await viceviApi.stageTextureReplace(
+          activeProfile.id,
+          link.archive_path,
+          link.entry_display_name ?? link.texture_name,
+          link.entry_name64_hex,
+          link.entry_type_id ?? 5,
+          link.texture_index ?? 0,
+          sourceFile,
+          true
+        );
+        setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
+        pushToast(
+          res.auto_enabled_edit_mode ? "warn" : "success",
+          res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk")
+        );
+        if (res.warning) pushToast("warn", res.warning);
+        return true;
+      } catch (err) {
+        pushToast("error", String(err));
+        return false;
+      }
+    },
+    [activeProfile, pushToast, t]
+  );
+
+  const handleExportAllAudioStreams = useCallback(async () => {
+    if (!activeProfile || !selectedEntry) return;
+    const destDir = await pickFolderDialog(t("audio.exportAllTitle"));
+    if (!destDir) return;
+    try {
+      const res = await viceviApi.exportAllAudioStreams(
+        activeProfile.id,
+        selectedEntry.archive_path,
+        selectedEntry.name64_hex,
+        selectedEntry.type_id,
+        destDir
+      );
+      pushToast(
+        res.failed > 0 ? "warn" : "success",
+        `${t("toast.exportAllAudioDone")} ${res.exported} (${res.failed} err${res.skipped > 0 ? `, ${res.skipped} skip` : ""})`
+      );
+    } catch (err) {
+      pushToast("error", `${t("toast.exportAllAudioFailed")} ${String(err)}`);
+    }
+  }, [activeProfile, selectedEntry, pushToast, t]);
+
   const handleReplaceAudioWav = useCallback(
     async (streamIndex: number, wavFilePath: string) => {
       if (!activeProfile || !selectedEntry) return;
@@ -1803,6 +1926,10 @@ export function App() {
           onReindex={() => void handleStartIndex(true)}
           researchMode={researchMode}
           onLoadBcpackTables={handleLoadBcpackTables}
+          requestedTextureIndex={requestedTextureIndex}
+          requestedTextureNonce={requestedTextureNonce}
+          onExportAllAudioStreams={handleExportAllAudioStreams}
+          onOpenHarvester={() => setHarvestOpen(true)}
         />
       )}
 
@@ -2040,6 +2167,7 @@ export function App() {
                 [t("shortcuts.navHistory"), "Alt+← / Alt+→"],
                 [t("shortcuts.navUp"), "Backspace / Alt+↑"],
                 [t("shortcuts.quickPreview"), "Space"],
+                [t("shortcuts.findReplace"), "Ctrl+F / Ctrl+H"],
               ].map(([label, key]) => (
                 <div key={label} className="kv-row" style={{ padding: "5px 2px" }}>
                   <span style={{ fontSize: 12.5 }}>{label}</span>
@@ -2184,6 +2312,8 @@ export function App() {
             initialLod={previewLod}
             onClose={() => setExpandedModelOpen(false)}
             onLoadBcpackTables={handleLoadBcpackTables}
+            onInspectTexture={handleJumpToLinkedTexture}
+            onReplaceTextureLink={handleReplaceLinkedTexture}
             onToast={pushToast}
           />
         </Suspense>

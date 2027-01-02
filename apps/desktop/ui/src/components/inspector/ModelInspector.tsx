@@ -31,13 +31,17 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
 }) => {
   const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement>(null);
-  const [wireframe, setWireframe] = useState(false);
+  const [wireframe, setWireframe] = useState(Boolean(summary.is_collision));
   const [showBox, setShowBox] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [resetNonce, setResetNonce] = useState(0);
 
   const modelRootRef = useRef<THREE.Object3D | null>(null);
   const boxHelperRef = useRef<THREE.BoxHelper | null>(null);
+
+  useEffect(() => {
+    setWireframe(Boolean(summary.is_collision));
+  }, [glbBase64, summary.is_collision]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -214,6 +218,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   const lodCount = summary.lod_count ?? 1;
   const boneCount = summary.bone_count ?? 0;
   const matCount = summary.material_count ?? 0;
+  const collisionShapeCount = summary.collision_shape_count ?? 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -234,8 +239,13 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       </div>
 
       {/* Telemetry pills */}
-      {(lodCount > 1 || boneCount > 0 || matCount > 0) && (
+      {(lodCount > 1 || boneCount > 0 || matCount > 0 || (summary.is_collision && collisionShapeCount > 0)) && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          {summary.is_collision && collisionShapeCount > 0 && (
+            <span className="pill pill-accent pill-mono">
+              {collisionShapeCount} {t("model.collisionShapes")}
+            </span>
+          )}
           {lodCount > 1 && (
             <span className="pill pill-mono">
               {lodCount} {t("model.lod")}
