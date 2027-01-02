@@ -16,8 +16,8 @@ pub use diagnostic::{
     ExecutableDiagnostic, RetailDiagnosticReport,
 };
 pub use harvester::{
-    run_harvest, HarvestConfig, HarvestHandle, HarvestProgress, HarvestProgressSink, HarvestStats,
-    NoopHarvestSink,
+    harvest_psin_hashes_local, run_harvest, HarvestConfig, HarvestHandle, HarvestProgress,
+    HarvestProgressSink, HarvestStats, NoopHarvestSink,
 };
 pub use indexer::{
     run_index, IndexConfig, IndexHandle, IndexProgress, IndexState, NoopProgressSink, ProgressSink,

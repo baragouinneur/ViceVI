@@ -5,11 +5,12 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
-use vicevi_assets::metadata::psin::PsinContainer;
+use vicevi_assets::metadata::psin::{PsinContainer, PsinResolutionStats};
 use vicevi_assets::metadata::rbf0::{rbf0_to_xml, xml_to_rbf0};
 use vicevi_assets::model::{
-    build_vehicle_studio_glb, decode_drawable_or_dict, decode_fragment, DecodedDrawable,
-    StudioBuildParams, StudioRimInfo, TextureCatalog, VehicleExportOptions, VehicleStudioPayload,
+    build_vehicle_studio_glb, collision_to_glb, decode_collision, decode_drawable_or_dict,
+    decode_fragment, CollisionOverlayData, DecodedDrawable, StudioBuildParams, StudioRimInfo,
+    TextureCatalog, TtpfCatalogSource, VehicleExportOptions, VehicleStudioPayload,
 };
 use vicevi_assets::raw::inspect_raw;
 use vicevi_assets::research::{inspect_research, ResearchReport};
@@ -25,11 +26,11 @@ use vicevi_assets::{
 use vicevi_crypto::{PlatformKind, PlatformProfile};
 use vicevi_fixtures::generate_synthetic_game_dir;
 use vicevi_index::{
-    auto_detect_installations, run_harvest, run_index, search_entries as run_search, ArchiveRow,
-    DetectedInstallation, EntryListPage, EntryRow, EntrySortField, HarvestConfig, HarvestHandle,
-    HarvestProgress, HarvestProgressSink, IndexConfig, IndexDb, IndexHandle, IndexProgress,
-    ProfileStoreData, ProfileValidation, ProgressSink, SearchQuery, SearchResultPage, SortDir,
-    LOOSE_FILES_ARCHIVE,
+    auto_detect_installations, harvest_psin_hashes_local, run_harvest, run_index,
+    search_entries as run_search, ArchiveRow, DetectedInstallation, EntryListPage, EntryRow,
+    EntrySortField, HarvestConfig, HarvestHandle, HarvestProgress, HarvestProgressSink,
+    IndexConfig, IndexDb, IndexHandle, IndexProgress, ProfileStoreData, ProfileValidation,
+    ProgressSink, SearchQuery, SearchResultPage, SortDir, LOOSE_FILES_ARCHIVE,
 };
 use vicevi_mods::{
     apply_patch, parse_archive_chain, sha256_hex, ApplyPresetResult, ChangeSetState, DeployOptions,
@@ -639,6 +640,72 @@ fn read_bounded_slice_at(
     Ok((buf, total))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_psin_with_auto_harvest(
+    state: &AppState,
+    prof: &vicevi_index::GameProfile,
+    pdir: &std::path::Path,
+    db_path: &std::path::Path,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    current_archive: Option<&str>,
+    psin: &PsinContainer,
+) -> (String, PsinResolutionStats) {
+    let (h64_all, hj_all) = psin.collect_hashes();
+    let (unres64, unres_j) = {
+        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+        let u64s: std::collections::HashSet<u64> = h64_all
+            .iter()
+            .copied()
+            .filter(|h| !guard.has_resolved_name64(*h))
+            .collect();
+        let ujs: std::collections::HashSet<u32> = hj_all
+            .iter()
+            .copied()
+            .filter(|h| !guard.has_resolved_joaat(*h))
+            .collect();
+        (u64s, ujs)
+    };
+
+    let (need64, need_j) = {
+        let mut cache = state
+            .psin_auto_harvested
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(prof.id.clone()).or_default();
+        let n64: std::collections::HashSet<u64> =
+            unres64.into_iter().filter(|h| entry.0.insert(*h)).collect();
+        let nj: std::collections::HashSet<u32> =
+            unres_j.into_iter().filter(|h| entry.1.insert(*h)).collect();
+        (n64, nj)
+    };
+
+    let auto_harvested_now = if !need64.is_empty() || !need_j.is_empty() {
+        let mut guard = names.lock().unwrap_or_else(|e| e.into_inner());
+        let gained = harvest_psin_hashes_local(
+            prof,
+            db_path,
+            &mut guard,
+            keys,
+            current_archive,
+            &need64,
+            &need_j,
+        );
+        if gained > 0 {
+            let _ = guard.save_json(&pdir.join("names.json"));
+        }
+        gained
+    } else {
+        0
+    };
+
+    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stats = psin.resolution_stats(Some(&guard));
+    stats.auto_harvested_now = auto_harvested_now;
+    let xml = psin.to_xml(Some(&guard));
+    (xml, stats)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn preview_entry(
@@ -759,6 +826,7 @@ pub fn preview_entry(
                         language: lang.into(),
                         content: text,
                         line_count: lc,
+                        psin_stats: None,
                     },
                 })
             }
@@ -775,6 +843,7 @@ pub fn preview_entry(
                             language: "xml".into(),
                             content: xml,
                             line_count: lc,
+                            psin_stats: None,
                         },
                     })
                 }
@@ -798,8 +867,16 @@ pub fn preview_entry(
             AssetKind::MetadataPsin if data.starts_with(b"PSIN") => {
                 match PsinContainer::parse(&data) {
                     Ok(psin) => {
-                        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
-                        let xml = psin.to_xml(Some(&guard));
+                        let (xml, psin_stats) = resolve_psin_with_auto_harvest(
+                            &state,
+                            &prof,
+                            &pdir,
+                            &db_path,
+                            keys.as_ref(),
+                            &names,
+                            Some(LOOSE_FILES_ARCHIVE),
+                            &psin,
+                        );
                         let lc = xml.lines().count();
                         Ok(AssetPreview {
                             kind,
@@ -815,6 +892,7 @@ pub fn preview_entry(
                                 language: "xml".into(),
                                 content: xml,
                                 line_count: lc,
+                                psin_stats: Some(psin_stats),
                             },
                         })
                     }
@@ -1028,6 +1106,58 @@ pub fn preview_entry(
                 )),
             }
         }
+        AssetKind::Collision => {
+            let v_sz = staged_v_sz
+                .map(|v| (v & 0x7FFF_FFF0) as usize)
+                .unwrap_or_else(|| {
+                    entry
+                        .location
+                        .virtual_word
+                        .map(|w| (w & 0x7FFF_FFF0) as usize)
+                        .unwrap_or(0)
+                });
+            let disp = {
+                let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .resolve(entry.name64, entry.joaat, entry.location.type_id, &plat)
+                    .display_name
+            };
+            let is_dict = entry.location.type_id == 7;
+            match decode_collision(&data, v_sz, is_dict, &disp) {
+                Ok(decoded) => match collision_to_glb(&decoded) {
+                    Ok((glb, summary)) => Ok(AssetPreview {
+                        kind,
+                        coverage: SpecCoverage::Partial,
+                        editable: false,
+                        summary: format!(
+                            "Collision {} ({} shape(s), {} edge(s))",
+                            if is_dict { ".zbd" } else { ".zbn" },
+                            decoded.overlay.shape_count,
+                            decoded.overlay.edge_count
+                        ),
+                        warnings: Some(vec![
+                            "Collision bounds are read-only (.zbn/.zbd).".to_string()
+                        ]),
+                        payload: PreviewPayload::Model {
+                            summary,
+                            glb_base64: base64_encode(&glb),
+                        },
+                    }),
+                    Err(e) => Ok(raw_fallback(
+                        &data,
+                        entry.location.decoded_size,
+                        hex_offset,
+                        e.to_string(),
+                    )),
+                },
+                Err(e) => Ok(raw_fallback(
+                    &data,
+                    entry.location.decoded_size,
+                    hex_offset,
+                    e.to_string(),
+                )),
+            }
+        }
         AssetKind::Drawable | AssetKind::DrawableDict | AssetKind::Fragment => {
             let v_sz = staged_v_sz
                 .map(|v| (v & 0x7FFF_FFF0) as usize)
@@ -1039,10 +1169,10 @@ pub fn preview_entry(
                         .unwrap_or(0)
                 });
             let bcpack_arc = state.bcpack_tables_for(&prof).map(|(_, t)| t);
-            let db_path = pdir.join("index.sqlite");
             match build_vehicle_studio_for_entry(
                 &archive,
                 &archive_virtual_path,
+                &pdir,
                 &prof.game_dir,
                 &db_path,
                 entry,
@@ -1060,7 +1190,7 @@ pub fn preview_entry(
             ) {
                 Ok((_glb, studio)) => {
                     let mut warnings = Vec::new();
-                    warnings.push("3D models & vehicles are export-only (.glb) in v0.5.0.".into());
+                    warnings.push("3D models & vehicles are export-only (.glb) in v0.8.0.".into());
                     if studio.bcpack_missing {
                         warnings.push(
                             "Some .ttpf textures need bcpack-tables.bin and fell back to gray."
@@ -1097,8 +1227,16 @@ pub fn preview_entry(
         AssetKind::MetadataPsin if data.starts_with(b"PSIN") => {
             match PsinContainer::parse(&data) {
                 Ok(psin) => {
-                    let guard = names.lock().unwrap_or_else(|e| e.into_inner());
-                    let xml = psin.to_xml(Some(&guard));
+                    let (xml, psin_stats) = resolve_psin_with_auto_harvest(
+                        &state,
+                        &prof,
+                        &pdir,
+                        &db_path,
+                        keys.as_ref(),
+                        &names,
+                        Some(&archive_virtual_path),
+                        &psin,
+                    );
                     let lc = xml.lines().count();
                     let warnings = psin.has_unverified_sections.then(|| {
                         vec!["PSIN contains unverified sections (LSNS/LGID/LRSC/CHKS); read-only view.".into()]
@@ -1117,6 +1255,7 @@ pub fn preview_entry(
                             language: "xml".into(),
                             content: xml,
                             line_count: lc,
+                            psin_stats: Some(psin_stats),
                         },
                     })
                 }
@@ -1141,6 +1280,7 @@ pub fn preview_entry(
                         language: "xml".into(),
                         content: xml,
                         line_count: lc,
+                        psin_stats: None,
                     },
                 })
             }
@@ -1191,6 +1331,7 @@ pub fn preview_entry(
                     language: lang.into(),
                     content: text,
                     line_count: lc,
+                    psin_stats: None,
                 },
             })
         }
@@ -1357,6 +1498,9 @@ pub fn import_name_dictionary(
         .import_dictionary_file(&PathBuf::from(dictionary_path))
         .map_err(|e| e.to_string())?;
     guard.save_json(&names_path).map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = state.psin_auto_harvested.lock() {
+        cache.remove(&prof.id);
+    }
     let entries_updated = if db_path.exists() {
         let mut db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
         db.refresh_resolved_names(&guard, prof.platform)
@@ -3116,6 +3260,135 @@ pub async fn export_all_textures(
     .map_err(|e| format!("export worker panicked: {e}"))?
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportAllAudioResult {
+    pub exported: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub dest_dir: String,
+    pub warnings: Vec<String>,
+}
+
+fn export_all_awc_streams_to_dir(
+    awc: &AwcContainer,
+    dest_dir: &std::path::Path,
+) -> Result<ExportAllAudioResult, String> {
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create export directory: {e}"))?;
+    let mut exported = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut warnings = Vec::new();
+    let mut used = std::collections::HashSet::new();
+
+    for summary in awc.summaries() {
+        match awc.export_stream(summary.index) {
+            Ok((bytes, ext)) => {
+                let safe_ext: String = if !ext.is_empty()
+                    && ext.len() <= 8
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    ext.to_ascii_lowercase()
+                } else {
+                    "bin".to_string()
+                };
+                let base = format!("stream_{:03}_0x{:08x}", summary.index, summary.id);
+                let target =
+                    unique_export_path(dest_dir, &base, &safe_ext, &mut used).and_then(|p| match p
+                        .symlink_metadata()
+                    {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            Err(format!("refusing to overwrite symlink '{}'", p.display()))
+                        }
+                        _ => Ok(p),
+                    });
+                match target {
+                    Ok(contained) => match std::fs::write(&contained, &bytes) {
+                        Ok(()) => exported += 1,
+                        Err(e) => {
+                            failed += 1;
+                            warnings.push(format!("stream #{}: write failed: {e}", summary.index));
+                        }
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        warnings.push(format!("stream #{}: {e}", summary.index));
+                    }
+                }
+            }
+            Err(vicevi_assets::AssetError::Unverified(msg)) => {
+                skipped += 1;
+                warnings.push(format!("stream #{}: skipped ({msg})", summary.index));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("fourier")
+                    || lower.contains("xma")
+                    || lower.contains("unsupported")
+                {
+                    skipped += 1;
+                    warnings.push(format!("stream #{}: skipped ({msg})", summary.index));
+                } else {
+                    failed += 1;
+                    warnings.push(format!("stream #{}: {msg}", summary.index));
+                }
+            }
+        }
+    }
+
+    Ok(ExportAllAudioResult {
+        exported,
+        failed,
+        skipped,
+        dest_dir: dest_dir.display().to_string(),
+        warnings,
+    })
+}
+
+fn read_awc_bytes(
+    prof: &vicevi_index::GameProfile,
+    pdir: &std::path::Path,
+    db_path: &std::path::Path,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    archive_virtual_path: &str,
+    entry_name64_hex: &str,
+    type_id: u8,
+) -> Result<Vec<u8>, String> {
+    if archive_virtual_path == LOOSE_FILES_ARCHIVE {
+        let (rel_path, disk_path) =
+            resolve_loose_disk_path(db_path, &prof.game_dir, entry_name64_hex, None)?;
+        let h64 = name64(&rel_path);
+        return if let Some(staged) = load_staged_payload(pdir, LOOSE_FILES_ARCHIVE, h64, 0xFF) {
+            Ok(staged)
+        } else {
+            std::fs::read(&disk_path).map_err(|e| e.to_string())
+        };
+    }
+
+    let hash64 = u64::from_str_radix(
+        entry_name64_hex
+            .trim_start_matches("0x")
+            .trim_start_matches("0X"),
+        16,
+    )
+    .map_err(|e| format!("invalid hash64: {e}"))?;
+    let archive = open_nested_chain(&prof.game_dir, archive_virtual_path, keys)?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
+        .or_else(|| archive.find_entry_by_name64(hash64))
+        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
+    if let Some(staged) =
+        load_staged_payload(pdir, archive_virtual_path, hash64, entry.location.type_id)
+    {
+        Ok(staged)
+    } else {
+        archive.read_entry(entry, keys).map_err(|e| e.to_string())
+    }
+}
+
 #[tauri::command]
 pub fn export_audio_stream(
     state: State<'_, AppState>,
@@ -3125,31 +3398,17 @@ pub fn export_audio_stream(
     type_id: u8,
     stream_index: usize,
 ) -> Result<ExportedAudioStream, String> {
-    let (prof, pdir, _) = state.profile(&profile_id)?;
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
     let keys = state.keys_for(&prof);
-    let hash64 = u64::from_str_radix(
-        entry_name64_hex
-            .trim_start_matches("0x")
-            .trim_start_matches("0X"),
-        16,
-    )
-    .map_err(|e| format!("invalid hash64: {e}"))?;
-    let archive = open_nested_chain(&prof.game_dir, &archive_virtual_path, keys.as_ref())?;
-    let entry = archive
-        .entries()
-        .iter()
-        .find(|e| e.name64 == hash64 && e.location.type_id == type_id)
-        .or_else(|| archive.find_entry_by_name64(hash64))
-        .ok_or_else(|| format!("entry {entry_name64_hex} not found in {archive_virtual_path}"))?;
-    let data = if let Some(staged) =
-        load_staged_payload(&pdir, &archive_virtual_path, hash64, entry.location.type_id)
-    {
-        staged
-    } else {
-        archive
-            .read_entry(entry, keys.as_ref())
-            .map_err(|e| e.to_string())?
-    };
+    let data = read_awc_bytes(
+        &prof,
+        &pdir,
+        &db_path,
+        keys.as_ref(),
+        &archive_virtual_path,
+        &entry_name64_hex,
+        type_id,
+    )?;
     let awc = AwcContainer::parse(data).map_err(|e| e.to_string())?;
     let (bytes, ext) = awc.export_stream(stream_index).map_err(|e| e.to_string())?;
     let mime = match ext {
@@ -3162,6 +3421,96 @@ pub fn export_audio_stream(
         mime: mime.to_string(),
         data_base64: base64_encode(&bytes),
     })
+}
+
+#[tauri::command]
+pub async fn export_all_audio_streams(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: u8,
+    dest_dir: String,
+) -> Result<ExportAllAudioResult, String> {
+    let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    let keys = state.keys_for(&prof);
+    let dest = PathBuf::from(dest_dir.trim());
+    tokio::task::spawn_blocking(move || {
+        let data = read_awc_bytes(
+            &prof,
+            &pdir,
+            &db_path,
+            keys.as_ref(),
+            &archive_virtual_path,
+            &entry_name64_hex,
+            type_id,
+        )?;
+        let awc = AwcContainer::parse(data).map_err(|e| e.to_string())?;
+        export_all_awc_streams_to_dir(&awc, &dest)
+    })
+    .await
+    .map_err(|e| format!("audio export worker panicked: {e}"))?
+}
+
+#[tauri::command]
+pub fn find_entry(
+    state: State<'_, AppState>,
+    profile_id: String,
+    archive_virtual_path: String,
+    entry_name64_hex: String,
+    type_id: Option<u8>,
+) -> Result<Option<EntryRow>, String> {
+    let (_, _, db_path) = state.profile(&profile_id)?;
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let db = IndexDb::open(&db_path).map_err(|e| e.to_string())?;
+    if let Some(row) = db
+        .find_entry_by_archive_and_hash(
+            &archive_virtual_path,
+            &entry_name64_hex,
+            type_id.map(i64::from),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Some(row));
+    }
+    if archive_virtual_path.to_ascii_lowercase().ends_with(".ttpf") {
+        if let Ok(rows) = db.list_entries_in_archive(&archive_virtual_path, 1, 0) {
+            if let Some(first) = rows.into_iter().next() {
+                return Ok(Some(first));
+            }
+        }
+        if let Ok(Some(arch)) = db.lookup_archive(&archive_virtual_path) {
+            let fname = arch
+                .virtual_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&arch.virtual_path)
+                .to_string();
+            return Ok(Some(EntryRow {
+                id: -arch.id.abs().max(1),
+                archive_id: arch.id,
+                archive_path: arch.virtual_path.clone(),
+                entry_index: 0,
+                virtual_path: arch.virtual_path.clone(),
+                display_name: fname,
+                extension: Some("ttpf".into()),
+                name64_hex: format!("0x{:016x}", name64(&arch.virtual_path)),
+                joaat_hex: None,
+                type_id: 0xFF,
+                asset_kind: "texture_store".into(),
+                spec_coverage: "verified".into(),
+                storage_form: "loose_file".into(),
+                stored_size: arch.file_size,
+                decoded_size: arch.file_size,
+                is_encrypted: false,
+                is_nested_rpf: false,
+                name_source: "disk".into(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 #[tauri::command]
@@ -4872,6 +5221,9 @@ pub fn remove_profile(
         if let Ok(mut nc) = state.names_cache.lock() {
             nc.remove(id);
         }
+        if let Ok(mut pc) = state.psin_auto_harvested.lock() {
+            pc.remove(id);
+        }
     }
     let mut store = state.profiles.lock().map_err(|_| "profile lock poisoned")?;
     store
@@ -5232,6 +5584,9 @@ pub fn start_harvest(
     scan_archives: bool,
 ) -> Result<HarvestProgress, String> {
     let (prof, pdir, db_path) = state.profile(&profile_id)?;
+    if let Ok(mut pc) = state.psin_auto_harvested.lock() {
+        pc.remove(&prof.id);
+    }
     let keys = state.keys_for(&prof);
     let names_path = pdir.join("names.json");
     let names_arc = state.names_for(&prof, &names_path);
@@ -6458,8 +6813,11 @@ fn split_folder_and_base_stem(display_name: &str) -> (String, String, bool) {
     (folder, base, is_hi)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_vehicle_texture_catalog(
     archive: &Archive,
+    archive_virtual_path: &str,
+    pdir: &std::path::Path,
     game_dir: &std::path::Path,
     entry_display_name: &str,
     keys: &dyn vicevi_crypto::KeyProvider,
@@ -6502,24 +6860,198 @@ fn collect_vehicle_texture_catalog(
         if companions_loaded >= MAX_COMPANION_ZTDS {
             break;
         }
-        let v_sz = e
-            .location
-            .virtual_word
-            .map(|w| (w & 0x7FFF_FFF0) as usize)
-            .unwrap_or(0);
+        let staged_opt =
+            load_staged_payload_with_meta(pdir, archive_virtual_path, e.name64, e.location.type_id);
+        let (raw_opt, v_sz) = if let Some((staged, sv)) = staged_opt {
+            let v = sv
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .or_else(|| e.location.virtual_word.map(|w| (w & 0x7FFF_FFF0) as usize))
+                .unwrap_or(0);
+            (Some(staged), v)
+        } else {
+            let v = e
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0);
+            (archive.read_entry(e, keys).ok(), v)
+        };
         if v_sz < 0x40 {
             continue;
         }
-        if let Ok(raw) = archive.read_entry(e, keys) {
+        if let Some(raw) = raw_opt {
             if let Ok(dict) = ZtdDictionary::parse(&raw, v_sz) {
-                catalog.add_companion_ztd(disp, dict, raw);
+                catalog.add_companion_ztd_with_source(
+                    disp,
+                    dict,
+                    raw,
+                    archive_virtual_path.to_string(),
+                    format!("0x{:016x}", e.name64),
+                    e.location.type_id,
+                );
                 companions_loaded += 1;
             }
         }
     }
 
-    catalog.add_ttpf_paths(discover_ttpf_paths(game_dir));
+    for disk_path in discover_ttpf_paths(game_dir) {
+        let rel_vpath = disk_path
+            .strip_prefix(game_dir)
+            .unwrap_or(&disk_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let staged_bytes = load_staged_ttpf_payload(pdir, &rel_vpath);
+        let entry_name64_hex = format!("0x{:016x}", name64(&rel_vpath));
+        catalog.add_ttpf_source(TtpfCatalogSource {
+            disk_path,
+            archive_path: rel_vpath,
+            entry_name64_hex,
+            staged_bytes,
+        });
+    }
     catalog
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_companion_collision(
+    archive: &Archive,
+    archive_virtual_path: &str,
+    pdir: &std::path::Path,
+    game_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    entry_display_name: &str,
+    keys: &dyn vicevi_crypto::KeyProvider,
+    names: &std::sync::Mutex<vicevi_names::NameRegistry>,
+    plat: &PlatformProfile,
+) -> Option<CollisionOverlayData> {
+    let (_folder, base_stem, _) = split_folder_and_base_stem(entry_display_name);
+    let col_stem_match = |disp: &str| -> Option<u8> {
+        let (_ef, ebase, _) = split_folder_and_base_stem(disp);
+        if ebase == base_stem {
+            Some(0)
+        } else if ebase == format!("{base_stem}_col") {
+            Some(1)
+        } else if ebase == format!("hi@{base_stem}") {
+            Some(2)
+        } else {
+            None
+        }
+    };
+
+    // 1. Check current archive first (preferring staged payload if edited).
+    let mut local_candidates: Vec<(u8, String, &vicevi_rpf9::Entry)> = Vec::new();
+    {
+        let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+        for e in archive.entries() {
+            if !matches!(e.location.type_id, 6 | 7) {
+                continue;
+            }
+            if e.location.decoded_size > MAX_BINARY_REPLACE_BYTES {
+                continue;
+            }
+            let disp = guard
+                .resolve(e.name64, e.joaat, e.location.type_id, plat)
+                .display_name;
+            if let Some(prio) = col_stem_match(&disp) {
+                local_candidates.push((prio, disp, e));
+            }
+        }
+    }
+    local_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, disp, e) in local_candidates {
+        let staged_opt =
+            load_staged_payload_with_meta(pdir, archive_virtual_path, e.name64, e.location.type_id);
+        let (raw_opt, v_sz) = if let Some((staged, sv)) = staged_opt {
+            let v = sv
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .or_else(|| e.location.virtual_word.map(|w| (w & 0x7FFF_FFF0) as usize))
+                .unwrap_or(0);
+            (Some(staged), v)
+        } else {
+            let v = e
+                .location
+                .virtual_word
+                .map(|w| (w & 0x7FFF_FFF0) as usize)
+                .unwrap_or(0);
+            (archive.read_entry(e, keys).ok(), v)
+        };
+        if let Some(raw) = raw_opt {
+            if let Ok(decoded) = decode_collision(&raw, v_sz, e.location.type_id == 7, &disp) {
+                return Some(decoded.overlay);
+            }
+        }
+    }
+
+    // 2. Optional SQLite fallback across sibling archives.
+    if db_path.exists() {
+        if let Ok(db) = IndexDb::open(db_path) {
+            if let Ok(page) = run_search(
+                &db,
+                &SearchQuery {
+                    text: base_stem.clone(),
+                    limit: 32,
+                    ..Default::default()
+                },
+            ) {
+                let mut db_hits: Vec<(u8, String, EntryRow)> = page
+                    .items
+                    .into_iter()
+                    .filter(|r| {
+                        matches!(r.type_id, 6 | 7)
+                            && r.archive_path != archive_virtual_path
+                            && (r.decoded_size as u64) <= MAX_BINARY_REPLACE_BYTES
+                    })
+                    .filter_map(|r| {
+                        col_stem_match(&r.display_name).map(|p| (p, r.display_name.clone(), r))
+                    })
+                    .collect();
+                db_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, disp, row) in db_hits {
+                    let Ok(sib_arch) = open_nested_chain(game_dir, &row.archive_path, keys) else {
+                        continue;
+                    };
+                    let Ok(h64) = u64::from_str_radix(
+                        row.name64_hex
+                            .trim_start_matches("0x")
+                            .trim_start_matches("0X"),
+                        16,
+                    ) else {
+                        continue;
+                    };
+                    let tid = row.type_id as u8;
+                    let Some(e) = sib_arch
+                        .entries()
+                        .iter()
+                        .find(|e| e.name64 == h64 && e.location.type_id == tid)
+                    else {
+                        continue;
+                    };
+                    let staged_opt =
+                        load_staged_payload_with_meta(pdir, &row.archive_path, e.name64, tid);
+                    let (raw_opt, v_sz) = if let Some((staged, sv)) = staged_opt {
+                        let v = sv
+                            .map(|w| (w & 0x7FFF_FFF0) as usize)
+                            .or_else(|| e.location.virtual_word.map(|w| (w & 0x7FFF_FFF0) as usize))
+                            .unwrap_or(0);
+                        (Some(staged), v)
+                    } else {
+                        let v = e
+                            .location
+                            .virtual_word
+                            .map(|w| (w & 0x7FFF_FFF0) as usize)
+                            .unwrap_or(0);
+                        (sib_arch.read_entry(e, keys).ok(), v)
+                    };
+                    if let Some(raw) = raw_opt {
+                        if let Ok(decoded) = decode_collision(&raw, v_sz, tid == 7, &disp) {
+                            return Some(decoded.overlay);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn find_hi_variant_entry<'a>(
@@ -6653,6 +7185,7 @@ fn list_available_rims(
 fn build_vehicle_studio_for_entry(
     archive: &Archive,
     archive_virtual_path: &str,
+    pdir: &std::path::Path,
     game_dir: &std::path::Path,
     db_path: &std::path::Path,
     entry: &vicevi_rpf9::Entry,
@@ -6748,11 +7281,31 @@ fn build_vehicle_studio_for_entry(
         _ => return Err("entry is not a supported 3D model or fragment".into()),
     };
 
-    let mut catalog =
-        collect_vehicle_texture_catalog(archive, game_dir, &active_display, keys, names, plat);
+    let mut catalog = collect_vehicle_texture_catalog(
+        archive,
+        archive_virtual_path,
+        pdir,
+        game_dir,
+        &active_display,
+        keys,
+        names,
+        plat,
+    );
     for d in &drawables {
         catalog.add_embedded(&d.embedded_textures);
     }
+
+    let collision = find_companion_collision(
+        archive,
+        archive_virtual_path,
+        pdir,
+        game_dir,
+        db_path,
+        &active_display,
+        keys,
+        names,
+        plat,
+    );
 
     let available_rims = list_available_rims(archive, archive_virtual_path, db_path, names, plat);
 
@@ -6817,6 +7370,7 @@ fn build_vehicle_studio_for_entry(
         available_rims,
         rim_override: loaded_rim.as_ref().map(|(i, d)| (i, d)),
         export_options,
+        collision,
     })
     .map_err(|e| e.to_string())
 }
@@ -6881,6 +7435,37 @@ pub fn load_vehicle_studio(
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&data));
 
+    if kind == AssetKind::Collision {
+        let disp = {
+            let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .resolve(entry.name64, entry.joaat, entry.location.type_id, &plat)
+                .display_name
+        };
+        let is_dict = entry.location.type_id == 7;
+        let decoded = decode_collision(&data, v_sz, is_dict, &disp).map_err(|e| e.to_string())?;
+        let (glb, summary) = collision_to_glb(&decoded).map_err(|e| e.to_string())?;
+        return Ok(VehicleStudioPayload {
+            summary,
+            glb_base64: base64_encode(&glb),
+            available_lods: vec![0],
+            active_lod: 0,
+            has_hi_variant: false,
+            using_hi_variant: false,
+            is_vehicle: false,
+            bones: Vec::new(),
+            parts: Vec::new(),
+            materials: Vec::new(),
+            liveries: Vec::new(),
+            available_rims: Vec::new(),
+            active_rim_id: None,
+            bcpack_missing: false,
+            bcpack_missing_count: 0,
+            texture_sources: Default::default(),
+            collision: Some(decoded.overlay),
+        });
+    }
+
     let rim_ref = match (
         rim_archive_path.as_deref(),
         rim_name64_hex.as_deref(),
@@ -6893,6 +7478,7 @@ pub fn load_vehicle_studio(
     let (_, payload) = build_vehicle_studio_for_entry(
         &archive,
         &archive_virtual_path,
+        &pdir,
         &prof.game_dir,
         &pdir.join("index.sqlite"),
         entry,
@@ -6955,6 +7541,42 @@ pub fn export_vehicle_glb(
     let ext = plat.extension_for_type(entry.location.type_id);
     let (kind, _) = classify_asset(entry.location.type_id, ext, Some(&data));
 
+    if kind == AssetKind::Collision {
+        let disp = {
+            let guard = names.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .resolve(entry.name64, entry.joaat, entry.location.type_id, &plat)
+                .display_name
+        };
+        let is_dict = entry.location.type_id == 7;
+        let decoded = decode_collision(&data, v_sz, is_dict, &disp).map_err(|e| e.to_string())?;
+        let (glb, summary) = collision_to_glb(&decoded).map_err(|e| e.to_string())?;
+        let base_name = summary
+            .names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "collision".into());
+        let filename = format!("{base_name}_collision.glb");
+        if let Some(ref out_p) = dest_path {
+            let trimmed = out_p.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                std::fs::write(&p, &glb).map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(ExportedBinary {
+            filename,
+            ext: "glb".into(),
+            mime: "model/gltf-binary".into(),
+            data_base64: base64_encode(&glb),
+        });
+    }
+
     let rim_ref = options.rim_override.as_ref().map(|r| {
         (
             r.archive_path.as_str(),
@@ -6966,6 +7588,7 @@ pub fn export_vehicle_glb(
     let (glb, payload) = build_vehicle_studio_for_entry(
         &archive,
         &archive_virtual_path,
+        &pdir,
         &prof.game_dir,
         &pdir.join("index.sqlite"),
         entry,
@@ -7047,6 +7670,7 @@ mod vehicle_studio_tests {
             &arch,
             "vehicles.rpf",
             tmp.path(),
+            tmp.path(),
             &db_path,
             entry,
             &raw,
@@ -7069,6 +7693,19 @@ mod vehicle_studio_tests {
         assert_eq!(base_payload.liveries.len(), 2);
         assert_eq!(base_payload.available_rims.len(), 2);
         assert!(base_payload.texture_sources.companion_ztd >= 3);
+        let col = base_payload
+            .collision
+            .as_ref()
+            .expect("companion vice_gt.zbn overlay missing");
+        assert!(!col.shapes.is_empty());
+        assert!(col.edge_count > 0);
+        assert!(
+            base_payload
+                .materials
+                .iter()
+                .any(|m| m.diffuse_link.is_some()),
+            "expected at least one material with a resolved diffuse_link"
+        );
 
         // _hi variant + assembled export + rim swap + hidden extra_1 + door angle
         let rim = &base_payload.available_rims[0];
@@ -7090,6 +7727,7 @@ mod vehicle_studio_tests {
         let (hi_glb, hi_payload) = build_vehicle_studio_for_entry(
             &arch,
             "vehicles.rpf",
+            tmp.path(),
             tmp.path(),
             &db_path,
             entry,
@@ -7113,6 +7751,136 @@ mod vehicle_studio_tests {
         assert!(hi_glb.starts_with(b"glTF"));
         assert!(hi_payload.using_hi_variant);
         assert!(hi_payload.summary.triangle_count > base_payload.summary.triangle_count);
+    }
+
+    #[test]
+    fn v08_collision_dict_audio_export_all_and_psin_auto_harvest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = generate_synthetic_game_dir(tmp.path()).unwrap();
+        let mat = vicevi_crypto::scan_pe64_key_material(&fx.exe_path).unwrap();
+        let keys = vicevi_crypto::MemoryKeyProvider::from_discovered("synthetic-test", mat);
+
+        // 1. Standalone .zbd dictionary decodes & exports collision GLB.
+        let models = Archive::open_file(&tmp.path().join("models.rpf"), &keys).unwrap();
+        let zbd_entry = models
+            .entries()
+            .iter()
+            .find(|e| e.name64 == name64("models/demo_bounds") && e.location.type_id == 7)
+            .expect("demo_bounds.zbd missing");
+        let zbd_raw = models.read_entry(zbd_entry, &keys).unwrap();
+        let zbd_v = (zbd_entry.location.virtual_word.unwrap() & 0x7FFF_FFF0) as usize;
+        let dec = decode_collision(&zbd_raw, zbd_v, true, "models/demo_bounds.zbd").unwrap();
+        assert!(dec.overlay.shapes.len() >= 3);
+        let (glb, summary) = collision_to_glb(&dec).unwrap();
+        assert!(glb.starts_with(b"glTF"));
+        assert!(summary.is_collision);
+        assert_eq!(summary.collision_shape_count, dec.overlay.shapes.len());
+
+        // 2. Multi-stream AWC bank exports all 3 streams (2 WAV + 1 Opus).
+        let audio = Archive::open_file(&tmp.path().join("audio.rpf"), &keys).unwrap();
+        let bank_entry = audio
+            .entries()
+            .iter()
+            .find(|e| e.name64 == name64("audio/demo_bank.awc"))
+            .expect("demo_bank.awc missing");
+        let bank_raw = audio.read_entry(bank_entry, &keys).unwrap();
+        let awc = AwcContainer::parse(bank_raw).unwrap();
+        assert_eq!(awc.summaries().len(), 3);
+        let out_dir = tmp.path().join("audio_export");
+        let res = export_all_awc_streams_to_dir(&awc, &out_dir).unwrap();
+        assert_eq!(res.exported, 3);
+        assert_eq!(res.failed, 0);
+        assert_eq!(res.skipped, 0);
+        let files: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files.len(), 3);
+
+        // 3. PSIN local auto-harvest resolves DemoRoot/enabled/speed/count from config/startup.xml.
+        let data_arch = Archive::open_file(&tmp.path().join("data.rpf"), &keys).unwrap();
+        let psin_entry = data_arch
+            .entries()
+            .iter()
+            .find(|e| e.name64 == name64("meta/demo_config") && e.location.type_id == 11)
+            .expect("demo_config PSIN missing");
+        let psin_raw = data_arch.read_entry(psin_entry, &keys).unwrap();
+        let psin = PsinContainer::parse(&psin_raw).unwrap();
+        let (t64, tj) = psin.collect_hashes();
+        let prof = vicevi_index::GameProfile {
+            id: "v08-test".into(),
+            name: "v08".into(),
+            game_dir: tmp.path().to_path_buf(),
+            exe_path: Some(fx.exe_path),
+            external_tables_path: None,
+            external_keys_path: None,
+            bcpack_tables_path: None,
+            platform: PlatformKind::SyntheticDemo,
+            max_nested_depth: 8,
+            created_at: jiff::Timestamp::now(),
+            last_opened_at: jiff::Timestamp::now(),
+            last_indexed_at: None,
+        };
+        let mut names = vicevi_names::NameRegistry::new();
+        let gained = harvest_psin_hashes_local(
+            &prof,
+            &tmp.path().join("missing.sqlite"),
+            &mut names,
+            &keys,
+            Some("data.rpf"),
+            &t64,
+            &tj,
+        );
+        assert!(
+            gained >= 4,
+            "expected >=4 resolved PSIN hashes, got {gained}"
+        );
+        let xml = psin.to_xml(Some(&names));
+        assert!(xml.contains("<DemoRoot"));
+        assert!(xml.contains("enabled=\"true\""));
+    }
+
+    #[test]
+    fn find_entry_resolves_companion_ztd_from_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("idx.sqlite");
+        let mut db = IndexDb::open(&db_path).unwrap();
+        let h_hex = format!("0x{:016x}", name64("vehicles/vice_gt"));
+        db.upsert_archive_and_entries(
+            "vehicles.rpf",
+            "vehicles.rpf",
+            None,
+            4096,
+            0,
+            "fp",
+            false,
+            "ok",
+            None,
+            &[vicevi_index::NewEntryRecord {
+                entry_index: 0,
+                virtual_path: "vehicles.rpf/vehicles/vice_gt.ztd".into(),
+                display_name: "vehicles/vice_gt.ztd".into(),
+                extension: Some("ztd".into()),
+                name64_hex: h_hex.clone(),
+                joaat_hex: None,
+                type_id: 5,
+                asset_kind: "texture_dict".into(),
+                spec_coverage: "verified".into(),
+                storage_form: "resource".into(),
+                stored_size: 1024,
+                decoded_size: 4096,
+                is_encrypted: false,
+                is_nested_rpf: false,
+                name_source: "dictionary".into(),
+            }],
+        )
+        .unwrap();
+        let row = db
+            .find_entry_by_archive_and_hash("vehicles.rpf", &h_hex, Some(5))
+            .unwrap()
+            .expect("companion ztd entry should be found");
+        assert_eq!(row.display_name, "vehicles/vice_gt.ztd");
+        assert_eq!(row.type_id, 5);
     }
 
     #[test]

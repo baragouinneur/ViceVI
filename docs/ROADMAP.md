@@ -18,14 +18,14 @@ See [SPEC_COVERAGE.md](SPEC_COVERAGE.md) for the verified format matrix and [REA
 
 ---
 
-## Current Baseline — `v0.7.0` (Completed)
+## Current Baseline — `v0.8.0` (Completed)
 
 - [x] **Explorer & Workbench:** 3-pane desktop studio (`EN`/`FR`), virtualized list and grid views, SQL sorting/filtering (including **Vehicles** filter), FTS5/fuzzy global search, right-click context menus, favorites/recents, async batch extraction, and offline Dev Sandbox.
 - [x] **Retail `RPF9` Crypto & Repack:** Retail PE64 `.rdata` key scanner, external `tables.bin`/`keys.bin` + `enc_tables.bin`/`toc_ivs.json` loaders, zero-key-leak Retail Diagnostic modal, streaming AES-256-CTR pass-through, preserved `COL_GROUP_TAG`/inline/array columns and Section B chunks, nested `.rpf` repack (`a.rpf::b.rpf`), and `virtual_word`/`physical_word` updates.
 - [x] **Textures (Complete Pipeline — `v0.7.0`):** `.ztd` dictionary and `.ttpf` (`RDS5`/`ETPF`) viewing, RGBA channel toggles, pan/zoom viewport (`0.25x..8x`, pixelated zoom `>=2x`), mipmap selector (`Mip 0..N`), PNG/DX10 `.dds` export, 1-click **Export All (PNG / DDS)**, `bcpack-tables.bin` integration for Xbox BCPack decoding (BCPack `.ttpf` strictly read + export only), DXGI preview decoders for BC1–BC7 (incl. BC2 & BC6H_TYPELESS), RGBA8/BGRA8/R8/A8/R8G8/R16/R10G10B10A2, and tone-mapped HDR (`R16G16B16A16_FLOAT`, `R16G16F`, `R32F`), pure-Rust encoders (BC1/BC2/BC3/BC4/BC5/BC7 + uncompressed), full `.ztd` virtual+physical rebuild (resolution change, add/remove) with safe retail in-place fallback, and loose non-BCPack `.ttpf` (`<= 256 MiB`) ModManager deploy, SHA-256 backups & 1-click rollback.
-- [x] **3D & Vehicle Studio (Read / Export):** `.zdr`, `.zdd`, and `.zft` fragment/skeleton/shader/LOD0–3 parsing, automatic companion `.ztd` + `.ttpf` PBR texture resolution, and raw/assembled glTF 2.0 (`.glb`) export. [VehicleStudioModal.tsx](../apps/desktop/ui/src/components/VehicleStudioModal.tsx) already includes bone overlay (`showBones`), live bone posing, studio lighting presets, PBR/normals/wireframe render modes, rim swap, paint recipes, liveries, and the **Materials** tab.
+- [x] **3D & Vehicle Studio (Read / Export / Polish — `v0.8.0`):** `.zdr`, `.zdd`, and `.zft` fragment/skeleton/shader/LOD0–3 parsing, read-only `.zbn`/`.zbd` (`phBound`) collision decoding and wireframe overlay toggle in Studio 3D + standalone `.zbn`/`.zbd` preview/GLB export, automatic companion `.ztd` + `.ttpf` PBR texture resolution, direct **Materials → Inspect / Replace Texture** jump with Studio reload, and raw/assembled glTF 2.0 (`.glb`) export. [VehicleStudioModal.tsx](../apps/desktop/ui/src/components/VehicleStudioModal.tsx) includes bone overlay (`showBones`), collision overlay (`showCollision`), live bone posing, studio lighting presets, PBR/normals/wireframe render modes, rim swap, paint recipes, liveries, and the **Materials** tab.
 - [x] **External Native Import, 3D Diff & Hybrid Deploy:** Pre-import Studio 3D preview for external `.zft`/`.zdr`/`.zdd`/`.ztd`/`.rpf`/`.zip` packs (with `RSC8` auto-unwrap), 1-click **Replace Mode**, non-destructive `[[addon]]` packages in `mod.toml`, lazy synchronized side-by-side 3D Diff (`ModelDiffViewer.tsx`), and 4 deploy modes (`rpf9_rebuild`, `vise_loose`, `openrage_loose`, `hybrid`) with SHA-256 backups and 1-click rollback.
-- [x] **Audio, Metadata, Harvester & Research Mode:** `AWC` PCM16/Opus preview, export & WAV replacement (plus XMA2 extract), `RBF0`/`0DRP` GXT/XML/JSON edit + structural auto-diff, `PSIN` read-only XML view, local PE64 + archive string harvester, and opt-in read-only Research Mode.
+- [x] **Audio, Metadata, Harvester & Research Mode (`v0.8.0`):** `AWC` PCM16/Opus preview, volume/mute control (persisted), 1-click **Export All streams**, export & WAV replacement (plus XMA2 extract), `RBF0`/`0DRP` GXT/XML/JSON edit + structural auto-diff + in-editor `Ctrl+F`/`Ctrl+H` Find/Replace, `PSIN` read-only XML/schema view with automatic local harvester hash resolution (`psin_stats`), local PE64 + archive string harvester, and opt-in read-only Research Mode.
 
 ---
 
@@ -51,14 +51,14 @@ Finish texture reading, inspection UX, DDS/PNG exporting, and safe editing acros
 
 ---
 
-## `v0.8.0` — Category 3: Complete 3D Inspection, Audio & Metadata Polish
+## `v0.8.0` — Category 3: Complete 3D Inspection, Audio & Metadata Polish (Completed)
 
 Close remaining read-only viewing gaps and daily inspector ergonomics without duplicating features already shipped in `v0.5.0`.
 
-- [ ] **Collision wireframe overlay (`.zbn` / `.zbd`):** Read-only collision decoding and wireframe overlay toggle in Studio 3D.
-- [ ] **Direct Material -> Texture jump:** Jump directly from an entry in the Studio 3D **Materials** tab to inspect or replace the linked texture.
-- [ ] **Audio inspector polish (`AWC`):** Volume control and 1-click **Export All streams** for an `AWC` bank in [AudioInspector.tsx](../apps/desktop/ui/src/components/inspector/AudioInspector.tsx).
-- [ ] **Metadata & `PSIN` polish:** In-editor find/replace (`Ctrl+F`) for large XML/JSON/GXT files and richer automatic `PSIN` hash resolution via the local harvester.
+- [x] **Collision wireframe overlay (`.zbn` / `.zbd`):** Read-only collision decoding and wireframe overlay toggle in Studio 3D.
+- [x] **Direct Material -> Texture jump:** Jump directly from an entry in the Studio 3D **Materials** tab to inspect or replace the linked texture.
+- [x] **Audio inspector polish (`AWC`):** Volume control and 1-click **Export All streams** for an `AWC` bank in [AudioInspector.tsx](../apps/desktop/ui/src/components/inspector/AudioInspector.tsx).
+- [x] **Metadata & `PSIN` polish:** In-editor find/replace (`Ctrl+F`) for large XML/JSON/GXT files and richer automatic `PSIN` hash resolution via the local harvester.
 
 ---
 

@@ -14,10 +14,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use vicevi_assets::audio::awc::{CODEC_OPUS, CODEC_PCM16};
 use vicevi_assets::audio::AwcContainer;
 use vicevi_assets::metadata::gxt::TextTable;
 use vicevi_assets::metadata::psin::PsinContainer;
 use vicevi_assets::metadata::rbf0::xml_to_rbf0;
+use vicevi_assets::model::collision::{build_synthetic_bounds_zbd, build_synthetic_vehicle_zbn};
 use vicevi_assets::model::drawable::build_synthetic_zdr;
 use vicevi_assets::model::fragment::{
     build_synthetic_vehicle_zft, build_synthetic_wheel_zdr, SyntheticWheelStyle,
@@ -67,8 +69,10 @@ pub const SYNTHETIC_NAMES: &[&str] = &[
     "raw/unknown_blob.bin",
     "textures/demo_checker",
     "models/demo_pyramid",
+    "models/demo_bounds",
     "audio/demo_tone.awc",
     "audio/demo_opus.awc",
+    "audio/demo_bank.awc",
     "vehicles/vice_gt",
     "vehicles/vice_gt_hi",
     "vehicles/vehshare",
@@ -330,13 +334,21 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
         TtpfStore::build_stored_store(&[(name64("demo_checker"), w, h, 1, 28, tiled)])?;
     fs::write(out_dir.join("data/ttdb/demo.ttpf"), ttpf_bytes)?;
 
-    // --- 4. models.rpf (.zdr synthetic pyramid) ---
+    // --- 4. models.rpf (.zdr synthetic pyramid + .zbd collision dictionary) ---
     let (zdr_virt, zdr_phys) = build_synthetic_zdr("demo_pyramid");
     let zdr_item = resource_item("models/demo_pyramid", 2, &zdr_virt, &zdr_phys, false)?;
-    let models_bytes = build_rpf9_bytes(0x1004, 0x7A00, vec![zdr_item], &keys, Some(&crypto_opts))?;
+    let (zbd_virt, zbd_phys) = build_synthetic_bounds_zbd();
+    let zbd_item = resource_item("models/demo_bounds", 7, &zbd_virt, &zbd_phys, false)?;
+    let models_bytes = build_rpf9_bytes(
+        0x1004,
+        0x7A00,
+        vec![zdr_item, zbd_item],
+        &keys,
+        Some(&crypto_opts),
+    )?;
     fs::write(out_dir.join("models.rpf"), models_bytes)?;
 
-    // --- 5. audio.rpf (AWC PCM16 + Opus streams) ---
+    // --- 5. audio.rpf (AWC PCM16 + Opus streams + multi-stream bank) ---
     let sample_rate = 48000u32;
     let samples: Vec<i16> = (0..4800)
         .map(|i| {
@@ -344,14 +356,26 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
             ((t * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16
         })
         .collect();
+    let samples_hi: Vec<i16> = (0..4800)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            ((t * 660.0 * std::f32::consts::TAU).sin() * 10000.0) as i16
+        })
+        .collect();
     let awc_pcm = AwcContainer::build_synthetic_pcm(101, 48000, &samples);
     let awc_opus = AwcContainer::build_synthetic_opus(202, &samples)?;
+    let awc_bank = AwcContainer::build_synthetic_bank(&[
+        (301, CODEC_PCM16, 48000, &samples),
+        (302, CODEC_PCM16, 48000, &samples_hi),
+        (303, CODEC_OPUS, 48000, &samples),
+    ])?;
     let audio_bytes = build_rpf9_bytes(
         0x1005,
         0x7A00,
         vec![
             raw_item("audio/demo_tone.awc", 0xFF, &awc_pcm, true),
             raw_item("audio/demo_opus.awc", 0xFF, &awc_opus, true),
+            raw_item("audio/demo_bank.awc", 0xFF, &awc_bank, true),
         ],
         &keys,
         Some(&crypto_opts),
@@ -480,6 +504,7 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
         chunks: vgh_chunks,
     };
 
+    let (v_zbn_virt, v_zbn_phys) = build_synthetic_vehicle_zbn();
     let vehicles_bytes = build_rpf9_bytes(
         0x1006,
         0x7A00,
@@ -487,6 +512,7 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
             resource_item("vehicles/vice_gt", 3, &v_zft_virt, &v_zft_phys, false)?,
             resource_item("vehicles/vice_gt_hi", 3, &v_hi_virt, &v_hi_phys, false)?,
             resource_item("vehicles/vice_gt", 5, &v_ztd_virt, &v_ztd_phys, false)?,
+            resource_item("vehicles/vice_gt", 6, &v_zbn_virt, &v_zbn_phys, false)?,
             resource_item("vehicles/vehshare", 5, &vs_ztd_virt, &vs_ztd_phys, false)?,
             resource_item("vehicles/wheel_sport", 2, &ws_virt, &ws_phys, false)?,
             resource_item("vehicles/wheel_deepdish", 2, &wd_virt, &wd_phys, false)?,
@@ -506,7 +532,7 @@ pub fn generate_synthetic_game_dir(out_dir: &Path) -> FixtureResult<GeneratedFix
     fs::create_dir_all(out_dir.join("videos"))?;
     fs::write(
         out_dir.join("config/startup.xml"),
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StartupConfig>\n  <WindowTitle>ViceVI Dev Sandbox</WindowTitle>\n  <TargetFps>60</TargetFps>\n  <Language>auto</Language>\n</StartupConfig>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- PSIN local harvester tokens: DemoRoot enabled speed count -->\n<StartupConfig>\n  <WindowTitle>ViceVI Dev Sandbox</WindowTitle>\n  <TargetFps>60</TargetFps>\n  <Language>auto</Language>\n  <DemoRoot enabled=\"true\" speed=\"42.5\" count=\"7\" />\n</StartupConfig>\n",
     )?;
     fs::write(
         out_dir.join("config/graphics.json"),

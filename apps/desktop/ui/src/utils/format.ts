@@ -94,6 +94,8 @@ export function assetKindShort(kind: AssetKind, extension: string | null): strin
       return "TXT";
     case "audio_awc":
       return "AWC";
+    case "collision":
+      return "COL";
     default:
       return "RAW";
   }

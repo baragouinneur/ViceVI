@@ -57,6 +57,8 @@ interface InspectorPaneProps {
   ) => Promise<void>;
   onRemoveZtdTexture?: (textureIndex: number) => Promise<void>;
   onPageTextures?: (newOffset: number) => void;
+  requestedTextureIndex?: number | null;
+  requestedTextureNonce?: number;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
   onActiveTextureIndexChange?: (idx: number) => void;
@@ -64,10 +66,12 @@ interface InspectorPaneProps {
   onActiveAudioStreamChange?: (streamIndex: number) => void;
   onPageHex: (newOffset: number) => void;
   onExportAudioStream: (streamIndex: number) => Promise<ExportedAudioStream>;
+  onExportAllAudioStreams?: () => Promise<void>;
   onOpenExpandedModel: () => void;
   activeLod?: number;
   onSelectLod?: (lod: number) => void;
   onOpenModManager: () => void;
+  onOpenHarvester?: () => void;
   onLoadBcpackTables?: () => Promise<void>;
 }
 
@@ -92,6 +96,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onAddZtdTexture,
   onRemoveZtdTexture,
   onPageTextures,
+  requestedTextureIndex = null,
+  requestedTextureNonce = 0,
   onReplaceAudioWav,
   onReplaceRawBin,
   onActiveTextureIndexChange,
@@ -99,10 +105,12 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onActiveAudioStreamChange,
   onPageHex,
   onExportAudioStream,
+  onExportAllAudioStreams,
   onOpenExpandedModel,
   activeLod,
   onSelectLod,
   onOpenModManager,
+  onOpenHarvester,
   onLoadBcpackTables,
 }) => {
   const { t, locale } = useI18n();
@@ -332,6 +340,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 onAddTexture={onAddZtdTexture}
                 onRemoveTexture={onRemoveZtdTexture}
                 onPageTextures={onPageTextures}
+                requestedTextureIndex={requestedTextureIndex}
+                requestedTextureNonce={requestedTextureNonce}
                 onActiveIndexChange={onActiveTextureIndexChange}
                 onAutoResizeChange={onTextureAutoResizeChange}
               />
@@ -364,6 +374,8 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 editable={preview.editable}
                 editMode={editMode}
                 warnings={preview.warnings}
+                psinStats={preview.payload.psin_stats}
+                onOpenHarvester={onOpenHarvester}
                 onStageEdit={onStageTextEdit}
               />
             )}
@@ -383,6 +395,7 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 streams={preview.payload.streams}
                 dragActive={dragActive}
                 onExportStream={onExportAudioStream}
+                onExportAllStreams={onExportAllAudioStreams}
                 onReplaceStreamWav={onReplaceAudioWav}
                 onActiveStreamChange={onActiveAudioStreamChange}
               />

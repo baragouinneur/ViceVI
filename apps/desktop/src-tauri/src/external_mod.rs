@@ -10,9 +10,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
+use vicevi_assets::base64_encode;
 use vicevi_assets::model::{
-    build_vehicle_studio_glb, decode_drawable_or_dict, decode_fragment, StudioBuildParams,
-    TextureCatalog, VehicleStudioPayload,
+    build_vehicle_studio_glb, collision_to_glb, decode_collision, decode_drawable_or_dict,
+    decode_fragment, CollisionOverlayData, StudioBuildParams, TextureCatalog, VehicleStudioPayload,
 };
 use vicevi_assets::texture::ztd::ZtdDictionary;
 use vicevi_assets::texture::BcPackTables;
@@ -109,6 +110,8 @@ fn infer_type_id_from_ext(ext: &str) -> u8 {
         "zft" => 3,
         "zdd" => 4,
         "ztd" => 5,
+        "zbn" => 6,
+        "zbd" => 7,
         _ => 0xFF,
     }
 }
@@ -122,6 +125,11 @@ fn infer_asset_kind_label(ext: &str, type_id: u8) -> &'static str {
         "drawable_dict"
     } else if type_id == 5 || ext.eq_ignore_ascii_case("ztd") {
         "texture_dict"
+    } else if matches!(type_id, 6 | 7)
+        || ext.eq_ignore_ascii_case("zbn")
+        || ext.eq_ignore_ascii_case("zbd")
+    {
+        "collision"
     } else if matches!(
         ext.to_ascii_lowercase().as_str(),
         "meta" | "xml" | "json" | "txt" | "cfg"
@@ -137,12 +145,28 @@ fn infer_asset_kind_label(ext: &str, type_id: u8) -> &'static str {
 fn is_supported_native_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "zft" | "zdr" | "zdd" | "ztd" | "meta" | "xml" | "json" | "awc" | "txt" | "cfg" | "gxt2"
+        "zft"
+            | "zdr"
+            | "zdd"
+            | "ztd"
+            | "zbn"
+            | "zbd"
+            | "meta"
+            | "xml"
+            | "json"
+            | "awc"
+            | "txt"
+            | "cfg"
+            | "gxt2"
     )
 }
 
 fn is_previewable_3d(ext: &str, type_id: u8) -> bool {
-    matches!(type_id, 2..=4) || matches!(ext.to_ascii_lowercase().as_str(), "zft" | "zdr" | "zdd")
+    matches!(type_id, 2..=4 | 6 | 7)
+        || matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "zft" | "zdr" | "zdd" | "zbn" | "zbd"
+        )
 }
 
 fn split_stem_and_hi(name: &str) -> (String, bool) {
@@ -252,7 +276,7 @@ fn index_rpf_archive(
         let disp = res.display_name;
         let ext = ext_of_path(&disp);
         let tid = entry.location.type_id;
-        if !matches!(tid, 2..=5) && !is_supported_native_ext(&ext) {
+        if !matches!(tid, 2..=7) && !is_supported_native_ext(&ext) {
             continue;
         }
         let id = if rpf_prefix.is_empty() {
@@ -779,7 +803,7 @@ pub(crate) fn preview_external_native_studio_core(
         .ok_or_else(|| format!("external item '{item_id}' not found in source"))?;
     if !target.item.previewable_3d {
         return Err(format!(
-            "'{}' is not a previewable 3D model (.zft/.zdr/.zdd)",
+            "'{}' is not a previewable 3D model (.zft/.zdr/.zdd/.zbn/.zbd)",
             target.item.display_name
         ));
     }
@@ -790,6 +814,33 @@ pub(crate) fn preview_external_native_studio_core(
             "'{}' has no known virtual_size (wrap with RSC8 or load from an .rpf archive)",
             target.item.display_name
         ));
+    }
+
+    if matches!(target.item.type_id, 6 | 7) || target.item.ext == "zbn" || target.item.ext == "zbd"
+    {
+        let is_dict = target.item.type_id == 7 || target.item.ext == "zbd";
+        let decoded = decode_collision(raw_model, v_sz, is_dict, &target.item.display_name)
+            .map_err(|e| e.to_string())?;
+        let (glb, summary) = collision_to_glb(&decoded).map_err(|e| e.to_string())?;
+        return Ok(VehicleStudioPayload {
+            summary,
+            glb_base64: base64_encode(&glb),
+            available_lods: vec![0],
+            active_lod: 0,
+            has_hi_variant: false,
+            using_hi_variant: false,
+            is_vehicle: false,
+            bones: Vec::new(),
+            parts: Vec::new(),
+            materials: Vec::new(),
+            liveries: Vec::new(),
+            available_rims: Vec::new(),
+            active_rim_id: None,
+            bcpack_missing: false,
+            bcpack_missing_count: 0,
+            texture_sources: Default::default(),
+            collision: Some(decoded.overlay),
+        });
     }
 
     let drawables = match target.item.type_id {
@@ -842,31 +893,69 @@ pub(crate) fn preview_external_native_studio_core(
         }
     }
 
+    // Search companion external collision (.zbn/.zbd) matching stem, stem_col, or hi@stem.
+    let col_matches = |name: &str| -> Option<u8> {
+        let (s, _) = split_stem_and_hi(name);
+        if s == target_stem {
+            Some(0)
+        } else if s == format!("{target_stem}_col") {
+            Some(1)
+        } else if s == format!("hi@{target_stem}") {
+            Some(2)
+        } else {
+            None
+        }
+    };
+    let mut collision_overlay: Option<CollisionOverlayData> = payloads
+        .values()
+        .filter_map(|p| {
+            let is_col =
+                matches!(p.item.type_id, 6 | 7) || p.item.ext == "zbn" || p.item.ext == "zbd";
+            if !is_col {
+                return None;
+            }
+            col_matches(&p.item.display_name).map(|prio| (prio, p))
+        })
+        .min_by_key(|(prio, p)| (*prio, p.item.display_name.clone()))
+        .and_then(|(_, p)| {
+            let (raw, rsc8_v, _) = strip_rsc8_if_present(&p.raw_bytes);
+            let cv = p.item.virtual_size.or(rsc8_v).unwrap_or(0) as usize;
+            let is_dict = p.item.type_id == 7 || p.item.ext == "zbd";
+            decode_collision(raw, cv, is_dict, &p.item.display_name)
+                .ok()
+                .map(|d| d.overlay)
+        });
+
     // Bonus: if previewing a standalone file (e.g. my_car.zft), also probe its parent directory
-    // non-recursively for matching `<stem>.ztd`, `<stem>_hi.ztd`, `<stem>+hi.ztd`, or `vehshare.ztd`.
-    if source_path.is_file() && loaded_ztds < MAX_COMPANION_EXTERNAL_ZTDS {
+    // non-recursively for matching `<stem>.ztd`, `<stem>_hi.ztd`, `<stem>+hi.ztd`, `vehshare.ztd`,
+    // and companion `<stem>.zbn` / `<stem>.zbd`.
+    if source_path.is_file() {
         if let Some(parent) = source_path.parent() {
             if let Ok(rd) = fs::read_dir(parent) {
-                let mut sibs: Vec<PathBuf> = rd
-                    .filter_map(Result::ok)
-                    .filter(|e| {
-                        let Ok(ft) = e.file_type() else {
-                            return false;
-                        };
-                        if !ft.is_file() || ft.is_symlink() {
-                            return false;
-                        }
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if !name.to_ascii_lowercase().ends_with(".ztd") {
-                            return false;
-                        }
+                let mut sib_ztds: Vec<PathBuf> = Vec::new();
+                let mut sib_cols: Vec<(u8, PathBuf)> = Vec::new();
+                for e in rd.filter_map(Result::ok) {
+                    let Ok(ft) = e.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() || ft.is_symlink() {
+                        continue;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with(".ztd") {
                         let (s, _) = split_stem_and_hi(&name);
-                        s == target_stem || s == "vehshare" || s == "vehicles_shared"
-                    })
-                    .map(|e| e.path())
-                    .collect();
-                sibs.sort();
-                for sib in sibs {
+                        if s == target_stem || s == "vehshare" || s == "vehicles_shared" {
+                            sib_ztds.push(e.path());
+                        }
+                    } else if lower.ends_with(".zbn") || lower.ends_with(".zbd") {
+                        if let Some(prio) = col_matches(&name) {
+                            sib_cols.push((prio, e.path()));
+                        }
+                    }
+                }
+                sib_ztds.sort();
+                for sib in sib_ztds {
                     if loaded_ztds >= MAX_COMPANION_EXTERNAL_ZTDS {
                         break;
                     }
@@ -882,6 +971,23 @@ pub(crate) fn preview_external_native_studio_core(
                                     .to_string();
                                 catalog.add_companion_ztd(label, dict, ztd_raw.to_vec());
                                 loaded_ztds += 1;
+                            }
+                        }
+                    }
+                }
+                if collision_overlay.is_none() {
+                    sib_cols.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    if let Some((_, col_path)) = sib_cols.first() {
+                        if let Ok(bytes) = read_bounded_bytes(col_path) {
+                            let (c_raw, c_v_opt, _) = strip_rsc8_if_present(&bytes);
+                            let c_v = c_v_opt.unwrap_or(0) as usize;
+                            let name = col_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("companion.zbn");
+                            let is_dict = name.to_ascii_lowercase().ends_with(".zbd");
+                            if let Ok(decoded) = decode_collision(c_raw, c_v, is_dict, name) {
+                                collision_overlay = Some(decoded.overlay);
                             }
                         }
                     }
@@ -902,6 +1008,7 @@ pub(crate) fn preview_external_native_studio_core(
         available_rims: Vec::new(),
         rim_override: None,
         export_options: None,
+        collision: collision_overlay,
     })
     .map_err(|e| e.to_string())?;
     Ok(studio)

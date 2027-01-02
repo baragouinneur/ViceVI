@@ -4,6 +4,7 @@ import {
   Bone,
   Box,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Grid3x3,
@@ -11,9 +12,11 @@ import {
   Palette,
   RefreshCw,
   RotateCcw,
+  Shield,
   Sliders,
   Sparkles,
   Sun,
+  Upload,
   Wrench,
   X,
 } from "lucide-react";
@@ -28,6 +31,7 @@ import type {
   PaintRecipe,
   StudioBoneInfo,
   StudioRimInfo,
+  StudioTextureLink,
   TextureSourceKind,
   VehicleExportOptions,
   VehicleStudioPayload,
@@ -49,6 +53,8 @@ interface VehicleStudioModalProps {
   initialLod?: number;
   onClose: () => void;
   onLoadBcpackTables?: () => Promise<void>;
+  onInspectTexture?: (link: StudioTextureLink) => Promise<void>;
+  onReplaceTextureLink?: (link: StudioTextureLink) => Promise<boolean>;
   onToast?: (kind: "success" | "warn" | "error", text: string) => void;
 }
 
@@ -82,6 +88,8 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   initialLod = 0,
   onClose,
   onLoadBcpackTables,
+  onInspectTexture,
+  onReplaceTextureLink,
   onToast,
 }) => {
   const { t } = useI18n();
@@ -103,6 +111,7 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   const [lighting, setLighting] = useState<StudioLightingPreset>("showroom");
   const [renderMode, setRenderMode] = useState<StudioRenderMode>("pbr");
   const [showBones, setShowBones] = useState(false);
+  const [showCollision, setShowCollision] = useState(entry?.asset_kind === "collision");
   const [showBox, setShowBox] = useState(false);
   const [turntable, setTurntable] = useState(false);
   const [resetNonce, setResetNonce] = useState(0);
@@ -124,6 +133,7 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   const partNodesRef = useRef<Map<string, THREE.Object3D>>(new Map());
   const meshOrigRef = useRef<Map<THREE.Mesh, OriginalMaterialSnapshot>>(new Map());
   const boneHelperGroupRef = useRef<THREE.Group | null>(null);
+  const collisionGroupRef = useRef<THREE.Group | null>(null);
   const boxHelperRef = useRef<THREE.BoxHelper | null>(null);
   const lightsRef = useRef<{
     hemi: THREE.HemisphereLight;
@@ -515,6 +525,38 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
           root.position.y += size.y / 2;
           scene.add(root);
 
+          // Collision wireframe overlay attached to root AFTER Box3 framing
+          const colGroup = new THREE.Group();
+          colGroup.visible = showCollision;
+          if (payload.collision && payload.collision.wireframe_segments.length >= 6) {
+            const segs = payload.collision.wireframe_segments;
+            const posArr = new Float32Array(segs);
+            const colArr = new Float32Array(segs.length);
+            const srcColors = payload.collision.wireframe_colors;
+            if (srcColors && srcColors.length === segs.length) {
+              colArr.set(srcColors);
+            } else {
+              for (let i = 0; i < segs.length; i += 3) {
+                colArr[i] = 0.22;
+                colArr[i + 1] = 0.85;
+                colArr[i + 2] = 0.96;
+              }
+            }
+            const colGeo = new THREE.BufferGeometry();
+            colGeo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+            colGeo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+            const colMat = new THREE.LineBasicMaterial({
+              vertexColors: true,
+              transparent: true,
+              opacity: 0.9,
+            });
+            const colLines = new THREE.LineSegments(colGeo, colMat);
+            colLines.renderOrder = 95;
+            colGroup.add(colLines);
+          }
+          collisionGroupRef.current = colGroup;
+          root.add(colGroup);
+
           // Bone overlay (spheres + parent-child links)
           const boneGroup = new THREE.Group();
           boneGroup.visible = showBones;
@@ -600,7 +642,11 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
       }
       generatedTexturesRef.current = [];
       scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
+        if (
+          obj instanceof THREE.Mesh ||
+          obj instanceof THREE.Line ||
+          obj instanceof THREE.LineSegments
+        ) {
           obj.geometry.dispose();
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
           mats.forEach((m) => m.dispose());
@@ -611,6 +657,7 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
       sceneRef.current = null;
       rootRef.current = null;
       boneHelperGroupRef.current = null;
+      collisionGroupRef.current = null;
       boxHelperRef.current = null;
       lightsRef.current = null;
       boneNodesRef.current.clear();
@@ -635,6 +682,10 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
   useEffect(() => {
     if (boneHelperGroupRef.current) boneHelperGroupRef.current.visible = showBones;
   }, [showBones]);
+
+  useEffect(() => {
+    if (collisionGroupRef.current) collisionGroupRef.current.visible = showCollision;
+  }, [showCollision]);
 
   useEffect(() => {
     if (boxHelperRef.current) boxHelperRef.current.visible = showBox;
@@ -911,6 +962,16 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
                 onClick={() => setShowBones((v) => !v)}
               >
                 <Bone size={11} /> {t("studio.toggleBones")}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${showCollision ? "btn-primary" : "btn-secondary"}`}
+                disabled={!payload?.collision}
+                title={payload?.collision ? undefined : t("studio.noCollisionFound")}
+                onClick={() => setShowCollision((v) => !v)}
+              >
+                <Shield size={11} /> {t("studio.toggleCollision")}
+                {payload?.collision ? ` (${payload.collision.shape_count})` : ""}
               </button>
               <button
                 type="button"
@@ -1211,6 +1272,12 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
                       const ds = sourceLabel(m.diffuse_source, t);
                       const ns = sourceLabel(m.normal_source, t);
                       const rs = sourceLabel(m.roughness_source, t);
+                      const slotLinks = [
+                        { key: "diffuse", label: t("studio.srcDiffuse"), meta: ds, link: m.diffuse_link },
+                        { key: "normal", label: t("studio.srcNormal"), meta: ns, link: m.normal_link },
+                        { key: "roughness", label: t("studio.srcRoughness"), meta: rs, link: m.roughness_link },
+                      ];
+                      const hasAnyLink = slotLinks.some((s) => Boolean(s.link));
                       return (
                         <div key={m.index} className="studio-mat-card">
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
@@ -1221,17 +1288,68 @@ export const VehicleStudioModal: React.FC<VehicleStudioModalProps> = ({
                               {m.role}
                             </span>
                           </div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
-                            <span className={`pill pill-mono ${ds.cls}`} style={{ fontSize: 9.5 }}>
-                              {t("studio.srcDiffuse")}: {ds.label}
-                            </span>
-                            <span className={`pill pill-mono ${ns.cls}`} style={{ fontSize: 9.5 }}>
-                              {t("studio.srcNormal")}: {ns.label}
-                            </span>
-                            <span className={`pill pill-mono ${rs.cls}`} style={{ fontSize: 9.5 }}>
-                              {t("studio.srcRoughness")}: {rs.label}
-                            </span>
-                          </div>
+                          {hasAnyLink ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+                              {slotLinks.map(({ key, label, meta, link }) =>
+                                link ? (
+                                  <div key={key} className="studio-mat-slot-row">
+                                    <span className={`pill pill-mono ${meta.cls}`} style={{ fontSize: 9.5, flexShrink: 0 }}>
+                                      {label}
+                                    </span>
+                                    <span className="mono truncate" style={{ fontSize: 10.5, color: "var(--text)", flex: 1 }}>
+                                      {link.texture_name}
+                                    </span>
+                                    <div className="studio-mat-actions">
+                                      {onInspectTexture && link.archive_path && link.entry_name64_hex && (
+                                        <button
+                                          type="button"
+                                          className="btn-icon btn-icon-sm"
+                                          title={t("studio.inspectTexture")}
+                                          aria-label={t("studio.inspectTexture")}
+                                          onClick={() => void onInspectTexture(link)}
+                                        >
+                                          <ExternalLink size={11} />
+                                        </button>
+                                      )}
+                                      {link.editable && onReplaceTextureLink && (
+                                        <button
+                                          type="button"
+                                          className="btn-icon btn-icon-sm"
+                                          title={t("studio.replaceTexture")}
+                                          aria-label={t("studio.replaceTexture")}
+                                          onClick={() => {
+                                            void onReplaceTextureLink(link).then((ok) => {
+                                              if (ok) void fetchStudio(activeLod, useHiVariant, selectedRim);
+                                            });
+                                          }}
+                                        >
+                                          <Upload size={11} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div key={key} className="studio-mat-slot-row">
+                                    <span className={`pill pill-mono ${meta.cls}`} style={{ fontSize: 9.5 }}>
+                                      {label}: {meta.label}
+                                    </span>
+                                  </div>
+                                )
+                              )}
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                              <span className={`pill pill-mono ${ds.cls}`} style={{ fontSize: 9.5 }}>
+                                {t("studio.srcDiffuse")}: {ds.label}
+                              </span>
+                              <span className={`pill pill-mono ${ns.cls}`} style={{ fontSize: 9.5 }}>
+                                {t("studio.srcNormal")}: {ns.label}
+                              </span>
+                              <span className={`pill pill-mono ${rs.cls}`} style={{ fontSize: 9.5 }}>
+                                {t("studio.srcRoughness")}: {rs.label}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

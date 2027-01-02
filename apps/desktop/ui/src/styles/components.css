@@ -2568,3 +2568,62 @@
   gap: 5px;
   flex-wrap: wrap;
 }
+
+/* v0.8.0 — Find/Replace bar, Audio volume row, Studio material link actions */
+.find-replace-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+
+.find-match {
+  background: rgba(216, 227, 47, 0.25);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.find-match.active {
+  background: rgba(216, 227, 47, 0.72);
+  color: #11110b;
+  outline: 1px solid var(--accent-border);
+}
+
+.audio-volume-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+}
+
+.audio-volume-row input[type="range"] {
+  flex: 1;
+  min-width: 72px;
+  accent-color: var(--accent);
+}
+
+.studio-mat-slot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 11px;
+}
+
+.studio-mat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+

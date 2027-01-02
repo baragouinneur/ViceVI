@@ -147,6 +147,9 @@ pub fn inspect_research(kind: &str, data: &[u8], virtual_size: usize) -> Researc
             &mut warnings,
         );
         ("RAGE 9 Drawable (.zdr/.zdd)", "partial")
+    } else if kind == "collision" {
+        dissect_collision(data, virtual_size, &mut sections, &mut warnings);
+        ("RAGE 9 Collision Bounds (.zbn/.zbd)", "partial")
     } else {
         dissect_generic(data, &mut sections);
         ("Generic Binary", "unverified")
@@ -534,6 +537,63 @@ fn dissect_drawable(
             hex_sample: None,
         });
     }
+}
+
+fn dissect_collision(
+    data: &[u8],
+    virtual_size: usize,
+    sections: &mut Vec<ResearchSection>,
+    warnings: &mut Vec<String>,
+) {
+    let vsize = if virtual_size > 0 && virtual_size <= data.len() {
+        virtual_size
+    } else {
+        data.len()
+    };
+    let virt = &data[..vsize];
+    let raw_type = virt.get(0x10).copied().unwrap_or(0xFF);
+    let radius = virt
+        .get(0x14..0x18)
+        .and_then(|s| s.try_into().ok())
+        .map(f32::from_le_bytes)
+        .unwrap_or(0.0);
+    let margin = virt
+        .get(0x2C..0x30)
+        .and_then(|s| s.try_into().ok())
+        .map(f32::from_le_bytes)
+        .unwrap_or(0.0);
+    let child_count = rd16(virt, 0x98).unwrap_or(0);
+    let ptr_70 = rd64(virt, 0x70).unwrap_or(0);
+    let ptr_78 = rd64(virt, 0x78).unwrap_or(0);
+    let ptr_88 = rd64(virt, 0x88).unwrap_or(0);
+    let flags = virt.get(0x11).copied().unwrap_or(0);
+
+    warnings.push(
+        "Collision bounds (.zbn/.zbd) are read-only; unverified retail body records degrade to AABB wireframe."
+            .into(),
+    );
+    sections.push(ResearchSection {
+        title: "phBound Header".into(),
+        summary: format!(
+            "type=0x{raw_type:02X}, flags=0x{flags:02X}, radius={radius:.3}, children={child_count}"
+        ),
+        fields: vec![
+            field("Virtual Size", format!("{vsize} bytes")),
+            field(
+                "Physical Size",
+                format!("{} bytes", data.len().saturating_sub(vsize)),
+            ),
+            field("Type Byte (+0x10)", format!("0x{raw_type:02X}")),
+            field("Flags (+0x11)", format!("0x{flags:02X}")),
+            field("Radius (+0x14)", format!("{radius:.4}")),
+            field("Margin (+0x2C)", format!("{margin:.4}")),
+            field("Bounds Ptr (+0x70)", format!("0x{ptr_70:016X}")),
+            field("Matrices Ptr (+0x78)", format!("0x{ptr_78:016X}")),
+            field("AABBs Ptr (+0x88)", format!("0x{ptr_88:016X}")),
+            field("Count (+0x98)", child_count.to_string()),
+        ],
+        hex_sample: Some(hex_sample(virt, 160)),
+    });
 }
 
 fn dissect_generic(data: &[u8], sections: &mut Vec<ResearchSection>) {

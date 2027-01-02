@@ -143,7 +143,7 @@ pub fn classify_asset(
         3 => (AssetKind::Fragment, SpecCoverage::Partial),
         4 => (AssetKind::DrawableDict, SpecCoverage::Partial),
         5 => (AssetKind::TextureDict, SpecCoverage::Verified),
-        6 => (AssetKind::Collision, SpecCoverage::UnverifiedRaw),
+        6 | 7 => (AssetKind::Collision, SpecCoverage::Partial),
         11 => (AssetKind::MetadataPsin, SpecCoverage::Partial),
         73 | 74 => (AssetKind::MapData, SpecCoverage::UnverifiedRaw),
         89 => (AssetKind::Script, SpecCoverage::UnverifiedRaw),
@@ -155,6 +155,7 @@ pub fn classify_asset(
             Some("zdr") => (AssetKind::Drawable, SpecCoverage::Partial),
             Some("zdd") => (AssetKind::DrawableDict, SpecCoverage::Partial),
             Some("zft") => (AssetKind::Fragment, SpecCoverage::Partial),
+            Some("zbn") | Some("zbd") => (AssetKind::Collision, SpecCoverage::Partial),
             Some("awc") => (AssetKind::AudioAwc, SpecCoverage::Verified),
             Some("xml") | Some("meta") | Some("json") | Some("txt") | Some("cfg") => {
                 (AssetKind::XmlText, SpecCoverage::Verified)
@@ -184,6 +185,8 @@ pub enum PreviewPayload {
         language: String,
         content: String,
         line_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        psin_stats: Option<metadata::psin::PsinResolutionStats>,
     },
     TextTable {
         entries: Vec<metadata::gxt::TextTableEntry>,

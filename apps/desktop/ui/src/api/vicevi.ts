@@ -19,6 +19,7 @@ import type {
   EntrySortField,
   ExportedAudioStream,
   ExportedBinary,
+  ExportAllAudioResult,
   ExportAllTexturesResult,
   ExportModResult,
   ExtractResult,
@@ -936,6 +937,38 @@ export const viceviApi = {
           typeId,
         })
       : previewMock.getEntryThumbnail(archiveVirtualPath, entryName64Hex, typeId),
+
+  findEntry: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId?: number | null
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<EntryRow | null>("find_entry", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId: typeId ?? null,
+        })
+      : previewMock.findEntry(archiveVirtualPath, entryName64Hex, typeId ?? null),
+
+  exportAllAudioStreams: (
+    profileId: string,
+    archiveVirtualPath: string,
+    entryName64Hex: string,
+    typeId: number,
+    destDir: string
+  ) =>
+    !isUsingPreviewSandbox()
+      ? invoke<ExportAllAudioResult>("export_all_audio_streams", {
+          profileId,
+          archiveVirtualPath,
+          entryName64Hex,
+          typeId,
+          destDir,
+        })
+      : previewMock.exportAllAudioStreams(destDir),
 
   exitApp: () => (isTauriRuntime() ? invoke<void>("exit_app") : Promise.resolve()),
 };

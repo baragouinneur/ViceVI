@@ -162,6 +162,14 @@ export interface ModelSummary {
   is_vehicle?: boolean;
   has_hi_variant?: boolean;
   bcpack_missing?: boolean;
+  is_collision?: boolean;
+  collision_shape_count?: number;
+}
+
+export interface PsinResolutionStats {
+  total_hashes: number;
+  resolved_hashes: number;
+  auto_harvested_now: number;
 }
 
 export interface AwcStreamSummary {
@@ -189,7 +197,13 @@ export interface RawInspection {
 }
 
 export type PreviewPayload =
-  | { type: "text"; language: string; content: string; line_count: number }
+  | {
+      type: "text";
+      language: string;
+      content: string;
+      line_count: number;
+      psin_stats?: PsinResolutionStats | null;
+    }
   | { type: "text_table"; entries: TextTableEntry[]; groups: number; string_pages: number }
   | {
       type: "textures";
@@ -343,6 +357,14 @@ export interface ExportedAudioStream {
   data_base64: string;
 }
 
+export interface ExportAllAudioResult {
+  exported: number;
+  failed: number;
+  skipped: number;
+  dest_dir: string;
+  warnings: string[];
+}
+
 export interface ImportNameDictionaryStats {
   lines_read: number;
   entries_added: number;
@@ -437,6 +459,7 @@ export interface HarvestProgress {
   bytes_scanned: number;
   names_discovered: number;
   entries_updated: number;
+  psin_hashes_resolved?: number;
   current_source: string | null;
   finished: boolean;
   cancelled: boolean;
@@ -768,6 +791,57 @@ export interface StudioPartInfo {
   triangle_count: number;
 }
 
+export type CollisionShapeKind =
+  | "Sphere"
+  | "Capsule"
+  | "Box"
+  | "Geometry"
+  | "Bvh"
+  | "Composite"
+  | "Disc"
+  | "Cylinder"
+  | "AabbFallback";
+
+export interface CollisionShapeSummary {
+  index: number;
+  kind: CollisionShapeKind;
+  raw_type: number;
+  aabb_min: [number, number, number];
+  aabb_max: [number, number, number];
+  radius: number;
+  vertex_count: number;
+  edge_count: number;
+  child_count: number;
+  is_aabb_fallback: boolean;
+}
+
+export interface CollisionOverlayData {
+  source_name: string;
+  bound_count: number;
+  shape_count: number;
+  vertex_count: number;
+  edge_count: number;
+  aabb_min: [number, number, number];
+  aabb_max: [number, number, number];
+  is_z_up: boolean;
+  shapes: CollisionShapeSummary[];
+  wireframe_segments: number[];
+  wireframe_colors?: number[];
+}
+
+export interface StudioTextureLink {
+  slot: string;
+  source: TextureSourceKind;
+  texture_name: string;
+  archive_path: string | null;
+  entry_name64_hex: string | null;
+  entry_type_id: number | null;
+  entry_display_name: string | null;
+  texture_index: number | null;
+  bcpack_blocked: boolean;
+  editable: boolean;
+}
+
 export interface StudioMaterialInfo {
   index: number;
   name: string;
@@ -777,6 +851,9 @@ export interface StudioMaterialInfo {
   roughness_source: TextureSourceKind;
   diffuse_name: string | null;
   bcpack_blocked: boolean;
+  diffuse_link?: StudioTextureLink | null;
+  normal_link?: StudioTextureLink | null;
+  roughness_link?: StudioTextureLink | null;
 }
 
 export interface StudioLiveryInfo {
@@ -840,6 +917,7 @@ export interface VehicleStudioPayload {
   bcpack_missing: boolean;
   bcpack_missing_count: number;
   texture_sources: TextureResolutionReport;
+  collision?: CollisionOverlayData | null;
 }
 
 export interface EntryThumbnail {

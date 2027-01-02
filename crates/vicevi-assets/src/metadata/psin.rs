@@ -7,6 +7,7 @@
 
 use crate::{AssetError, AssetResult};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use vicevi_names::NameRegistry;
 
 pub const ROOT_DOCUMENT_HASH: u32 = 0xDE39_6FE2;
@@ -79,6 +80,13 @@ pub struct PsinContainer {
     pub vectors: Vec<[f32; 3]>,
     pub u64_hashes: Vec<u64>,
     pub has_unverified_sections: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PsinResolutionStats {
+    pub total_hashes: usize,
+    pub resolved_hashes: usize,
+    pub auto_harvested_now: usize,
 }
 
 fn rd16(b: &[u8], o: usize) -> AssetResult<u16> {
@@ -185,8 +193,66 @@ impl PsinContainer {
         })
     }
 
+    /// Collect all non-builtin 64-bit and 32-bit hashes referenced by this PSIN container.
+    pub fn collect_hashes(&self) -> (HashSet<u64>, HashSet<u32>) {
+        let mut h64 = HashSet::new();
+        let mut hj = HashSet::new();
+        for s in &self.structs {
+            if s.name_hash != ROOT_DOCUMENT_HASH {
+                hj.insert(s.name_hash);
+            }
+            for m in &s.members {
+                hj.insert(m.name_hash);
+            }
+        }
+        for e in &self.enums {
+            hj.insert(e.name_hash);
+            for v in &e.values {
+                h64.insert(v.name_hash);
+            }
+        }
+        for n in &self.nodes {
+            if n.name_hash != ROOT_DOCUMENT_HASH {
+                hj.insert(n.name_hash);
+            }
+        }
+        for a in &self.attrs {
+            hj.insert(a.name_hash);
+            if a.attr_type == 0 {
+                hj.insert(a.raw_value);
+            } else if a.attr_type == 5 {
+                if let Some(&h) = self.u64_hashes.get(a.raw_value as usize) {
+                    h64.insert(h);
+                }
+            }
+        }
+        for &h in &self.u64_hashes {
+            h64.insert(h);
+        }
+        (h64, hj)
+    }
+
+    /// Compute hash resolution coverage stats against an optional registry.
+    pub fn resolution_stats(&self, names: Option<&NameRegistry>) -> PsinResolutionStats {
+        let (h64, hj) = self.collect_hashes();
+        let total_hashes = h64.len() + hj.len();
+        let resolved_hashes = match names {
+            Some(reg) => {
+                h64.iter().filter(|h| reg.has_resolved_name64(**h)).count()
+                    + hj.iter().filter(|h| reg.has_resolved_joaat(**h)).count()
+            }
+            None => 0,
+        };
+        PsinResolutionStats {
+            total_hashes,
+            resolved_hashes,
+            auto_harvested_now: 0,
+        }
+    }
+
     /// Render the decoded DOM (or schema summary if non-DOM) to readable XML.
     pub fn to_xml(&self, names: Option<&NameRegistry>) -> String {
+        const MAX_SCHEMA_ITEMS: usize = 256;
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
         if self.has_unverified_sections {
@@ -208,13 +274,71 @@ impl PsinContainer {
                 self.structs.len(),
                 self.enums.len()
             ));
-            for s in &self.structs {
+            for s in self.structs.iter().take(MAX_SCHEMA_ITEMS) {
                 let sname = resolve_hash(s.name_hash, names);
+                if s.members.is_empty() {
+                    out.push_str(&format!(
+                        "  <Struct name=\"{sname}\" size=\"{}\" members=\"0\" signature=\"0x{:08x}\"/>\n",
+                        s.size, s.signature
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  <Struct name=\"{sname}\" size=\"{}\" members=\"{}\" signature=\"0x{:08x}\">\n",
+                        s.size,
+                        s.members.len(),
+                        s.signature
+                    ));
+                    for m in s.members.iter().take(MAX_SCHEMA_ITEMS) {
+                        let mname = resolve_hash(m.name_hash, names);
+                        out.push_str(&format!(
+                            "    <Member name=\"{mname}\" offset=\"0x{:x}\" type=\"{}\" subType=\"{}\"/>\n",
+                            m.offset, m.type_code, m.sub_type
+                        ));
+                    }
+                    if s.members.len() > MAX_SCHEMA_ITEMS {
+                        out.push_str(&format!(
+                            "    <!-- {} more members omitted -->\n",
+                            s.members.len() - MAX_SCHEMA_ITEMS
+                        ));
+                    }
+                    out.push_str("  </Struct>\n");
+                }
+            }
+            if self.structs.len() > MAX_SCHEMA_ITEMS {
                 out.push_str(&format!(
-                    "  <Struct name=\"{sname}\" size=\"{}\" members=\"{}\" signature=\"0x{:08x}\"/>\n",
-                    s.size,
-                    s.members.len(),
-                    s.signature
+                    "  <!-- {} more structs omitted -->\n",
+                    self.structs.len() - MAX_SCHEMA_ITEMS
+                ));
+            }
+            for e in self.enums.iter().take(MAX_SCHEMA_ITEMS) {
+                let ename = resolve_hash(e.name_hash, names);
+                if e.values.is_empty() {
+                    out.push_str(&format!("  <Enum name=\"{ename}\" values=\"0\"/>\n"));
+                } else {
+                    out.push_str(&format!(
+                        "  <Enum name=\"{ename}\" values=\"{}\">\n",
+                        e.values.len()
+                    ));
+                    for v in e.values.iter().take(MAX_SCHEMA_ITEMS) {
+                        let vname = resolve_hash64(v.name_hash, names);
+                        out.push_str(&format!(
+                            "    <Value name=\"{vname}\" value=\"{}\"/>\n",
+                            v.value
+                        ));
+                    }
+                    if e.values.len() > MAX_SCHEMA_ITEMS {
+                        out.push_str(&format!(
+                            "    <!-- {} more values omitted -->\n",
+                            e.values.len() - MAX_SCHEMA_ITEMS
+                        ));
+                    }
+                    out.push_str("  </Enum>\n");
+                }
+            }
+            if self.enums.len() > MAX_SCHEMA_ITEMS {
+                out.push_str(&format!(
+                    "  <!-- {} more enums omitted -->\n",
+                    self.enums.len() - MAX_SCHEMA_ITEMS
                 ));
             }
             out.push_str("</PsinContainer>\n");
@@ -295,7 +419,7 @@ impl PsinContainer {
             5 => self
                 .u64_hashes
                 .get(attr.raw_value as usize)
-                .map(|h| format!("0x{h:016x}"))
+                .map(|&h| resolve_hash64(h, names))
                 .unwrap_or_else(|| format!("hash64[{}]", attr.raw_value)),
             other => format!("type{other}:0x{:08x}", attr.raw_value),
         }
@@ -621,10 +745,20 @@ fn parse_root_dom(body: &[u8]) -> AssetResult<PsinRootDomTuple> {
 }
 
 fn resolve_hash(hash: u32, names: Option<&NameRegistry>) -> String {
+    if hash == ROOT_DOCUMENT_HASH {
+        return "root_document".into();
+    }
     names
         .and_then(|r| r.resolve_hash_only(hash))
         .map(str::to_string)
         .unwrap_or_else(|| format!("hash_{hash:08x}"))
+}
+
+fn resolve_hash64(hash: u64, names: Option<&NameRegistry>) -> String {
+    names
+        .and_then(|r| r.resolve_hash64_only(hash))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("0x{hash:016x}"))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -637,6 +771,7 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vicevi_rpf9::{joaat, name64};
 
     #[test]
     fn hostile_counts_rejected_before_alloc() {
@@ -649,5 +784,66 @@ mod tests {
         lenm[0x08..0x10].copy_from_slice(&SENTINEL_EE);
         lenm[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_lenm(&lenm).is_err());
+    }
+
+    #[test]
+    fn collect_hashes_stats_hash64_and_schema_view() {
+        let h_root = joaat(b"DemoRoot");
+        let h_attr = joaat(b"targetRef");
+        let h_val64 = name64("vehicles/vice_gt");
+        let bin = PsinContainer::build_synthetic_dom(h_root, &[(h_attr, 0, 5)], &[], &[h_val64]);
+        let psin = PsinContainer::parse(&bin).unwrap();
+        let (s64, sj) = psin.collect_hashes();
+        assert!(s64.contains(&h_val64));
+        assert!(sj.contains(&h_root));
+        assert!(sj.contains(&h_attr));
+        let st_before = psin.resolution_stats(None);
+        assert_eq!(st_before.total_hashes, 3);
+        assert_eq!(st_before.resolved_hashes, 0);
+
+        let mut names = NameRegistry::new();
+        names.insert_harvested_name("DemoRoot");
+        names.insert_harvested_name("targetRef");
+        names.insert_harvested_name("vehicles/vice_gt");
+        let st_after = psin.resolution_stats(Some(&names));
+        assert_eq!(st_after.resolved_hashes, 3);
+        let xml = psin.to_xml(Some(&names));
+        assert!(xml.contains("<DemoRoot"));
+        assert!(xml.contains("targetRef=\"vehicles/vice_gt\""));
+
+        // Non-DOM schema view renders members and enum values.
+        let schema = PsinContainer {
+            sections: vec![],
+            structs: vec![PsinStruct {
+                name_hash: ROOT_DOCUMENT_HASH,
+                signature: 0x1234,
+                size: 16,
+                members: vec![PsinMember {
+                    name_hash: h_attr,
+                    offset: 4,
+                    type_code: 2,
+                    sub_type: 0,
+                    reference: 0,
+                    extra: 0,
+                }],
+            }],
+            enums: vec![PsinEnum {
+                name_hash: h_root,
+                values: vec![PsinEnumValue {
+                    value: 7,
+                    name_hash: h_val64,
+                }],
+            }],
+            nodes: vec![],
+            attrs: vec![],
+            vectors: vec![],
+            u64_hashes: vec![],
+            has_unverified_sections: false,
+        };
+        let s_xml = schema.to_xml(Some(&names));
+        assert!(s_xml.contains("name=\"root_document\""));
+        assert!(s_xml.contains("<Member name=\"targetRef\""));
+        assert!(s_xml.contains("<Enum name=\"DemoRoot\""));
+        assert!(s_xml.contains("<Value name=\"vehicles/vice_gt\" value=\"7\"/>"));
     }
 }
