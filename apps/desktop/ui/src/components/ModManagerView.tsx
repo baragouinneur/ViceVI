@@ -154,7 +154,14 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
   const enabledCount = sortedMods.filter((m) => m.enabled).length;
   const conflictsCount = preflight?.conflicts.length ?? 0;
 
-  const safeCount = (preflight?.archives ?? []).filter((a) => a.mode === "in_place_signed").length;
+  const safeCount = (preflight?.archives ?? []).filter(
+    (a) =>
+      a.mode === "in_place_signed" ||
+      a.mode === "loose_ttpf" ||
+      a.mode === "loose_files" ||
+      a.mode === "vise_loose" ||
+      a.mode === "openrage_loose"
+  ).length;
   const rebuildCount = (preflight?.archives ?? []).filter((a) => a.mode === "full_rebuild").length;
   const refusedCount = (preflight?.archives ?? []).filter((a) => a.mode === "refused").length;
 
@@ -517,7 +524,11 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
               ) : (
                 (preflight?.archives ?? []).map((arch) => {
                   const statusColor =
-                    arch.mode === "in_place_signed"
+                    arch.mode === "in_place_signed" ||
+                    arch.mode === "loose_ttpf" ||
+                    arch.mode === "loose_files" ||
+                    arch.mode === "vise_loose" ||
+                    arch.mode === "openrage_loose"
                       ? "var(--green)"
                       : arch.mode === "full_rebuild"
                         ? "var(--amber)"
@@ -856,9 +867,15 @@ export const ModManagerView: React.FC<ModManagerViewProps> = ({
                   const pill =
                     arch.mode === "in_place_signed"
                       ? { cls: "pill-green", label: "in_place_signed", desc: t("mods.modeInPlaceDesc") }
-                      : arch.mode === "full_rebuild"
-                        ? { cls: "pill-amber", label: "full_rebuild", desc: t("mods.modeRebuildDesc") }
-                        : { cls: "pill-red", label: "refused", desc: t("mods.modeRefusedDesc") };
+                      : arch.mode === "loose_ttpf"
+                        ? { cls: "pill-green", label: "loose_ttpf", desc: t("mods.modeLooseTtpfDesc") }
+                        : arch.mode === "loose_files"
+                          ? { cls: "pill-green", label: "loose_files", desc: t("mods.modeLooseFilesDesc") }
+                          : arch.mode === "vise_loose" || arch.mode === "openrage_loose"
+                            ? { cls: "pill-green", label: arch.mode, desc: t("mods.modeLooseDesc") }
+                            : arch.mode === "full_rebuild"
+                              ? { cls: "pill-amber", label: "full_rebuild", desc: t("mods.modeRebuildDesc") }
+                              : { cls: "pill-red", label: "refused", desc: t("mods.modeRefusedDesc") };
 
                   return (
                     <div

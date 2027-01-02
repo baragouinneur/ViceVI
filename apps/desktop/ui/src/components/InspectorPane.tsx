@@ -2,7 +2,13 @@ import React, { Suspense, useEffect, useState } from "react";
 import { Download, Edit2, Check, X, Layers, Box, GitCompareArrows, FlaskConical } from "lucide-react";
 import { viceviApi } from "../api/vicevi";
 import { useI18n } from "../i18n";
-import type { AssetPreview, EntryRow, ExportedAudioStream, ResearchReport } from "../types/vicevi";
+import type {
+  AssetPreview,
+  EntryRow,
+  ExportedAudioStream,
+  ResearchReport,
+  TextureMipPreview,
+} from "../types/vicevi";
 import {
   assetKindLabel,
   assetKindShort,
@@ -36,11 +42,20 @@ interface InspectorPaneProps {
   onRenameLabel: (newLabel: string) => Promise<void>;
   onStageTextEdit: (newText: string) => Promise<void>;
   onExportTextureDds: (textureIndex: number) => Promise<void>;
+  onExportAllTextures?: (format: "png" | "dds") => Promise<void>;
+  onLoadTextureMip?: (textureIndex: number, mipLevel: number) => Promise<TextureMipPreview>;
   onReplaceTexture: (
     textureIndex: number,
     sourceFilePath: string,
     allowAutoResize: boolean
   ) => Promise<void>;
+  onAddZtdTexture?: (
+    name: string,
+    sourceFilePath: string,
+    targetDxgi?: number,
+    generateMips?: boolean
+  ) => Promise<void>;
+  onRemoveZtdTexture?: (textureIndex: number) => Promise<void>;
   onPageTextures?: (newOffset: number) => void;
   onReplaceAudioWav: (streamIndex: number, wavFilePath: string) => Promise<void>;
   onReplaceRawBin: (binFilePath: string) => Promise<void>;
@@ -71,7 +86,11 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
   onRenameLabel,
   onStageTextEdit,
   onExportTextureDds,
+  onExportAllTextures,
+  onLoadTextureMip,
   onReplaceTexture,
+  onAddZtdTexture,
+  onRemoveZtdTexture,
   onPageTextures,
   onReplaceAudioWav,
   onReplaceRawBin,
@@ -301,12 +320,17 @@ export const InspectorPane: React.FC<InspectorPaneProps> = ({
                 totalTextures={preview.payload.total_textures}
                 offset={preview.payload.offset}
                 editable={preview.editable}
+                canAddRemove={entry.asset_kind === "texture_dict"}
                 warnings={preview.warnings}
                 bcpackMissing={preview.payload.bcpack_missing}
                 dragActive={dragActive}
                 onLoadBcpackTables={onLoadBcpackTables}
                 onExportDds={onExportTextureDds}
+                onExportAll={onExportAllTextures}
+                onLoadMip={onLoadTextureMip}
                 onReplaceTexture={onReplaceTexture}
+                onAddTexture={onAddZtdTexture}
+                onRemoveTexture={onRemoveZtdTexture}
                 onPageTextures={onPageTextures}
                 onActiveIndexChange={onActiveTextureIndexChange}
                 onAutoResizeChange={onTextureAutoResizeChange}

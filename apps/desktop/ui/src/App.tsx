@@ -42,6 +42,7 @@ import type {
   ProfileValidation,
   SearchResultPage,
   SortDir,
+  TextureMipPreview,
 } from "./types/vicevi";
 import { triggerDownloadBase64 } from "./utils/format";
 import {
@@ -1069,6 +1070,109 @@ export function App() {
     [activeProfile, selectedEntry, loadPreview, pushToast, t]
   );
 
+  const handleLoadTextureMip = useCallback(
+    async (textureIndex: number, mipLevel: number): Promise<TextureMipPreview> => {
+      if (!activeProfile || !selectedEntry) {
+        throw new Error("No entry selected");
+      }
+      return viceviApi.previewTextureMip(
+        activeProfile.id,
+        selectedEntry.archive_path,
+        selectedEntry.name64_hex,
+        selectedEntry.type_id,
+        textureIndex,
+        mipLevel,
+        false
+      );
+    },
+    [activeProfile, selectedEntry]
+  );
+
+  const handleExportAllTextures = useCallback(
+    async (format: "png" | "dds") => {
+      if (!activeProfile || !selectedEntry) return;
+      const destDir = await pickFolderDialog(t("tex.exportAllTitle"));
+      if (!destDir) return;
+      try {
+        const res = await viceviApi.exportAllTextures(
+          activeProfile.id,
+          selectedEntry.archive_path,
+          selectedEntry.name64_hex,
+          selectedEntry.type_id,
+          format,
+          destDir
+        );
+        pushToast(
+          res.failed > 0 ? "warn" : "success",
+          `${t("toast.exportAllDone")} ${res.exported} (${res.failed} err)`
+        );
+      } catch (err) {
+        pushToast("error", `${t("toast.ddsFailed")} ${String(err)}`);
+      }
+    },
+    [activeProfile, selectedEntry, pushToast, t]
+  );
+
+  const handleAddZtdTexture = useCallback(
+    async (
+      name: string,
+      sourceFilePath: string,
+      targetDxgi?: number,
+      generateMips?: boolean
+    ) => {
+      if (!activeProfile || !selectedEntry) return;
+      try {
+        const res = await viceviApi.stageZtdAddTexture(
+          activeProfile.id,
+          selectedEntry.archive_path,
+          selectedEntry.display_name,
+          selectedEntry.name64_hex,
+          selectedEntry.type_id,
+          name,
+          sourceFilePath,
+          targetDxgi,
+          generateMips ?? false
+        );
+        setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
+        await loadPreview(selectedEntry, 0);
+        pushToast(
+          res.auto_enabled_edit_mode ? "warn" : "success",
+          res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk")
+        );
+        if (res.warning) pushToast("warn", res.warning);
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+    },
+    [activeProfile, selectedEntry, loadPreview, pushToast, t]
+  );
+
+  const handleRemoveZtdTexture = useCallback(
+    async (textureIndex: number) => {
+      if (!activeProfile || !selectedEntry) return;
+      try {
+        const res = await viceviApi.stageZtdRemoveTexture(
+          activeProfile.id,
+          selectedEntry.archive_path,
+          selectedEntry.display_name,
+          selectedEntry.name64_hex,
+          selectedEntry.type_id,
+          textureIndex
+        );
+        setEditState(await viceviApi.getEditWorkspace(activeProfile.id));
+        await loadPreview(selectedEntry, 0);
+        pushToast(
+          res.auto_enabled_edit_mode ? "warn" : "success",
+          res.auto_enabled_edit_mode ? t("toast.stagedAuto") : t("toast.stagedOk")
+        );
+        if (res.warning) pushToast("warn", res.warning);
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+    },
+    [activeProfile, selectedEntry, loadPreview, pushToast, t]
+  );
+
   const handleReplaceAudioWav = useCallback(
     async (streamIndex: number, wavFilePath: string) => {
       if (!activeProfile || !selectedEntry) return;
@@ -1658,7 +1762,11 @@ export function App() {
           onRenameLabel={handleRenameLabel}
           onStageTextEdit={handleStageTextEdit}
           onExportTextureDds={handleExportTextureDds}
+          onExportAllTextures={handleExportAllTextures}
+          onLoadTextureMip={handleLoadTextureMip}
           onReplaceTexture={handleReplaceTexture}
+          onAddZtdTexture={handleAddZtdTexture}
+          onRemoveZtdTexture={handleRemoveZtdTexture}
           onPageTextures={(newOff) => void loadPreview(selectedEntry, 0, newOff)}
           onReplaceAudioWav={handleReplaceAudioWav}
           onReplaceRawBin={handleReplaceRawBin}

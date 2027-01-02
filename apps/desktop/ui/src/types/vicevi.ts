@@ -256,7 +256,14 @@ export interface ConflictReport {
 
 export interface DeployArchivePlan {
   archive: string;
-  mode: "in_place_signed" | "full_rebuild" | "vise_loose" | "openrage_loose" | "loose_files" | "refused";
+  mode:
+    | "in_place_signed"
+    | "full_rebuild"
+    | "vise_loose"
+    | "openrage_loose"
+    | "loose_files"
+    | "loose_ttpf"
+    | "refused";
   patch_count: number;
   refusals: string[];
 }
@@ -857,4 +864,19 @@ export interface BreadcrumbSegment {
   folderPath: string;
 }
 
+export interface TextureMipPreview {
+  texture_index: number;
+  mip_level: number;
+  width: number;
+  height: number;
+  png_base64: string | null;
+  note: string | null;
+}
 
+export interface ExportAllTexturesResult {
+  exported: number;
+  failed: number;
+  bytes_written: number;
+  dest_dir: string;
+  errors: string[];
+}
